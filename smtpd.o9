@@ -46,8 +46,18 @@ function SmtpAcceptRaw(string token) int64 {
                 if(lfd >= 0){
                     dfd = accept(lfd, ldir);
                     close(lfd);
-                    if(dfd >= 0)
+                    if(dfd >= 0){
+                        /* Idle connections must not pin a session forever. */
+                        char ctl[160], cmd[32];
+                        snprint(ctl, sizeof ctl, "%s/ctl", ldir);
+                        int cfd = open(ctl, OWRITE);
+                        if(cfd >= 0){
+                            int cn = snprint(cmd, sizeof cmd, "timeout 300000");
+                            write(cfd, cmd, cn);
+                            close(cfd);
+                        }
                         out = dfd;
+                    }
                 }
             }
             free(tok);
@@ -95,6 +105,188 @@ function SmtpCloseRaw(int64 fd) int64 {
         out = -1;
         if(fd >= 0)
             out = close((int)fd);
+    }
+    return out;
+}
+
+// Receive the DATA payload as one buffered operation.  The previous per-line
+// design needed one O9 task round-trip per line, which made a 1 MiB message
+// take minutes.  This stops at the RFC 5321 <CRLF>.<CRLF> terminator, removes
+// dot stuffing, writes CRLF line endings, and reports back a one-word status.
+function SmtpReceiveDataRaw(int64 fd, string path, int64 max) string {
+    string out;
+    c {
+        char *inbuf, *line;
+        char *p;
+        int inlen, inpos, lfd, n, done, eof, overflow, toolong;
+        vlong total;
+        char c;
+
+        out = o9_string_from_c("error");
+        inbuf = nil;
+        line = nil;
+        lfd = -1;
+        p = o9_string_cstr(path);
+        inbuf = malloc(8192);
+        line = malloc(16384);
+        if(p == nil || inbuf == nil || line == nil)
+            goto recv_done;
+
+        lfd = create(p, OWRITE, 0600);
+        if(lfd < 0)
+            goto recv_done;
+
+        inlen = 0;
+        inpos = 0;
+        done = 0;
+        eof = 0;
+        overflow = 0;
+        toolong = 0;
+        total = 0;
+
+        while(!done && !eof){
+            n = 0;
+            for(;;){
+                if(inpos < inlen){
+                    c = inbuf[inpos++];
+                } else {
+                    inlen = read((int)fd, inbuf, 8192);
+                    inpos = 0;
+                    if(inlen <= 0){
+                        c = 0;
+                        eof = 1;
+                        break;
+                    }
+                    c = inbuf[inpos++];
+                }
+                if(c == '\r')
+                    continue;
+                if(c == '\n')
+                    break;
+                if(n < 16384 - 1)
+                    line[n++] = c;
+                else
+                    toolong = 1;
+            }
+            if(eof)
+                break;
+            line[n] = 0;
+            if(n == 1 && line[0] == '.'){
+                done = 1;
+                break;
+            }
+            if(toolong || total + n + 2 > max){
+                /* Keep draining to the terminator so the client is not left
+                 * writing into a socket the server has already answered. */
+                overflow = 1;
+            } else {
+                if(n > 0 && line[0] == '.'){
+                    write(lfd, line + 1, n - 1);
+                    total += n - 1;
+                } else {
+                    write(lfd, line, n);
+                    total += n;
+                }
+                write(lfd, "\r\n", 2);
+                total += 2;
+            }
+        }
+
+        if(eof)
+            out = o9_string_from_c("eof");
+        else if(overflow)
+            out = o9_string_from_c("overflow");
+        else
+            out = o9_string_from_c("ok");
+    recv_done:
+        if(lfd >= 0)
+            close(lfd);
+        if(p != nil)
+            free(p);
+        if(inbuf != nil)
+            free(inbuf);
+        if(line != nil)
+            free(line);
+    }
+    return out;
+}
+
+function SmtpEnsureDirRaw(string path) int64 {
+    int64 ok;
+    c {
+        char *p;
+        Dir *d;
+        int fd;
+
+        ok = 0;
+        p = o9_string_cstr(path);
+        if(p != nil){
+            d = dirstat(p);
+            if(d == nil){
+                fd = create(p, OREAD, DMDIR|0700);
+                if(fd >= 0)
+                    close(fd);
+                d = dirstat(p);
+            }
+            if(d != nil){
+                if(d->mode & DMDIR)
+                    ok = 1;
+                free(d);
+            }
+            free(p);
+        }
+    }
+    return ok;
+}
+
+
+
+
+function SmtpTempRemoveRaw(string path) int64 {
+    int64 ok;
+    c {
+        char *p;
+
+        ok = -1;
+        p = o9_string_cstr(path);
+        if(p != nil){
+            ok = remove(p);
+            free(p);
+        }
+    }
+    return ok;
+}
+
+function SmtpReadFileRaw(string path, int64 max) string {
+    string out;
+    c {
+        char *p;
+        Dir *d;
+        int fd;
+        vlong n;
+
+        out = nil;
+        p = o9_string_cstr(path);
+        if(p != nil){
+            d = dirstat(p);
+            if(d != nil && !(d->mode & DMDIR) && d->length >= 0 &&
+               d->length <= max){
+                fd = open(p, OREAD);
+                if(fd >= 0){
+                    out = o9_string_new(nil, d->length);
+                    if(out != nil){
+                        n = readn(fd, o9_string_data(out), d->length);
+                        if(n != d->length){
+                            o9_string_release(out);
+                            out = nil;
+                        }
+                    }
+                    close(fd);
+                }
+            }
+            free(d);
+            free(p);
+        }
     }
     return out;
 }
@@ -223,7 +415,7 @@ function SmtpEnvelopeRaw(string source, string raw) string {
         if(source != nil && raw != nil){
             ns = o9_string_len(source);
             nr = o9_string_len(raw);
-            if(ns >= 0 && ns <= 512 && nr >= 0 && nr <= 65536){
+            if(ns >= 0 && ns <= 512 && nr >= 0 && nr <= 26214400){
                 out = o9_string_new(nil, 10 + ns + nr);
                 if(out != nil){
                     p = o9_string_data(out);
@@ -526,35 +718,49 @@ class SmtpSession {
             return false;
         }
 
-        string body = "";
-        bool overflow = false;
-        int64 maxBytes = 65536; // 64 KiB default bound
-        bool done = false;
-
-        while(!done) {
-            string line = read();
-            if(line == nil) {
+        string queueid = salt();
+        Task<int64> spoolDirTask = spawn SmtpEnsureDirRaw(spoolDir);
+        if(spoolDirTask.await() != 1) {
+            write("451 4.3.0 Cannot create spool directory");
+            return true;
+        }
+        string tmpPath = cat(cat(cat(spoolDir, "/."), queueid), ".tmp");
+        int64 maxBytes = 26214400; // 25 MiB, matches the advertised SIZE
+        Task<string> recvTask = spawn SmtpReceiveDataRaw(fd, tmpPath, maxBytes);
+        string recvStatus = recvTask.await();
+        if(recvStatus == nil || cmp(recvStatus, "ok") != 0) {
+            Task<int64> rmTask = spawn SmtpTempRemoveRaw(tmpPath);
+            rmTask.await();
+            if(recvStatus != nil && cmp(recvStatus, "overflow") == 0) {
+                write("552 5.3.4 Error: message size exceeds 25 MiB limit");
+                sessionState = 1;
+                sender = "";
+                recipients.clear();
+                return true;
+            }
+            if(recvStatus != nil && cmp(recvStatus, "eof") == 0) {
                 return false;
             }
-            if(cmp(line, ".") == 0) {
-                done = true;
-            } else {
-                // Dot unstuffing per RFC 5321 §4.5.2
-                String s = new String(line);
-                if(s.startsWith(".")) {
-                    line = s.slice(1, s.length() - 1);
-                }
-                if(len(body) + len(line) + 2 <= maxBytes) {
-                    body = cat(body, cat(line, "\r\n"));
-                } else {
-                    overflow = true;
-                }
-            }
+            write("451 4.3.0 Cannot receive message data");
+            sessionState = 1;
+            sender = "";
+            recipients.clear();
+            return true;
         }
 
-        if(overflow) {
-            write("552 5.3.4 Error: message size exceeds 64 KiB limit");
-        } else {
+        Task<string> readTask = spawn SmtpReadFileRaw(tmpPath, maxBytes + 4096);
+        string readBody = readTask.await();
+        Task<int64> rmTask = spawn SmtpTempRemoveRaw(tmpPath);
+        rmTask.await();
+        if(readBody == nil) {
+            write("451 4.3.0 Cannot read temporary message file");
+            sessionState = 1;
+            sender = "";
+            recipients.clear();
+            return true;
+        }
+        string body = readBody;
+
             // 1. Verify DKIM
             Task<string> dkimTask = spawn DkimVerifyMessage(body);
             string dkimReport = dkimTask.await();
@@ -618,7 +824,6 @@ class SmtpSession {
                 body = cat(authHeader, body);
             }
 
-            string queueid = salt();
             Task<string> dateTask = spawn SmtpDateRaw();
             string date = dateTask.await();
 
@@ -669,7 +874,6 @@ class SmtpSession {
             // outcomes are in the log and in the spool/vault files.
             print("smtpd: message ", queueid, " delivered=", deliveredCount, " spooled=", spooledCount, "\n");
             write(cat("250 2.0.0 OK: message accepted as ", queueid));
-        }
 
         // Reset mail transaction state to READY
         sessionState = 1;
@@ -722,7 +926,7 @@ class SmtpSession {
             sender = "";
             recipients.clear();
             write(cat(cat("250-", domain), " greets you"));
-            write("250-SIZE 65536");
+            write("250-SIZE 26214400");
             write("250-8BITMIME");
             write("250-ENHANCEDSTATUSCODES");
             write("250 HELP");

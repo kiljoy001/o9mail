@@ -10,7 +10,7 @@ function SyncReadRaw(string path, int64 max) string {
         vlong n, total;
 
         out = nil;
-        if(max > 0 && max <= 65536){
+        if(max > 0 && max <= 26214400){
             p = o9_string_cstr(path);
             if(p != nil){
                 fd = open(p, OREAD);
@@ -428,7 +428,7 @@ main {
                             String d = new String(digestText);
                             string digest = d.trim();
                             if(io.digest(digest)) {
-                                string raw = io.read(cat(messageDir, "/raw"), 65536);
+                                string raw = io.read(cat(messageDir, "/raw"), 26214400);
                                 if(raw != nil && len(raw) > 0) {
                                     string source = cat(cat(cat(cat(cat(cat(host, "|"),
                                             login), "|"), folder), "|"), digest);

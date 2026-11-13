@@ -307,6 +307,11 @@ second is the SMTP listen address. `smtpd` accepts multiple `RCPT TO`
 recipients per transaction, rejects recipient domains other than its configured
 domain, and adds `Received:`, `Date:`, and `Message-ID:` headers when the
 sender omitted them. Unenrolled recipients get one durable spool file each.
+The DATA payload is streamed to a temporary spool file (25 MiB maximum, the
+limit advertised in `EHLO`), so large messages are not copied line by line;
+connections idle for five minutes are dropped. Deployments that advertise a
+different limit must change the `SIZE` value in `ehlo` and `maxBytes` in
+`handleData` together.
 
 ### 4. Start the 9P Mailbox Service
 ```rc
