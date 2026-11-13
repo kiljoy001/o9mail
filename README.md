@@ -54,6 +54,7 @@ It enables standalone 9front nodes to participate directly in the modern federat
   decrypts ephemeral message key              Auto-discover domain DKIM key
   Decodes O9MAIL2 envelope                    Sign with relaxed/relaxed RSA-SHA256
   Auto-reseals to user symmetric Vault        Dispatch to smtpout / remote MX
+  On failure: queue for mailq retry/bounce
                                               Archive sealed copy to Sent vault
 ```
 
@@ -114,21 +115,28 @@ It enables standalone 9front nodes to participate directly in the modern federat
 * **DNS MX Resolution**: Resolves MX records via native `/net/dns` lookups.
 * **Outbound DKIM Signing**: Signs outbound mail using specified `-k <keyfile>` or auto-discovered domain keys with `-sel <selector>`.
 
-### 5. `o9dkim.o9` (DKIM Keypair Generator)
+### 5. `mailq.o9` (Durable Outbound Queue)
+* **Retry with backoff**: scans a queue directory, retries transient failures (4xx or connection errors) at 60s, 2m, 4m, ... capped at 24h.
+* **Durable state**: each message has a `<id>.state` file with attempt count, next attempt time, and last error, so a restart resumes the schedule.
+* **Bounce**: after a permanent 5xx error or the attempt limit, a bounce is queued to the envelope sender with the original message attached.
+* **One queue, many senders**: `smtpout -q <dir>` writes failed deliveries to the queue in the same envelope format `smtpd` uses for its local spool.
+* **Run it**: `mailq mailq -s smarthost -p 25 -o /tmp/o9queue` runs forever; add `-1` to make one pass (useful from `cron` or a test).
+
+### 6. `o9dkim.o9` (DKIM Keypair Generator)
 * Generates 2048-bit RSA keypairs using `rsagen(2048, 18, 0)` ($e=65537$).
 * Writes factotum-compatible private key files.
 * Outputs ready-to-publish DNS TXT records for DKIM (`<selector>._domainkey.<domain>`), SPF, and DMARC.
 
-### 6. `enroll.o9` (Recipient Enrollment)
+### 7. `enroll.o9` (Recipient Enrollment)
 * Enrolls trusted recipient AppUser RSA public keys into the Tabula schema (`trusted_keys.tab`).
 
-### 7. `upas-sync.o9` (UPAS IMAPS Mailbox Importer)
+### 8. `upas-sync.o9` (UPAS IMAPS Mailbox Importer)
 * Imports existing mailboxes from remote IMAPS servers using 9front's `upas/fs`.
 * Credentials are read directly from the user's Factotum (`proto=pass service=imap server=<host> user=<login>`).
 * Validates TLS certificate pins against `/sys/lib/tls/mail`.
 * Performs encrypted deduplication using message digests, packaging imported mail directly into the user's zero-knowledge vault.
 
-### 8. `o9admin.o9` (Native GUI Server Administration Console)
+### 9. `o9admin.o9` (Native GUI Server Administration Console)
 * **Zero Command-Line Dependency**: Full graphical administration panel built natively in `o9` using Plan 9 `/dev/draw` and `libdraw`. No web servers, Python, or REST sidecars.
 * **Designing Interfaces (O'Reilly) Architecture**:
   * **Card Stack Navigation (`DrawTabBar`)**: 4 primary workspaces (`Services & Engine`, `DKIM & DNS Setup`, `AppUsers & Vaults`, `Ingress Audit Log`).
@@ -139,7 +147,7 @@ It enables standalone 9front nodes to participate directly in the modern federat
   * **Modal Safety Gate (`DrawDialog`)**: Confirms dangerous operations (e.g. stopping `smtpd`, revoking keys) before execution.
   * **Global Status Anchor (`DrawStatusBar`)**: Bottom status footer displaying active host node, port state, and zero-knowledge integrity notices.
 
-### 9. `o9mail.o9` (Native Graphical Email Client Frontend)
+### 10. `o9mail.o9` (Native Graphical Email Client Frontend)
 * **Sovereign Desktop Email Experience**: Full-featured graphical email client built natively in `o9` using Plan 9 `/dev/draw` and `libdraw`. Completely eliminates command-line mail reading while preserving zero-knowledge cryptographic guarantees.
 * **Designing Interfaces (O'Reilly) Architecture**:
   * **Three-Pane Email Reader**:
@@ -251,13 +259,13 @@ On 9front (with native Plan 9 libraries):
 ### 0. Graphical Administration (No Command-Line Required)
 Launch the graphical console inside Rio or drawterm:
 ```rc
-o9mail -i
+o9mail o9mail -i
 # or:
-o9admin -i
+o9admin o9admin -i
 ```
 Or run the built-in self-verification test suite headlessly:
 ```rc
-o9mail
+o9mail o9mail
 ```
 The administration panel provides complete control over:
 1. Starting and stopping `smtpd` (inbound engine) and `mailfs` (9P mailbox service).
@@ -267,7 +275,7 @@ The administration panel provides complete control over:
 
 ### 1. Generate DKIM Keypair and DNS Records
 ```rc
-o9dkim genkey mydomain.org 2026 /mail/o9mail/dkim_mydomain.org.key
+o9dkim o9dkim genkey mydomain.org 2026 /mail/o9mail/dkim_mydomain.org.key
 ```
 This generates the private key and displays the exact DNS records to publish:
 * **DKIM**: `2026._domainkey.mydomain.org IN TXT "v=DKIM1; k=rsa; p=..."`
@@ -305,7 +313,20 @@ sender omitted them. Unenrolled recipients get one durable spool file each.
 mailfs mailfs /usr/scott/mail/o9mail /mail/o9mail/trusted_keys.tab 127.0.0.1 25 mydomain.org &
 ```
 
-### 5. Read and Send Email via 9P
+### 5. Start the Outbound Queue Runner
+`smtpout` writes a failed delivery into the queue (`/tmp/o9queue` by default,
+override with `-q`). `mailq` retries it. Its directory is separate from the
+inbound spool; `smtpd`'s spool holds locally delivered mail, while the queue
+holds outbound mail that still needs a remote server.
+```rc
+mailq mailq -s smtp.mydomain.org -p 25 -o /tmp/o9queue &
+```
+
+Add `-1` for a single pass, `-n <attempts>` to change the retry limit, and
+`-i <seconds>` to change the poll interval. `/tmp` does not survive a reboot,
+so point `-o` (and `smtpout -q`) at persistent storage for a real mail host.
+
+### 6. Read and Send Email via 9P
 Mount the mailbox filesystem inside your authenticated session:
 ```rc
 # Load private key into factotum
@@ -332,24 +353,24 @@ echo send > /mail/$sid/view/outbox/send
 cat /mail/$sid/view/outbox/status
 ```
 
-### 6. Launch the Native Graphical Email Client
+### 7. Launch the Native Graphical Email Client
 Run the dedicated desktop mail client with three-pane browsing and direct DKIM composing:
 ```rc
 # Launch interactive Rio GUI window
-o9mail -i
+o9mail o9mail -i
 
 # Run automated headless verification suite
-o9mail
+o9mail o9mail
 ```
 
-### 7. Launch the Server Administration Console
+### 8. Launch the Server Administration Console
 Administrate daemons, generate DKIM keys, enroll AppUser recipients, and monitor logs:
 ```rc
 # Launch interactive Rio GUI window
-o9admin -i
+o9admin o9admin -i
 
 # Run automated headless verification suite
-o9admin
+o9admin o9admin
 ```
 
 ---

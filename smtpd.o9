@@ -2,6 +2,7 @@ import "stdlib/process.o9";
 import "stdlib/string.o9";
 import "stdlib/net.o9";
 import "security.o9";
+import "smtpclient.o9";
 
 // Low-level network, crypto, and filesystem primitives for RFC 5321 SMTP server
 // with zero-knowledge hybrid public-key sealing.
@@ -287,27 +288,6 @@ function SmtpPrivateWriteRaw(string path, string data) int64 {
         }
     }
     return ok;
-}
-
-function SmtpDateRaw() string {
-    string out;
-    c {
-        static char *wdays[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
-        static char *mons[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
-        char buf[128];
-        long now;
-        Tm *tm;
-
-        buf[0] = 0;
-        now = time(nil);
-        tm = gmtime(now);
-        if(tm != nil && tm->wday >= 0 && tm->wday < 7 && tm->mon >= 0 && tm->mon < 12)
-            snprint(buf, sizeof buf, "%s, %d %s %d %02d:%02d:%02d +0000",
-                wdays[tm->wday], tm->mday, mons[tm->mon], tm->year + 1900,
-                tm->hour, tm->min, tm->sec);
-        out = o9_string_from_c(buf);
-    }
-    return out;
 }
 
 function SmtpReceivedHeader(string helo, string ip, string domain, string id, string date) string {

@@ -1,0 +1,70 @@
+#!/bin/rc
+# Live check for smtpd multi-recipient acceptance, smtpout queueing, and the
+# mailq retry/bounce worker.
+#
+# Run on 9front after installing smtpd, smtpout, and mailq:
+#   rc test/live_smtp_queue.rc
+
+BIN=/usr/scott/bin/amd64
+S=$BIN/smtpd
+O=$BIN/smtpout
+Q=$BIN/mailq
+T=/tmp/o9queue-test
+rm -rf $T /tmp/o9spool /tmp/o9mail-vault
+mkdir $T
+mkdir $T/qA
+mkdir $T/qB
+mkdir $T/qC
+
+# A queued message with the same envelope prelude smtpd and smtpout write.
+fn message {
+	echo 'Return-Path: <alice@o9test.local>'
+	echo 'X-Envelope-To: <bob@example.com>'
+	echo 'From: alice@o9test.local'
+	echo 'To: bob@example.com'
+	echo 'Subject: queue test'
+	echo 'Date: Thu, 12 Nov 2026 18:00:00 +0000'
+	echo 'Message-ID: <queue-test@o9test.local>'
+	echo
+	echo 'queued body'
+}
+
+message > $T/msg.eml
+cp $T/msg.eml $T/qA/ok.eml
+cp $T/msg.eml $T/qB/ok.eml
+sed 's/bob@example.com/bob@other.com/' $T/msg.eml > $T/qB/bad.eml
+
+$S smtpd tcp!*!2525 example.com '' /tmp/o9mail-vault /tmp/o9spool >/tmp/o9queue-smtpd.log >[2=1] &
+echo smtpd started as $apid
+sleep 2
+
+echo '--- transient: closed port must leave .state and keep .eml'
+$Q mailq -1 -s 127.0.0.1 -p 2599 -d example.com -o $T/qA -n 3
+if(! test -f $T/qA/ok.eml)
+	echo 'FAIL: transient message lost'
+if(! test -f $T/qA/ok.state)
+	echo 'FAIL: no retry state written'
+
+echo '--- mixed: one delivered, one bounce'
+$Q mailq -1 -s 127.0.0.1 -p 2525 -d example.com -o $T/qB -n 3
+if(test -f $T/qB/ok.eml)
+	echo 'FAIL: delivered message still queued'
+if(! test -f $T/qB/bad.failed)
+	echo 'FAIL: permanent failure not set aside'
+grep '^X-Envelope-To: <alice@o9test.local>' $T/qB/bad-bounce.eml >/dev/null >[2=1]
+if(! ~ $status '')
+	echo 'FAIL: bounce is not addressed to the envelope sender'
+
+echo '--- smtpout: failed delivery must enqueue'
+$O smtpout -s 127.0.0.1 -p 2599 -d example.com -q $T/qC \
+	alice@o9test.local bob@example.com $T/msg.eml
+ls $T/qC/*.eml >/dev/null >[2=1]
+if(! ~ $status '')
+	echo 'FAIL: smtpout did not queue'
+
+echo '--- retry the bounce: null sender, so it is dropped when it fails'
+$Q mailq -1 -s 127.0.0.1 -p 2525 -d example.com -o $T/qB -n 1
+if(! test -f $T/qB/bad-bounce.failed)
+	echo 'FAIL: undeliverable bounce not set aside'
+
+echo 'done; stop smtpd with: slay smtpd'

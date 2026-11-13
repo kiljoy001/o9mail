@@ -43,12 +43,24 @@ and paging are future work. A digest collision or two identical deliveries
 in the same account can coalesce, so a later version should use IMAP UID and
 UIDVALIDITY as the primary source key.
 
-For SMTP delivery, use 9front UPAS (`smtpd`, `send`) and a trusted local
-maildrop adapter. That adapter must not treat arbitrary AppUser clients as
-SMTP delivery authorities. Mail submission and mail reading are distinct
-rights. Outgoing mail should use UPAS `marshal`/`send` and factotum-managed
-server credentials where needed. A scheduled IMAPS worker still needs
-per-user polling, backoff, and a way to handle locked mailboxes.
+For SMTP delivery, `smtpout` talks RFC 5321 directly and `mailq` owns the
+outbound retry queue. The two directories are deliberately separate:
+`smtpd`'s spool is the local inbound drop for recipients with no unlocked
+vault, while `/tmp/o9queue` (or the `-o` path) holds outbound messages that
+have not yet reached their destination. A queue entry is `<id>.eml` with a
+`Return-Path:`/`X-Envelope-To:` prelude and a `<id>.state` next to it holding
+attempt count, next attempt time, and last error. Transient failures back off
+from 60 seconds to 24 hours; permanent 5xx errors or the attempt limit queue a
+bounce to the envelope sender and set the original aside as `<id>.failed`.
+State files are 0600 and the queue directory is 0700, so an operator can read
+the queue but another user cannot. A later version should encrypt queue files
+at rest with an operator key and move the queue under the same authenticated
+storage as the vault.
+
+Outgoing mail should use UPAS `marshal`/`send` and factotum-managed server
+credentials where the deployment already runs UPAS. Mail submission and mail
+reading remain distinct rights. A scheduled IMAPS worker still needs per-user
+polling, backoff, and a way to handle locked mailboxes.
 
 The GUI will follow the Evolution pattern: account list, folder tree, message
 list, message view, composer, and a setup dialog. It will consume only the
