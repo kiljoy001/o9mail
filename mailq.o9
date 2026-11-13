@@ -329,7 +329,7 @@ function MailqBounceText(string domain, string sender, string rcpt, string err, 
 
 // Process one queued message.  Returns 0 when skipped, 1 when delivered,
 // 2 when rescheduled, and 3 when failed/bounced.
-function MailqOneRaw(string spool, string id, string smarthost, int64 port, string domain, int64 maxAttempts) int64 {
+function MailqOneRaw(string spool, string id, string smarthost, int64 port, string domain, int64 maxAttempts, string pinFile) int64 {
     int64 result;
     result = 0;
 
@@ -393,7 +393,7 @@ function MailqOneRaw(string spool, string id, string smarthost, int64 port, stri
         return 3;
     }
 
-    Task<string> delivery = spawn SmtpDeliverRaw(smarthost, port, domain, sender, rcpt, payload);
+    Task<string> delivery = spawn SmtpDeliverRaw(smarthost, port, domain, sender, rcpt, payload, pinFile);
     string err = delivery.take();
 
     if(err == nil || len(err) == 0) {
@@ -458,7 +458,7 @@ function MailqOneRaw(string spool, string id, string smarthost, int64 port, stri
     return 2;
 }
 
-function MailqRunRaw(string spool, string smarthost, int64 port, string domain, int64 maxAttempts) int64 {
+function MailqRunRaw(string spool, string smarthost, int64 port, string domain, int64 maxAttempts, string pinFile) int64 {
     int64 delivered = 0;
     Task<string> scan = spawn MailqScanRaw(spool);
     string ids = scan.take();
@@ -471,7 +471,7 @@ function MailqRunRaw(string spool, string smarthost, int64 port, string domain, 
     while(i < n) {
         string id = qlist.line(i);
         if(len(id) > 0) {
-            Task<int64> one = spawn MailqOneRaw(spool, id, smarthost, port, domain, maxAttempts);
+            Task<int64> one = spawn MailqOneRaw(spool, id, smarthost, port, domain, maxAttempts, pinFile);
             int64 r = one.take();
             if(r == 1) {
                 delivered = delivered + 1;
@@ -497,6 +497,7 @@ main {
         string smarthost = "";
         string domain = "";
         string spool = "/tmp/o9queue";
+        string pinFile = "";
         int64 port = 25;
         int64 interval = 60;
         int64 maxAttempts = 8;
@@ -533,6 +534,10 @@ main {
                 if(interval < 5) {
                     interval = 5;
                 }
+            } else if(cmp(arg, "-pin") == 0 && idx + 1 < nargs) {
+                idx = idx + 1;
+                Task<string> v = spawn ProcessArgRaw(idx);
+                pinFile = v.take();
             } else if(cmp(arg, "-n") == 0 && idx + 1 < nargs) {
                 idx = idx + 1;
                 Task<string> v = spawn ProcessArgRaw(idx);
@@ -567,13 +572,13 @@ main {
         print("\n");
 
         if(once == 1) {
-            Task<int64> run = spawn MailqRunRaw(spool, smarthost, port, domain, maxAttempts);
+            Task<int64> run = spawn MailqRunRaw(spool, smarthost, port, domain, maxAttempts, pinFile);
             int64 delivered = run.take();
             print("mailq: delivered ", delivered, " message(s)\n");
         } else {
             bool running = true;
             while(running) {
-                Task<int64> run = spawn MailqRunRaw(spool, smarthost, port, domain, maxAttempts);
+                Task<int64> run = spawn MailqRunRaw(spool, smarthost, port, domain, maxAttempts, pinFile);
                 int64 delivered = run.take();
                 if(delivered > 0) {
                     print("mailq: delivered ", delivered, " message(s)\n");

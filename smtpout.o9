@@ -182,8 +182,8 @@ class SmtpOut {
         return t.await();
     }
 
-    method string deliver(string smarthost, int64 port, string localDomain, string sender, string to, string rfc822) {
-        Task<string> t = spawn SmtpDeliverRaw(smarthost, port, localDomain, sender, to, rfc822);
+    method string deliver(string smarthost, int64 port, string localDomain, string sender, string to, string rfc822, string pinFile) {
+        Task<string> t = spawn SmtpDeliverRaw(smarthost, port, localDomain, sender, to, rfc822, pinFile);
         return t.await();
     }
 
@@ -217,6 +217,7 @@ main {
     string keyPath = "";
     string selector = "2026";
     string queueDir = "/tmp/o9queue";
+    string pinFile = "";
 
     int64 idx = 1;
     while(idx < argCount) {
@@ -247,6 +248,10 @@ main {
             idx = idx + 1;
             Task<string> qTask = spawn ProcessArgRaw(idx);
             queueDir = qTask.await();
+        } else if(cmp(arg, "-pin") == 0 && idx + 1 < argCount) {
+            idx = idx + 1;
+            Task<string> pinTask = spawn ProcessArgRaw(idx);
+            pinFile = pinTask.await();
         } else if(len(sender) == 0) {
             sender = arg;
         } else if(len(to) == 0) {
@@ -262,7 +267,7 @@ main {
     }
 
     if(len(sender) == 0 || len(to) == 0) {
-        print("usage: smtpout [-s smarthost] [-p port] [-d domain] [-k keyfile] [-sel selector] [-q queuedir] FROM TO [MESSAGE_FILE]\n");
+        print("usage: smtpout [-s smarthost] [-p port] [-d domain] [-k keyfile] [-sel selector] [-q queuedir] [-pin pinfile] FROM TO [MESSAGE_FILE]\n");
     } else {
         string body = client.readInput(msgPath);
         if(body == nil || len(body) == 0) {
@@ -293,7 +298,7 @@ main {
 
             if(len(smarthost) > 0) {
                 // One transaction through the smarthost with every RCPT.
-                string err = client.deliver(smarthost, port, domain, sender, to, body);
+                string err = client.deliver(smarthost, port, domain, sender, to, body, pinFile);
                 if(err != nil && len(err) > 0) {
                     print("smtpout: delivery failed: ", err, "\n");
                     if(len(queueDir) > 0) {
@@ -318,7 +323,7 @@ main {
                     String trimmed = new String(one);
                     one = trimmed.trim();
                     if(len(one) > 0) {
-                        string err = client.deliver(smarthost, port, domain, sender, one, body);
+                        string err = client.deliver(smarthost, port, domain, sender, one, body, pinFile);
                         if(err != nil && len(err) > 0) {
                             print("smtpout: delivery to ", one, " failed: ", err, "\n");
                             failed = failed + 1;

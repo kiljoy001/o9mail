@@ -114,7 +114,8 @@ It enables standalone 9front nodes to participate directly in the modern federat
 * **RFC 5321 Client**: Direct delivery to remote destination MX records or smarthosts.
 * **Multiple recipients**: `TO` may be a comma-separated list. With `-s smarthost`, all recipients go in one SMTP transaction; without a smarthost each recipient gets its own MX transaction so different domains work.
 * **DNS MX Resolution**: Resolves MX records via native `/net/dns` lookups.
-* **Opportunistic STARTTLS**: upgrades to TLS when the remote server advertises it (including a fresh `EHLO` after the handshake). The client does not yet verify the peer certificate; a pin file is the next step.
+* **Opportunistic STARTTLS**: upgrades to TLS when the remote server advertises it (including a fresh `EHLO` after the handshake).
+* **Certificate pinning**: `-pin <file>` requires the peer certificate to match an `x509 sha256=…` entry; a mismatch returns `451` and the message stays queued.
 * **Outbound DKIM Signing**: Signs outbound mail using specified `-k <keyfile>` or auto-discovered domain keys with `-sel <selector>`.
 
 ### 5. `mailq.o9` (Durable Outbound Queue)
@@ -345,14 +346,33 @@ mailfs mailfs /usr/scott/mail/o9mail /mail/o9mail/trusted_keys.tab 127.0.0.1 25 
 `smtpout` writes a failed delivery into the queue (`/tmp/o9queue` by default,
 override with `-q`). `mailq` retries it. Its directory is separate from the
 inbound spool; `smtpd`'s spool holds locally delivered mail, while the queue
-holds outbound mail that still needs a remote server.
-```rc
+holds outbound mail that still needs a remote server.```rc
 mailq mailq -s smtp.mydomain.org -p 25 -o /tmp/o9queue &
 ```
 
 Add `-1` for a single pass, `-n <attempts>` to change the retry limit, and
 `-i <seconds>` to change the poll interval. `/tmp` does not survive a reboot,
 so point `-o` (and `smtpout -q`) at persistent storage for a real mail host.
+
+Both `smtpout` and `mailq` accept `-pin <file>` to require a pinned peer
+certificate. The file uses the standard TLS pin format:
+
+```text
+x509 sha256=<hex-or-base64> smtp.example.com
+```
+
+Do not guess the value. Run one delivery without `-pin` against a server that
+offers STARTTLS; a mismatch reports the observed value, which can be copied
+into the pin file:
+
+```text
+smtpout: delivery failed: 451 4.7.0 no pinned certificate for smtp.example.com (sha256=...)
+```
+
+With `-pin`, a missing or mismatched entry leaves the message in the queue with
+a `451`, so fixing the pin file lets the retry succeed. A server that does not
+offer STARTTLS at all is refused as well, so a pin file also prevents a
+downgrade to plaintext.
 
 ### 6. Read and Send Email via 9P
 Mount the mailbox filesystem inside your authenticated session:

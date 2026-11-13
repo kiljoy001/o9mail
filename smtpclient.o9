@@ -23,11 +23,11 @@ function SmtpDateRaw() string {
 }
 
 
-function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string sender, string to, string rfc822) string {
+function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string sender, string to, string rfc822, string pinFile) string {
     use { sec mp }
     string out;
     c {
-        char *c_smart, *c_from, *c_to, *c_body, *c_dom;
+        char *c_smart, *c_from, *c_to, *c_body, *c_dom, *c_pin;
         char target_host[256];
         char addr[320];
         char reply[1024];
@@ -43,6 +43,7 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
         c_to = o9_string_cstr(to);
         c_body = o9_string_cstr(rfc822);
         c_dom = o9_string_cstr(localDomain);
+        c_pin = o9_string_cstr(pinFile);
         target_port = (int)port;
         if(target_port <= 0) target_port = 25;
 
@@ -267,6 +268,31 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
                             goto deliver_finish;
                         }
                         fd = tfd;
+                        if(c_pin != nil && c_pin[0] != 0){
+                            Thumbprint *thumb;
+                            int pinned;
+
+                            thumb = initThumbprints(c_pin, nil, "x509");
+                            pinned = thumb != nil && okCertificate(conn.cert, conn.certlen, thumb);
+                            if(thumb != nil)
+                                freeThumbprints(thumb);
+                            if(!pinned){
+                                err_msg = smprint("451 4.7.0 no pinned certificate for %s (%r)", target_host);
+                                close(tfd);
+                                fd = -1;
+                                if(conn.cert != nil) free(conn.cert);
+                                if(conn.sessionID != nil) free(conn.sessionID);
+                                goto deliver_finish;
+                            }
+                        }
+                        if(conn.cert != nil){
+                            free(conn.cert);
+                            conn.cert = nil;
+                        }
+                        if(conn.sessionID != nil){
+                            free(conn.sessionID);
+                            conn.sessionID = nil;
+                        }
                         snprint(cmd, sizeof cmd, "EHLO %s\r\n", myhost);
                         write(fd, cmd, strlen(cmd));
                         total = 0; lpos = 0; code = 0;
@@ -290,6 +316,10 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
                             err_msg = smprint("%d EHLO after TLS rejected by %s", code >= 400 ? code : 451, target_host);
                             goto deliver_finish;
                         }
+                    } else if(c_pin != nil && c_pin[0] != 0){
+                        /* A pin file means TLS is required, not optional. */
+                        err_msg = smprint("451 4.7.0 %s did not offer STARTTLS required by the pin file", target_host);
+                        goto deliver_finish;
                     }
 
                     /* 3. Send MAIL FROM */
@@ -434,6 +464,7 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
         if(c_to != nil) free(c_to);
         if(c_body != nil) free(c_body);
         if(c_dom != nil) free(c_dom);
+        if(c_pin != nil) free(c_pin);
     }
     return out;
 }
