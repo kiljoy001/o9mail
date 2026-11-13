@@ -10,11 +10,14 @@ S=$BIN/smtpd
 O=$BIN/smtpout
 Q=$BIN/mailq
 T=/tmp/o9queue-test
+# Avoid the well-known port so the test can run beside a live daemon.
+P=2526
 rm -rf $T /tmp/o9spool /tmp/o9mail-vault
 mkdir $T
 mkdir $T/qA
 mkdir $T/qB
 mkdir $T/qC
+mkdir $T/qD
 
 # A queued message with the same envelope prelude smtpd and smtpout write.
 fn message {
@@ -33,8 +36,9 @@ message > $T/msg.eml
 cp $T/msg.eml $T/qA/ok.eml
 cp $T/msg.eml $T/qB/ok.eml
 sed 's/bob@example.com/bob@other.com/' $T/msg.eml > $T/qB/bad.eml
+sed 's/<bob@example.com>/<bob@example.com,carol@other.com>/' $T/msg.eml > $T/qD/split.eml
 
-$S smtpd tcp!*!2525 example.com '' /tmp/o9mail-vault /tmp/o9spool >/tmp/o9queue-smtpd.log >[2=1] &
+$S smtpd tcp!*!$P example.com '' /tmp/o9mail-vault /tmp/o9spool >/tmp/o9queue-smtpd.log >[2=1] &
 echo smtpd started as $apid
 sleep 2
 
@@ -46,7 +50,7 @@ if(! test -f $T/qA/ok.state)
 	echo 'FAIL: no retry state written'
 
 echo '--- mixed: one delivered, one bounce'
-$Q mailq -1 -s 127.0.0.1 -p 2525 -d example.com -o $T/qB -n 3
+$Q mailq -1 -s 127.0.0.1 -p $P -d example.com -o $T/qB -n 3
 if(test -f $T/qB/ok.eml)
 	echo 'FAIL: delivered message still queued'
 if(! test -f $T/qB/bad.failed)
@@ -54,6 +58,13 @@ if(! test -f $T/qB/bad.failed)
 grep '^X-Envelope-To: <alice@o9test.local>' $T/qB/bad-bounce.eml >/dev/null >[2=1]
 if(! ~ $status '')
 	echo 'FAIL: bounce is not addressed to the envelope sender'
+
+echo '--- split: one good recipient delivered, one bad recipient bounced'
+$Q mailq -1 -s 127.0.0.1 -p $P -d example.com -o $T/qD -n 3
+if(test -f $T/qD/split.eml)
+	echo 'FAIL: split entry still queued'
+if(! test -f $T/qD/split-b0-bounce.eml)
+	echo 'FAIL: split did not queue a bounce'
 
 echo '--- smtpout: failed delivery must enqueue'
 $O smtpout -s 127.0.0.1 -p 2599 -d example.com -q $T/qC \
@@ -63,7 +74,7 @@ if(! ~ $status '')
 	echo 'FAIL: smtpout did not queue'
 
 echo '--- retry the bounce: null sender, so it is dropped when it fails'
-$Q mailq -1 -s 127.0.0.1 -p 2525 -d example.com -o $T/qB -n 1
+$Q mailq -1 -s 127.0.0.1 -p $P -d example.com -o $T/qB -n 1
 if(! test -f $T/qB/bad-bounce.failed)
 	echo 'FAIL: undeliverable bounce not set aside'
 
