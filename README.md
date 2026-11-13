@@ -114,6 +114,7 @@ It enables standalone 9front nodes to participate directly in the modern federat
 * **RFC 5321 Client**: Direct delivery to remote destination MX records or smarthosts.
 * **Multiple recipients**: `TO` may be a comma-separated list. With `-s smarthost`, all recipients go in one SMTP transaction; without a smarthost each recipient gets its own MX transaction so different domains work.
 * **DNS MX Resolution**: Resolves MX records via native `/net/dns` lookups.
+* **Opportunistic STARTTLS**: upgrades to TLS when the remote server advertises it (including a fresh `EHLO` after the handshake). The client does not yet verify the peer certificate; a pin file is the next step.
 * **Outbound DKIM Signing**: Signs outbound mail using specified `-k <keyfile>` or auto-discovered domain keys with `-sel <selector>`.
 
 ### 5. `mailq.o9` (Durable Outbound Queue)

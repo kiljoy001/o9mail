@@ -71,7 +71,10 @@ date, flags, and threading after unlock, generated from encrypted metadata.
 Inbound submission can be upgraded with STARTTLS when `smtpd` is given a PEM
 certificate path. The private key stays in factotum, so the daemon never reads
 a key file. STARTTLS only protects the hop from client to this server; it does
-not authenticate the client or replace submission authorization.
+not authenticate the client or replace submission authorization. `smtpout`
+upgrades to TLS when the remote side advertises STARTTLS, but it does not
+verify the remote certificate yet, so that path is opportunistic rather than
+authenticated.
 
 Before production, add chunked binary AEAD with bounded memory, durable
 atomic writes, message paging, deletion and quota controls, per-user rate

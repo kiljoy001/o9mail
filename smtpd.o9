@@ -625,7 +625,13 @@ class SmtpSession {
         int64 colonPos = s.indexOf(":");
         if(colonPos >= 0) {
             String afterColon = new String(s.slice(colonPos + 1, s.length() - colonPos - 1));
-            return afterColon.trim();
+            string rest = afterColon.trim();
+            String rs = new String(rest);
+            int64 spacePos = rs.indexOf(" ");
+            if(spacePos >= 0) {
+                return rs.slice(0, spacePos);
+            }
+            return rest;
         }
         return s.trim();
     }
@@ -1033,6 +1039,20 @@ class SmtpSession {
             }
             if(!validateRecipient(to)) {
                 write(cat("550 5.1.1 <", cat(to, ">: User unknown")));
+                return true;
+            }
+            String wantRcpt = new String(to);
+            int64 di = 0;
+            while(di < recipients.length()) {
+                String haveRcpt = new String(recipients.get(di));
+                if(cmp(haveRcpt.lower(), wantRcpt.lower()) == 0) {
+                    write(cat("250 2.1.5 Duplicate recipient <", cat(to, "> OK")));
+                    return true;
+                }
+                di = di + 1;
+            }
+            if(recipients.length() >= 100) {
+                write("452 4.5.3 Too many recipients");
                 return true;
             }
             recipients.add(to);

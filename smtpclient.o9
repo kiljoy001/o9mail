@@ -24,6 +24,7 @@ function SmtpDateRaw() string {
 
 
 function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string sender, string to, string rfc822) string {
+    use { sec mp }
     string out;
     c {
         char *c_smart, *c_from, *c_to, *c_body, *c_dom;
@@ -231,6 +232,66 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
                 if(code != 250){
                     err_msg = smprint("%d helo rejected by %s", code >= 400 ? code : 451, target_host);
                 } else {
+                    /* 2b. Opportunistic STARTTLS when the server offers it. */
+                    if(strstr(reply, "STARTTLS") != nil || strstr(reply, "starttls") != nil){
+                        write(fd, "STARTTLS\r\n", 10);
+                        total = 0; lpos = 0; code = 0;
+                        for(;;){
+                            char c;
+                            n = read(fd, &c, 1);
+                            if(n <= 0) break;
+                            if(total < sizeof(reply) - 1) reply[total++] = c;
+                            if(lpos < sizeof(line) - 1) line[lpos++] = c;
+                            if(c == '\n'){
+                                line[lpos] = 0;
+                                if(lpos >= 4 && line[3] != '-'){
+                                    reply[total] = 0;
+                                    code = atoi(line);
+                                    break;
+                                }
+                                lpos = 0;
+                            }
+                        }
+                        if(code != 220){
+                            err_msg = smprint("%d STARTTLS rejected by %s", code >= 400 ? code : 451, target_host);
+                            goto deliver_finish;
+                        }
+                        TLSconn conn;
+                        int tfd;
+                        memset(&conn, 0, sizeof conn);
+                        conn.serverName = target_host;
+                        tfd = tlsClient(fd, &conn);
+                        if(tfd < 0){
+                            fd = -1;
+                            err_msg = smprint("451 4.7.0 TLS handshake with %s failed", target_host);
+                            goto deliver_finish;
+                        }
+                        fd = tfd;
+                        snprint(cmd, sizeof cmd, "EHLO %s\r\n", myhost);
+                        write(fd, cmd, strlen(cmd));
+                        total = 0; lpos = 0; code = 0;
+                        for(;;){
+                            char c;
+                            n = read(fd, &c, 1);
+                            if(n <= 0) break;
+                            if(total < sizeof(reply) - 1) reply[total++] = c;
+                            if(lpos < sizeof(line) - 1) line[lpos++] = c;
+                            if(c == '\n'){
+                                line[lpos] = 0;
+                                if(lpos >= 4 && line[3] != '-'){
+                                    reply[total] = 0;
+                                    code = atoi(line);
+                                    break;
+                                }
+                                lpos = 0;
+                            }
+                        }
+                        if(code != 250){
+                            err_msg = smprint("%d EHLO after TLS rejected by %s", code >= 400 ? code : 451, target_host);
+                            goto deliver_finish;
+                        }
+                    }
+
                     /* 3. Send MAIL FROM */
                     snprint(cmd, sizeof cmd, "MAIL FROM:<%s>\r\n", c_from != nil ? c_from : "");
                     write(fd, cmd, strlen(cmd));
