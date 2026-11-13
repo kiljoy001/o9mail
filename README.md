@@ -72,7 +72,7 @@ It enables standalone 9front nodes to participate directly in the modern federat
   * Evaluates **DMARC (RFC 7489)** policy against the `From:` header domain.
   * Enforces `p=reject` policies immediately at the SMTP wire level (`550 5.7.1 DMARC policy violation for <domain>`), stopping spoofed emails before they reach storage.
 * **RFC 8601 Stamping**: Prepends an authenticated provenance header recording DKIM, SPF, and DMARC results to all accepted mail.
-* **Size handling**: `MAIL FROM ... SIZE=` above the advertised 100 MiB limit is rejected immediately with `552`, and DATA is streamed with the same bound.
+* **Size handling**: `MAIL FROM ... SIZE=` above the advertised limit (250 MiB default) is rejected immediately with `552`, and DATA is streamed with the same bound.
 * **Streaming pipeline**: DKIM body hashing, message sealing, and spool copies read the spool file in bounded chunks, so accepting a large message does not require holding it as one string.
 * **Zero-Knowledge Ingress (`O9SEAL2`)**: Generates an ephemeral 256-bit symmetric key, encrypts each 1 MiB plaintext chunk with **Monocypher XChaCha20-Poly1305**, seals the ephemeral key with the recipient's enrolled RSA-2048 public key via **`libsec` PKCS #1 v1.5**, and persists to disk. Once sealed, the server process cannot read the plaintext back.
 
@@ -319,11 +319,16 @@ second is the SMTP listen address. `smtpd` accepts multiple `RCPT TO`
 recipients per transaction, rejects recipient domains other than its configured
 domain, and adds `Received:`, `Date:`, and `Message-ID:` headers when the
 sender omitted them. Unenrolled recipients get one durable spool file each.
-The DATA payload is streamed to a temporary spool file (100 MiB maximum, the
+The DATA payload is streamed to a temporary spool file (250 MiB default, the
 limit advertised in `EHLO`), so large messages are not copied line by line;
 connections idle for five minutes are dropped. Deployments that advertise a
-different limit must change the `SIZE` value in `ehlo` and `maxBytes` in
-`handleData` together.
+different limit can pass it as the optional eighth user argument (bytes,
+default 250 MiB, hard cap 1 GiB):
+
+```rc
+smtpd smtpd tcp!*!25 mydomain.org /mail/o9mail/trusted_keys.tab \
+	/usr/scott/mail/o9mail /tmp/o9spool /sys/lib/tls/mail.pem 536870912 &
+```
 
 New mail is stored as `O9SEAL2`: a short header followed by 1 MiB plaintext
 blocks, each independently encrypted and length-prefixed. Mailfs decrypts one
@@ -331,10 +336,12 @@ block at a time into a preallocated buffer and re-seals it as `O9VAULT2` with
 the user's vault key. Sealing and unsealing therefore need roughly the message
 plus one chunk of scratch memory, not a second full hex copy of the message.
 Legacy `O9SEAL1` files are still read. DKIM verification and the sealing loop
-both stream from the spool file, so the 100 MiB cap is now bounded by disk and
-the read path rather than by a second in-memory copy. The 9P reader still
-assembles the plaintext for `inbox/message`; ranged decryption is the next
-memory improvement for very large mailboxes.
+both stream from the spool file, so the cap is bounded by disk and the read
+path rather than by a second in-memory copy. The selected message is cached in
+the view tree as a TEXT entry and refreshed on `inbox/select`, so reading it
+through 9P does not decrypt the whole message for every 8 KiB read. The cache
+still holds one whole plaintext message; ranged decryption is the next memory
+improvement for very large mailboxes.
 
 To enable STARTTLS, append the path of a PEM server certificate as the sixth
 user argument:

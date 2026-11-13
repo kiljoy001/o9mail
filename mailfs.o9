@@ -1045,6 +1045,7 @@ class MailView {
     private dictionary<string> accountUser;
     private dictionary<string> accountFolder;
     private dictionary<Vault> vaults;
+    private dictionary<FileTree> trees;
     private dictionary<string> outboxTo;
     private dictionary<string> outboxSubject;
     private dictionary<string> outboxBody;
@@ -1068,6 +1069,7 @@ class MailView {
         accountUser = new dictionary<string>();
         accountFolder = new dictionary<string>();
         vaults = new dictionary<Vault>();
+        trees = new dictionary<FileTree>();
         outboxTo = new dictionary<string>();
         outboxSubject = new dictionary<string>();
         outboxBody = new dictionary<string>();
@@ -1217,6 +1219,7 @@ class MailView {
 
     internal method FileTree display(string id, string caller) {
         FileTree tree = new FileTree();
+        trees.set(id, tree);
         owners.set(id, caller);
         selected.set(id, "");
         staged.set(id, "");
@@ -1238,8 +1241,8 @@ class MailView {
         tree.dir("inbox");
         tree.live("inbox/index.tab", false);
         tree.live("inbox/select", true);
-        tree.live("inbox/message", false);
-        tree.live("inbox/origin", false);
+        tree.text("inbox/message", "", false);
+        tree.text("inbox/origin", "", false);
         tree.live("inbox/append", true);
         tree.live("inbox/source", true);
         tree.live("inbox/commit", true);
@@ -1364,6 +1367,27 @@ class MailView {
         return out;
     }
 
+    private method void refreshSelected(string id) {
+        FileTree tree = trees.get(id);
+        if(tree != nil) {
+            string principal = owners.get(id);
+            string mid = selected.get(id);
+            if(!unlocked(id) || !disk.hexId(mid)) {
+                tree.text("inbox/message", "", false);
+                tree.text("inbox/origin", "", false);
+            } else {
+                string opened = openEnvelope(id, principal, mid);
+                if(opened == nil) {
+                    tree.text("inbox/message", "", false);
+                    tree.text("inbox/origin", "", false);
+                } else {
+                    tree.text("inbox/message", disk.extract(opened), false);
+                    tree.text("inbox/origin", disk.origin(opened), false);
+                }
+            }
+        }
+    }
+
     private method string openEnvelope(string session, string principal, string mid) {
         if(!unlocked(session) || !disk.hexId(mid)) {
             return nil;
@@ -1476,7 +1500,10 @@ class MailView {
         if(cmp(path, "unlock") == 0) {
             String input = new String(text);
             string password = input.trim();
-            if(openMailbox(id, principal, password)) { return len(text); }
+            if(openMailbox(id, principal, password)) {
+                refreshSelected(id);
+                return len(text);
+            }
             return -1;
         }
         if(cmp(path, "lock") == 0) {
@@ -1492,6 +1519,7 @@ class MailView {
             accountHost.set(id, "");
             accountUser.set(id, "");
             accountFolder.set(id, "");
+            refreshSelected(id);
             return len(text);
         }
         if(!unlocked(id)) { return -1; }
@@ -1525,6 +1553,7 @@ class MailView {
             string mid = input.trim();
             if(!disk.hexId(mid)) { return -1; }
             selected.set(id, mid);
+            refreshSelected(id);
             return len(text);
         }
         if(cmp(path, "inbox/append") == 0) {

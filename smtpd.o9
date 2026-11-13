@@ -667,6 +667,7 @@ class SmtpSession {
     private string spoolDir;
     private string certPath;
     private bool tlsActive;
+    private int64 maxBytes;
     private int64 sessionState;
     private string heloName;
     private string sender;
@@ -674,7 +675,7 @@ class SmtpSession {
     private string spfResult;
     private list<string> recipients;
 
-    method SmtpSession(int64 connFd, string cip, string srvDomain, string trustedKeys, string mailBoxRoot, string spool, string tlsCert) {
+    method SmtpSession(int64 connFd, string cip, string srvDomain, string trustedKeys, string mailBoxRoot, string spool, string tlsCert, int64 maxSize) {
         fd = connFd;
         clientIp = cip;
         domain = srvDomain;
@@ -682,6 +683,7 @@ class SmtpSession {
         mailRoot = mailBoxRoot;
         spoolDir = spool;
         certPath = tlsCert;
+        maxBytes = maxSize;
         tlsActive = false;
         sessionState = 0; // 0 = GREET, 1 = READY, 2 = MAIL, 3 = RCPT
         heloName = "";
@@ -923,7 +925,6 @@ class SmtpSession {
             return true;
         }
         string tmpPath = cat(cat(cat(spoolDir, "/."), queueid), ".tmp");
-        int64 maxBytes = 104857600; // 100 MiB, matches the advertised SIZE
         Task<string> recvTask = spawn SmtpReceiveDataRaw(fd, tmpPath, maxBytes);
         string recvStatus = recvTask.await();
         if(recvStatus == nil || cmp(recvStatus, "ok") != 0) {
@@ -1152,7 +1153,7 @@ class SmtpSession {
             sender = "";
             recipients.clear();
             write(cat(cat("250-", domain), " greets you"));
-            write("250-SIZE 104857600");
+            write(cat("250-SIZE ", intstr(maxBytes)));
             if(len(certPath) > 0 && !tlsActive) {
                 write("250-STARTTLS");
             }
@@ -1202,7 +1203,7 @@ class SmtpSession {
                 string sz = sizeVal.before(" ");
                 Task<int64> szTask = spawn SmtpAtoiRaw(sz);
                 int64 declared = szTask.await();
-                if(declared > 104857600) {
+                if(declared > maxBytes) {
                     write("552 5.3.4 Message size exceeds fixed maximum message size");
                     return true;
                 }
@@ -1312,6 +1313,7 @@ main {
     Task<string> mailRootArg = spawn ProcessArgRaw(4);
     Task<string> spoolArg = spawn ProcessArgRaw(5);
     Task<string> certArg = spawn ProcessArgRaw(6);
+    Task<string> maxArg = spawn ProcessArgRaw(7);
 
     string address = firstArg.await();
     bool sessionMode = cmp(address, "-session") == 0;
@@ -1324,6 +1326,18 @@ main {
     string mailRoot = mailRootArg.await();
     string spoolDir = spoolArg.await();
     string certPath = certArg.await();
+    string maxStr = maxArg.await();
+    int64 maxSize = 262144000; // 250 MiB default; override with argv[7]
+    if(len(maxStr) > 0) {
+        Task<int64> maxTask = spawn SmtpAtoiRaw(maxStr);
+        maxSize = maxTask.await();
+    }
+    if(maxSize < 65536) {
+        maxSize = 65536;
+    }
+    if(maxSize > 1073741824) {
+        maxSize = 1073741824;
+    }
 
     if(len(address) == 0) {
         address = "tcp!*!2525";
@@ -1356,6 +1370,7 @@ main {
         print("o9mail smtpd: open local recipient acceptance (no keys.tab enforced)\n");
     }
     print("o9mail smtpd: raw spool directory is ", spoolDir, "\n");
+    print("o9mail smtpd: maximum message size is ", maxSize, " bytes\n");
     if(len(certPath) > 0) {
         print("o9mail smtpd: STARTTLS certificate ", certPath, "\n");
     } else {
@@ -1366,7 +1381,7 @@ main {
         Task<string> sessionIpTask = spawn SmtpRemoteIpRaw(0);
         string sessionIp = sessionIpTask.await();
         print("smtpd: session fd=0 from ", sessionIp, "\n");
-        SmtpSession session = new SmtpSession(0, sessionIp, domain, keysPath, mailRoot, spoolDir, certPath);
+        SmtpSession session = new SmtpSession(0, sessionIp, domain, keysPath, mailRoot, spoolDir, certPath, maxSize);
         session.run();
         print("smtpd: session closed\n");
     } else {
@@ -1388,7 +1403,7 @@ main {
                 Task<string> ipTask = spawn SmtpRemoteIpRaw(connFd);
                 string clientIp = ipTask.await();
                 print("smtpd: accepted connection fd=", connFd, " from ", clientIp, "\n");
-                SmtpSession session = new SmtpSession(connFd, clientIp, domain, keysPath, mailRoot, spoolDir, certPath);
+                SmtpSession session = new SmtpSession(connFd, clientIp, domain, keysPath, mailRoot, spoolDir, certPath, maxSize);
                 session.run();
                 print("smtpd: session closed fd=", connFd, "\n");
             }
