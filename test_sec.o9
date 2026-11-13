@@ -2,6 +2,29 @@ import "stdlib/process.o9";
 import "stdlib/string.o9";
 import "security.o9";
 
+function WriteFileRaw(string path, string data) int64 {
+    int64 ok;
+    c {
+        char *p;
+        int fd;
+        vlong n;
+
+        ok = -1;
+        p = o9_string_cstr(path);
+        if(p != nil){
+            fd = create(p, OWRITE, 0600);
+            if(fd >= 0){
+                n = o9_string_len(data);
+                if(write(fd, o9_string_data(data), n) == n)
+                    ok = 0;
+                close(fd);
+            }
+            free(p);
+        }
+    }
+    return ok;
+}
+
 main {
     print("=== Testing DKIM, SPF, DMARC in o9 ===\n");
     string domain = "dev9p.rentonsoftworks.coin";
@@ -18,6 +41,15 @@ main {
     Task<string> verTask = spawn DkimVerifyMessage(signedMsg);
     string report = verTask.await();
     print("Verification report:\n", report, "\n");
+
+    print("2b. Verifying DKIM from a spool file...\n");
+    Task<int64> writeTask = spawn WriteFileRaw("/tmp/o9dkim-test.eml", signedMsg);
+    writeTask.await();
+    String signedString = new String(signedMsg);
+    string head = signedString.slice(0, 4096);
+    Task<string> fileVerTask = spawn DkimVerifyFile(head, "/tmp/o9dkim-test.eml");
+    string fileReport = fileVerTask.await();
+    print("Streaming verification report:\n", fileReport, "\n");
 
     print("3. Verifying SPF for 127.0.0.1...\n");
     Task<string> spfTask = spawn SpfVerifyClient("127.0.0.1", domain);

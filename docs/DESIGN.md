@@ -92,12 +92,14 @@ length-prefixed hex AEAD record. Mailfs reads one block at a time into a
 preallocated buffer and re-seals the message as `O9VAULT2` under the user's
 vault key using the same chunk shape. The vault reseal writes `path.tmp` and
 renames it with `dirwstat`, so a crash cannot truncate the readable copy. The
-50 MiB SMTP cap is a DKIM limit, not a format limit: verification still
-canonicalizes the whole message, so a streaming verifier is the next step
-before raising it further.
+100 MiB SMTP cap is bounded by the spool and the 9P read path, not by DKIM:
+verification canonicalizes and hashes the body incrementally from the spool
+file, and delivery reads that file in 1 MiB chunks. The 9P reader still
+assembles a whole plaintext message for `inbox/message`; ranged decryption is
+the next step for constant-memory reading.
 
-Before production, add a streaming DKIM verifier, binary rather than hex chunk
-records, message paging, deletion and quota controls, per-user rate limits,
+Before production, add binary rather than hex chunk records, ranged 9P
+decryption, message paging, deletion and quota controls, per-user rate limits,
 session expiry and cleanup, and a test of multiuser isolation and restart
 recovery on 9front. Today `mailfs` is an authenticated encrypted mailbox
 prototype, not a general-purpose mail server.

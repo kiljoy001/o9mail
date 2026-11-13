@@ -239,7 +239,7 @@ function DkimSignMessage(string domain, string selector, string keyPath, string 
     return out;
 }
 
-function DkimVerifyMessage(string rfc822) string {
+function DkimVerifyCore(string rfc822, string bodyPath) string {
     use { sec mp }
     string out;
     c {
@@ -249,6 +249,7 @@ function DkimVerifyMessage(string rfc822) string {
         };
 
         char *c_msg = o9_string_cstr(rfc822);
+        char *c_bodypath = o9_string_cstr(bodyPath);
         char *report = nil;
         RSApub *pub = nil;
 
@@ -341,43 +342,124 @@ function DkimVerifyMessage(string rfc822) string {
         }
 
         /* 3. Verify Body Hash */
-        int blen = strlen(body);
-        char *cbody = malloc(blen + 4);
-        int opos = 0;
-        char *bp = body;
-        while(*bp != 0){
-            char *eol = strchr(bp, '\n');
-            int lsize = (eol != nil) ? (eol - bp) : strlen(bp);
-            int in_sp = 0;
-            int lstart = opos;
-            for(int i = 0; i < lsize; i++){
-                char c = bp[i];
-                if(c == '\r') continue;
-                if(c == ' ' || c == '\t'){
-                    if(!in_sp){ cbody[opos++] = ' '; in_sp = 1; }
-                } else {
-                    cbody[opos++] = c; in_sp = 0;
+        uchar b_digest[SHA2_256dlen];
+        char calc_bh[128];
+        int cbhlen;
+
+        if(c_bodypath != nil && c_bodypath[0] != 0){
+            /* Stream the body from disk: canonicalize and hash in O(1)
+             * memory so verification does not need a second full copy. */
+            int bfd = open(c_bodypath, OREAD);
+            long bodyoff = -1;
+            if(bfd < 0){
+                report = smprint("fail\n%s\n%s\ncannot open body file", domain, selector);
+                goto dkim_ver_finish;
+            }
+            if(body != nil && body >= c_msg && body <= c_msg + strlen(c_msg))
+                bodyoff = body - c_msg;
+            if(bodyoff < 0){
+                char *probe = malloc(1<<20);
+                int pn = probe != nil ? read(bfd, probe, 1<<20) : -1;
+                if(pn > 0){
+                    probe[pn] = 0;
+                    char *sep = strstr(probe, "\r\n\r\n");
+                    if(sep != nil)
+                        bodyoff = sep + 4 - probe;
+                    else {
+                        sep = strstr(probe, "\n\n");
+                        if(sep != nil)
+                            bodyoff = sep + 2 - probe;
+                    }
+                }
+                if(probe != nil) free(probe);
+            }
+            if(bodyoff < 0)
+                bodyoff = 0;
+            seek(bfd, bodyoff, 0);
+
+            DigestState *st = nil;
+            int pending_empty = 0, line_has = 0, pending_space = 0;
+            uchar crlfbytes[2] = {'\r', '\n'};
+            uchar spacebyte = ' ';
+            char *sbuf = malloc(65536);
+            int sn;
+            while(sbuf != nil && (sn = read(bfd, sbuf, 65536)) > 0){
+                for(int si = 0; si < sn; si++){
+                    char sc = sbuf[si];
+                    if(sc == '\r')
+                        continue;
+                    if(sc == '\n'){
+                        if(line_has){
+                            for(int k = 0; k < pending_empty; k++)
+                                st = sha2_256(crlfbytes, 2, nil, st);
+                            pending_empty = 0;
+                            st = sha2_256(crlfbytes, 2, nil, st);
+                            line_has = 0;
+                        } else {
+                            pending_empty++;
+                        }
+                        pending_space = 0;
+                        continue;
+                    }
+                    if(sc == ' ' || sc == '\t'){
+                        pending_space = 1;
+                        continue;
+                    }
+                    if(!line_has){
+                        for(int k = 0; k < pending_empty; k++)
+                            st = sha2_256(crlfbytes, 2, nil, st);
+                        pending_empty = 0;
+                        line_has = 1;
+                    }
+                    if(pending_space){
+                        st = sha2_256(&spacebyte, 1, nil, st);
+                        pending_space = 0;
+                    }
+                    st = sha2_256((uchar*)&sc, 1, nil, st);
                 }
             }
-            while(opos > lstart && cbody[opos-1] == ' ') opos--;
-            cbody[opos++] = '\r';
-            cbody[opos++] = '\n';
-            if(eol == nil) break;
-            bp = eol + 1;
-        }
-        while(opos >= 4 && cbody[opos-4] == '\r' && cbody[opos-3] == '\n' && cbody[opos-2] == '\r' && cbody[opos-1] == '\n'){
-            opos -= 2;
-        }
-        if(opos == 2 && cbody[0] == '\r' && cbody[1] == '\n')
-            opos = 0;
-        cbody[opos] = 0;
+            if(line_has)
+                st = sha2_256(crlfbytes, 2, nil, st);
+            if(sbuf != nil) free(sbuf);
+            close(bfd);
+            sha2_256(nil, 0, b_digest, st);
+        } else {
+            int blen = strlen(body);
+            char *cbody = malloc(blen + 4);
+            int opos = 0;
+            char *bp = body;
+            while(*bp != 0){
+                char *eol = strchr(bp, '\n');
+                int lsize = (eol != nil) ? (eol - bp) : strlen(bp);
+                int in_sp = 0;
+                int lstart = opos;
+                for(int i = 0; i < lsize; i++){
+                    char c = bp[i];
+                    if(c == '\r') continue;
+                    if(c == ' ' || c == '\t'){
+                        if(!in_sp){ cbody[opos++] = ' '; in_sp = 1; }
+                    } else {
+                        cbody[opos++] = c; in_sp = 0;
+                    }
+                }
+                while(opos > lstart && cbody[opos-1] == ' ') opos--;
+                cbody[opos++] = '\r';
+                cbody[opos++] = '\n';
+                if(eol == nil) break;
+                bp = eol + 1;
+            }
+            while(opos >= 4 && cbody[opos-4] == '\r' && cbody[opos-3] == '\n' && cbody[opos-2] == '\r' && cbody[opos-1] == '\n'){
+                opos -= 2;
+            }
+            if(opos == 2 && cbody[0] == '\r' && cbody[1] == '\n')
+                opos = 0;
+            cbody[opos] = 0;
 
-        uchar b_digest[SHA2_256dlen];
-        sha2_256((uchar*)cbody, opos, b_digest, nil);
-        free(cbody);
+            sha2_256((uchar*)cbody, opos, b_digest, nil);
+            free(cbody);
+        }
 
-        char calc_bh[128];
-        int cbhlen = enc64(calc_bh, sizeof calc_bh, b_digest, sizeof b_digest);
+        cbhlen = enc64(calc_bh, sizeof calc_bh, b_digest, sizeof b_digest);
         calc_bh[cbhlen] = 0;
 
         if(strcmp(calc_bh, bh_val) != 0){
@@ -581,12 +663,23 @@ function DkimVerifyMessage(string rfc822) string {
     dkim_ver_finish:
         if(pub != nil) rsapubfree(pub);
         if(c_msg != nil) free(c_msg);
+        if(c_bodypath != nil) free(c_bodypath);
         if(report != nil){
             out = o9_string_from_c(report);
             free(report);
         }
     }
     return out;
+}
+
+function DkimVerifyMessage(string rfc822) string {
+    Task<string> t = spawn DkimVerifyCore(rfc822, "");
+    return t.await();
+}
+
+function DkimVerifyFile(string rfc822, string bodyPath) string {
+    Task<string> t = spawn DkimVerifyCore(rfc822, bodyPath);
+    return t.await();
 }
 
 function SpfVerifyClient(string clientIp, string senderDomain) string {

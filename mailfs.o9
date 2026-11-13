@@ -650,7 +650,7 @@ function MailStageRaw(string old, int64 offset, string part) string {
         n = o9_string_len(part);
         out = nil;
         if(offset >= 0 && offset <= before && n >= 0 &&
-           offset+n <= 52428800){
+           offset+n <= 104857600){
             size = before > offset+n ? before : offset+n;
             out = o9_string_new(nil, size);
             if(out != nil){
@@ -741,7 +741,7 @@ function MailEnvelopeRaw(string source, string raw) string {
         if(source != nil && raw != nil){
             ns = o9_string_len(source);
             nr = o9_string_len(raw);
-            if(ns >= 0 && ns <= 512 && nr >= 0 && nr <= 52428800){
+            if(ns >= 0 && ns <= 512 && nr >= 0 && nr <= 104857600){
                 out = o9_string_new(nil, 10 + ns + nr);
                 if(out != nil){
                     p = o9_string_data(out);
@@ -1543,7 +1543,7 @@ class MailView {
         }
         if(cmp(path, "inbox/commit") == 0) {
             string draft = staged.get(id);
-            if(len(draft) == 0 || len(draft) > 52428800) { return -1; }
+            if(len(draft) == 0 || len(draft) > 104857600) { return -1; }
             string existing = disk.ids(userDir(principal));
             string source = stagedSource.get(id);
             Vault v = vaults.get(id);
