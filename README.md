@@ -63,7 +63,7 @@ It enables standalone 9front nodes to participate directly in the modern federat
 ## Core Components
 
 ### 1. `smtpd.o9` (Inbound SMTP Daemon)
-* **RFC 5321 Engine**: Multi-session concurrency over Plan 9 `/net/tcp` with clean state transitions (`HELO`/`EHLO`, `MAIL FROM`, `RCPT TO`, `DATA`, `QUIT`, `RSET`).
+* **RFC 5321 Engine**: Clean state transitions (`HELO`/`EHLO`, `MAIL FROM`, `RCPT TO`, `DATA`, `QUIT`, `RSET`) in two deployment modes: a built-in single-process listener, or one process per connection under `aux/listen1` for true concurrency.
 * **STARTTLS (RFC 3207)**: When started with a certificate path, `EHLO` advertises `STARTTLS`; a successful upgrade resets the session and requires a fresh `EHLO`. The matching RSA private key is read from the user's factotum (`service=tls`).
 * **Connection Introspection**: Queries `/net/tcp/<conv>/remote` to determine the remote client IP address dynamically.
 * **Security Evaluation**:
@@ -340,6 +340,21 @@ cat /tmp/tlskey > /mnt/factotum/ctl
 
 Without the certificate argument, `smtpd` does not advertise or accept
 STARTTLS. Client certificates are not requested.
+
+The built-in listener handles one session at a time, relying on the five-minute
+idle timeout to release a stuck client. For concurrent sessions, run one
+process per connection with `aux/listen1` and the `-session` mode:
+
+```rc
+aux/listen1 -t tcp!*!25 /usr/scott/bin/amd64/smtpd smtpd -session \
+	mydomain.org /mail/o9mail/trusted_keys.tab \
+	/usr/scott/mail/o9mail /tmp/o9spool /sys/lib/tls/mail.pem &
+```
+
+`-t` keeps the listener running as the invoking user so it can read the
+factotum key and write the spool; start it as a dedicated mail user. In this
+mode `aux/listen1` supplies the connection on fd 0, logs go to the listener's
+stderr, and each connection gets its own `smtpd` process.
 
 ### 4. Start the 9P Mailbox Service
 ```rc

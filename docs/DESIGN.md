@@ -43,6 +43,11 @@ and paging are future work. A digest collision or two identical deliveries
 in the same account can coalesce, so a later version should use IMAP UID and
 UIDVALIDITY as the primary source key.
 
+Inbound `smtpd` can own its listener (one session at a time, released by the
+five-minute idle timeout) or run in `-session` mode under `aux/listen1`, which
+gives each connection a separate process with the connection on fd 0. Session
+mode sends logs to the listener's stderr so they never enter the SMTP stream.
+
 For SMTP delivery, `smtpout` talks RFC 5321 directly and `mailq` owns the
 outbound retry queue. The two directories are deliberately separate:
 `smtpd`'s spool is the local inbound drop for recipients with no unlocked

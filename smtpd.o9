@@ -255,8 +255,18 @@ function SmtpAtoiRaw(string s) int64 {
     return v;
 }
 
-function SmtpEnsureDirRaw(string path) int64 {
+// aux/listen1 gives the service the connection on fd 0 and fd 1.  Session
+// mode keeps fd 0 for SMTP and sends logs to the listener's stderr.
+function SmtpLogToStderrRaw() int64 {
     int64 ok;
+    c {
+        dup(2, 1);
+        ok = 0;
+    }
+    return ok;
+}
+
+function SmtpEnsureDirRaw(string path) int64 {    int64 ok;
     c {
         char *p;
         Dir *d;
@@ -1134,14 +1144,19 @@ class SmtpSession {
 }
 
 main {
-    Task<string> addrArg = spawn ProcessArgRaw(1);
+    Task<string> firstArg = spawn ProcessArgRaw(1);
     Task<string> domainArg = spawn ProcessArgRaw(2);
     Task<string> keysArg = spawn ProcessArgRaw(3);
     Task<string> mailRootArg = spawn ProcessArgRaw(4);
     Task<string> spoolArg = spawn ProcessArgRaw(5);
     Task<string> certArg = spawn ProcessArgRaw(6);
 
-    string address = addrArg.await();
+    string address = firstArg.await();
+    bool sessionMode = cmp(address, "-session") == 0;
+    if(sessionMode) {
+        Task<int64> logTask = spawn SmtpLogToStderrRaw();
+        logTask.take();
+    }
     string domain = domainArg.await();
     string keysPath = keysArg.await();
     string mailRoot = mailRootArg.await();
@@ -1167,7 +1182,11 @@ main {
         spoolDir = "/tmp/o9spool";
     }
 
-    print("o9mail smtpd starting on ", address, " (domain: ", domain, ")\n");
+    if(sessionMode) {
+        print("o9mail smtpd: session mode (domain: ", domain, ")\n");
+    } else {
+        print("o9mail smtpd starting on ", address, " (domain: ", domain, ")\n");
+    }
     if(len(keysPath) > 0) {
         print("o9mail smtpd: recipient validation via ", keysPath, "\n");
         print("o9mail smtpd: hybrid vault ingress target: ", mailRoot, "\n");
@@ -1180,6 +1199,15 @@ main {
     } else {
         print("o9mail smtpd: STARTTLS disabled (no certificate path)\n");
     }
+
+    if(sessionMode) {
+        Task<string> sessionIpTask = spawn SmtpRemoteIpRaw(0);
+        string sessionIp = sessionIpTask.await();
+        print("smtpd: session fd=0 from ", sessionIp, "\n");
+        SmtpSession session = new SmtpSession(0, sessionIp, domain, keysPath, mailRoot, spoolDir, certPath);
+        session.run();
+        print("smtpd: session closed\n");
+    } else {
 
     Task<string> announced = spawn SmtpAnnounceRaw(address);
     string token = announced.await();
@@ -1203,5 +1231,6 @@ main {
                 print("smtpd: session closed fd=", connFd, "\n");
             }
         }
+    }
     }
 }
