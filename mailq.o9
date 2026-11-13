@@ -91,19 +91,36 @@ function MailqReadRaw(string path, int64 max) string {
 function MailqWriteRaw(string path, string data) int64 {
     int64 ok;
     c {
-        char *p;
+        char *p, *base;
+        char tmp[512];
         int fd;
         vlong n;
+        Dir *dt;
 
         ok = -1;
         p = o9_string_cstr(path);
         if(p != nil && data != nil){
-            fd = create(p, OWRITE, 0600);
+            snprint(tmp, sizeof tmp, "%s.tmp", p);
+            fd = create(tmp, OWRITE, 0600);
             if(fd >= 0){
                 n = write(fd, o9_string_data(data), o9_string_len(data));
                 close(fd);
-                if(n == o9_string_len(data))
-                    ok = 0;
+                if(n == o9_string_len(data)){
+                    base = strrchr(p, '/');
+                    if(base != nil)
+                        base++;
+                    else
+                        base = p;
+                    dt = dirstat(tmp);
+                    if(dt != nil){
+                        dt->name = base;
+                        if(dirwstat(tmp, dt) >= 0)
+                            ok = 0;
+                        free(dt);
+                    }
+                }
+                if(ok < 0)
+                    remove(tmp);
             }
             free(p);
         }
@@ -159,7 +176,7 @@ function MailqRenameRaw(string path, string newname) int64 {
             d = dirstat(p);
             if(d != nil){
                 d->name = n;
-                ok = dirwstat(p, d);
+                ok = dirwstat(p, d) >= 0 ? 0 : -1;
                 free(d);
             }
         }

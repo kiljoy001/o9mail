@@ -492,9 +492,10 @@ function SmtpQueueWriteRaw(string queueDir, string id, string sender, string rcp
     int64 out;
     c {
         char *dir, *mid, *s, *r, *d;
-        char path[256];
+        char path[256], tmp[256], base[64];
         int fd;
-        Dir *st;
+        vlong n;
+        Dir *st, *dt;
 
         out = -1;
         dir = o9_string_cstr(queueDir);
@@ -513,16 +514,28 @@ function SmtpQueueWriteRaw(string queueDir, string id, string sender, string rcp
                 free(st);
             }
 
-            snprint(path, sizeof path, "%s/%s.eml", dir, mid);
-            fd = create(path, OWRITE, 0600);
+            snprint(base, sizeof base, "%s.eml", mid);
+            snprint(path, sizeof path, "%s/%s", dir, base);
+            snprint(tmp, sizeof tmp, "%s/.%s.tmp", dir, mid);
+            fd = create(tmp, OWRITE, 0600);
             if(fd >= 0){
                 if(s != nil && s[0] != '\0')
                     fprint(fd, "Return-Path: <%s>\r\n", s);
                 if(r != nil && r[0] != '\0')
                     fprint(fd, "X-Envelope-To: <%s>\r\n", r);
-                write(fd, d, o9_string_len(rfc822));
+                n = write(fd, d, o9_string_len(rfc822));
                 close(fd);
-                out = o9_string_len(rfc822);
+                if(n == o9_string_len(rfc822)){
+                    dt = dirstat(tmp);
+                    if(dt != nil){
+                        dt->name = base;
+                        if(dirwstat(tmp, dt) >= 0)
+                            out = n;
+                        free(dt);
+                    }
+                }
+                if(out < 0)
+                    remove(tmp);
             }
         }
         if(dir != nil) free(dir);
