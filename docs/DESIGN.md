@@ -86,13 +86,13 @@ mismatch is a transient failure, so `mailq` keeps the message queued until an
 operator fixes the pin. Without `-pin`, outbound TLS is opportunistic and
 does not authenticate the peer.
 
-Inbound mail is stored as `O9SEAL2`: a header with the plaintext length and
+Inbound mail is stored as `O9SEAL3`: a header with the plaintext length and
 RSA-sealed message key, followed by 1 MiB plaintext blocks, each a
 length-prefixed hex AEAD record. Mailfs reads one block at a time into a
-preallocated buffer and re-seals the message as `O9VAULT2` under the user's
+preallocated buffer and re-seals the message as `O9VAULT3` under the user's
 vault key using the same chunk shape. The vault reseal writes `path.tmp` and
 renames it with `dirwstat`, so a crash cannot truncate the readable copy. The
-The SMTP cap defaults to 250 MiB and can be raised to 1 GiB per daemon. It is
+The SMTP cap defaults to 250 MiB and can be raised to 4 GiB per daemon. It is
 bounded by the spool and the 9P read path, not by DKIM: verification
 canonicalizes and hashes the body incrementally from the spool file, and
 delivery reads that file in 1 MiB chunks. `inbox/message` is a live file whose
@@ -101,8 +101,8 @@ passes the 9P read offset and count, and mailfs decrypts only the chunk that
 covers that range. Reading a large message therefore costs one chunk of
 plaintext plus the record headers, not the whole message.
 
-Before production, add binary rather than hex chunk records, a cached chunk
-index so a ranged read does not walk every preceding record header, message
-paging, deletion and quota controls, per-user rate limits, session expiry and
-cleanup, and a test of multiuser isolation and restart recovery on 9front. Today `mailfs` is an authenticated encrypted mailbox
+Before production, add a cached chunk index so a ranged read does not walk
+every preceding record header, message paging, deletion and quota controls,
+per-user rate limits, session expiry and cleanup, and a test of multiuser
+isolation and restart recovery on 9front. Today `mailfs` is an authenticated encrypted mailbox
 prototype, not a general-purpose mail server.

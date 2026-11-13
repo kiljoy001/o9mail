@@ -1,4 +1,5 @@
 import "stdlib/process.o9";
+import "stdlib/collections.o9";
 import "stdlib/string.o9";
 import "stdlib/net.o9";
 import "security.o9";
@@ -603,6 +604,44 @@ function SmtpPrivateDirRaw(string path) int64 {
 }
 
 
+function SmtpHexToBinRaw(string hex) string {
+    string out;
+    c {
+        char *h, *o;
+        vlong n, i;
+        int hi, lo;
+
+        out = nil;
+        n = o9_string_len(hex);
+        if(n > 0 && n % 2 == 0){
+            h = o9_string_data(hex);
+            out = o9_string_new(nil, n/2);
+            if(out != nil){
+                o = o9_string_data(out);
+                for(i = 0; i < n; i += 2){
+                    hi = h[i];
+                    lo = h[i+1];
+                    if(hi >= '0' && hi <= '9') hi -= '0';
+                    else if(hi >= 'a' && hi <= 'f') hi = hi - 'a' + 10;
+                    else if(hi >= 'A' && hi <= 'F') hi = hi - 'A' + 10;
+                    else hi = -1;
+                    if(lo >= '0' && lo <= '9') lo -= '0';
+                    else if(lo >= 'a' && lo <= 'f') lo = lo - 'a' + 10;
+                    else if(lo >= 'A' && lo <= 'F') lo = lo - 'A' + 10;
+                    else lo = -1;
+                    if(hi < 0 || lo < 0){
+                        o9_string_release(out);
+                        out = nil;
+                        break;
+                    }
+                    o[i/2] = (hi << 4) | lo;
+                }
+            }
+        }
+    }
+    return out;
+}
+
 function SmtpFileOpenRaw(string path) int64 {
     int64 fd;
     c {
@@ -789,10 +828,14 @@ class SmtpSession {
         if(len(enc) == 0) {
             return false;
         }
+        Task<string> binTask = spawn SmtpHexToBinRaw(enc);
+        string bin = binTask.await();
+        if(bin == nil || len(bin) == 0) {
+            return false;
+        }
         string line = cat(intstr(len(part)), " ");
-        line = cat(line, cat(intstr(len(enc)), "\n"));
-        line = cat(line, enc);
-        line = cat(line, "\n");
+        line = cat(line, cat(intstr(len(bin)), "\n"));
+        line = cat(line, bin);
         Task<int64> w = spawn SmtpFileAppendRaw(fd, line);
         return w.await() >= 0;
     }
@@ -810,7 +853,7 @@ class SmtpSession {
         if(fd < 0) {
             return false;
         }
-        string header = cat("O9SEAL2\n", cat(intstr(total), "\n"));
+        string header = cat("O9SEAL3\n", cat(intstr(total), "\n"));
         header = cat(header, sealedKey);
         header = cat(header, "\n");
         Task<int64> hw = spawn SmtpFileAppendRaw(fd, header);
@@ -1335,8 +1378,8 @@ main {
     if(maxSize < 65536) {
         maxSize = 65536;
     }
-    if(maxSize > 1073741824) {
-        maxSize = 1073741824;
+    if(maxSize > 4294967296) {
+        maxSize = 4294967296;
     }
 
     if(len(address) == 0) {

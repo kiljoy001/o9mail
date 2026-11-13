@@ -284,14 +284,86 @@ function MailFileReadNHexRaw(int64 fd, int64 nchars) string {
     return out;
 }
 
-function MailFileSeekRaw(int64 fd, int64 off) int64 {
-    int64 ok;
+function MailFileReadNBytesRaw(int64 fd, int64 n) string {
+    string out;
     c {
-        ok = -1;
-        if(fd >= 0 && off >= 0)
-            ok = seek((int)fd, off, 0);
+        char *buf;
+        vlong got;
+
+        out = nil;
+        if(fd >= 0 && n > 0 && n < 64*1024*1024){
+            buf = malloc(n);
+            if(buf != nil){
+                got = readn((int)fd, buf, n);
+                if(got == n)
+                    out = o9_string_new(buf, n);
+                free(buf);
+            }
+        }
     }
-    return ok;
+    return out;
+}
+
+function MailHexToBinRaw(string hex) string {
+    string out;
+    c {
+        char *h, *o;
+        vlong n, i;
+        int hi, lo;
+
+        out = nil;
+        n = o9_string_len(hex);
+        if(n > 0 && n % 2 == 0){
+            h = o9_string_data(hex);
+            out = o9_string_new(nil, n/2);
+            if(out != nil){
+                o = o9_string_data(out);
+                for(i = 0; i < n; i += 2){
+                    hi = h[i];
+                    lo = h[i+1];
+                    if(hi >= '0' && hi <= '9') hi -= '0';
+                    else if(hi >= 'a' && hi <= 'f') hi = hi - 'a' + 10;
+                    else if(hi >= 'A' && hi <= 'F') hi = hi - 'A' + 10;
+                    else hi = -1;
+                    if(lo >= '0' && lo <= '9') lo -= '0';
+                    else if(lo >= 'a' && lo <= 'f') lo = lo - 'a' + 10;
+                    else if(lo >= 'A' && lo <= 'F') lo = lo - 'A' + 10;
+                    else lo = -1;
+                    if(hi < 0 || lo < 0){
+                        o9_string_release(out);
+                        out = nil;
+                        break;
+                    }
+                    o[i/2] = (hi << 4) | lo;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+function MailBinToHexRaw(string bin) string {
+    string out;
+    c {
+        static char *hexd = "0123456789abcdef";
+        char *b, *o;
+        vlong n, i;
+
+        out = nil;
+        n = o9_string_len(bin);
+        if(n >= 0){
+            out = o9_string_new(nil, n*2);
+            if(out != nil){
+                b = o9_string_data(bin);
+                o = o9_string_data(out);
+                for(i = 0; i < n; i++){
+                    o[2*i] = hexd[(b[i] >> 4) & 0xf];
+                    o[2*i+1] = hexd[b[i] & 0xf];
+                }
+            }
+        }
+    }
+    return out;
 }
 
 function MailFileSkipRaw(int64 fd, int64 n) int64 {
@@ -303,6 +375,48 @@ function MailFileSkipRaw(int64 fd, int64 n) int64 {
     }
     return ok;
 }
+
+function MailChunkSkipRaw(int64 fd, int64 n, int64 binary) int64 {
+    int64 skip;
+    Task<int64> t;
+
+    skip = n;
+    if(binary == 0) {
+        skip = n + 1;
+    }
+    t = spawn MailFileSkipRaw(fd, skip);
+    return t.await();
+}
+
+function MailReadChunkEncodedRaw(int64 fd, int64 n, int64 binary) string {
+    string hex;
+    Task<string> h;
+
+    hex = nil;
+    if(binary != 0) {
+        Task<string> b = spawn MailFileReadNBytesRaw(fd, n);
+        string bytes = b.await();
+        if(bytes != nil && len(bytes) == n) {
+            Task<string> hx = spawn MailBinToHexRaw(bytes);
+            hex = hx.await();
+        }
+    } else {
+        h = spawn MailFileReadNHexRaw(fd, n);
+        hex = h.await();
+    }
+    return hex;
+}
+
+function MailFileSeekRaw(int64 fd, int64 off) int64 {
+    int64 ok;
+    c {
+        ok = -1;
+        if(fd >= 0 && off >= 0)
+            ok = seek((int)fd, off, 0);
+    }
+    return ok;
+}
+
 
 function MailByteAtRaw(string s, int64 i) int64 {
     int64 v;
@@ -427,7 +541,7 @@ function MailSeal2KeyRaw(string path) string {
     }
     Task<string> magicTask = spawn MailFileReadLineRaw(fd, 16);
     string magic = magicTask.await();
-    if(magic == nil || cmp(magic, "O9SEAL2") != 0) {
+    if(magic == nil || (cmp(magic, "O9SEAL2") != 0 && cmp(magic, "O9SEAL3") != 0)) {
         Task<int64> c0 = spawn MailFileCloseRaw(fd);
         c0.await();
         return nil;
@@ -449,7 +563,12 @@ function MailSeal2RangeRaw(string key, string path, int64 offset, int64 count) s
     }
     Task<string> magicTask = spawn MailFileReadLineRaw(fd, 16);
     string magic = magicTask.await();
-    if(magic == nil || cmp(magic, "O9SEAL2") != 0) {
+    bool binary = false;
+    int64 binFlag = 0;
+    if(magic != nil && cmp(magic, "O9SEAL3") == 0) {
+        binary = true;
+        binFlag = 1;
+    } else if(magic == nil || cmp(magic, "O9SEAL2") != 0) {
         Task<int64> c0 = spawn MailFileCloseRaw(fd);
         c0.await();
         return nil;
@@ -472,11 +591,13 @@ function MailSeal2RangeRaw(string key, string path, int64 offset, int64 count) s
     string n0s = lf.field(" ", 0);
     string h0s = lf.field(" ", 1);
     Task<int64> n0t = spawn MailAtoiRaw(n0s);
-    int64 n0 = n0t.await();
+    int64 n0;
+    n0 = n0t.await();
     Task<int64> h0t = spawn MailAtoiRaw(h0s);
-    int64 h0 = h0t.await();
-    Task<string> hex0Task = spawn MailFileReadNHexRaw(fd, h0);
-    string hex0 = hex0Task.await();
+    int64 h0;
+    h0 = h0t.await();
+    Task<string> hx0 = spawn MailReadChunkEncodedRaw(fd, h0, binFlag);
+    string hex0 = hx0.await();
     string first = decrypt(key, hex0);
     if(first == nil || len(first) < 10) {
         Task<int64> c2 = spawn MailFileCloseRaw(fd);
@@ -523,13 +644,13 @@ function MailSeal2RangeRaw(string key, string path, int64 offset, int64 count) s
                 if(n <= 0 || h <= 0) {
                     done = true;
                 } else if(plainOff + n <= wantStart) {
-                    Task<int64> skipTask = spawn MailFileSkipRaw(fd, h + 1);
+                    Task<int64> skipTask = spawn MailChunkSkipRaw(fd, h, binFlag);
                     if(skipTask.await() < 0) {
                         done = true;
                     }
                 } else {
-                    Task<string> hexTask = spawn MailFileReadNHexRaw(fd, h);
-                    string hex = hexTask.await();
+                    Task<string> hxTask = spawn MailReadChunkEncodedRaw(fd, h, binFlag);
+                    string hex = hxTask.await();
                     part = decrypt(key, hex);
                     if(part == nil) {
                         done = true;
@@ -575,7 +696,10 @@ function MailUnsealFileRaw(string user, string path) string {
     }
     Task<string> magicTask = spawn MailFileReadLineRaw(fd, 16);
     string magic = magicTask.await();
-    if(magic == nil || cmp(magic, "O9SEAL2") != 0) {
+    bool binary = false;
+    if(magic != nil && cmp(magic, "O9SEAL3") == 0) {
+        binary = true;
+    } else if(magic == nil || cmp(magic, "O9SEAL2") != 0) {
         Task<int64> c0 = spawn MailFileCloseRaw(fd);
         c0.await();
         return nil;
@@ -595,6 +719,10 @@ function MailUnsealFileRaw(string user, string path) string {
     }
     Task<string> bufTask = spawn MailBufNewRaw(total);
     string out = bufTask.await();
+    int64 binFlag = 0;
+    if(binary) {
+        binFlag = 1;
+    }
     int64 off = 0;
     bool ok = true;
     while(off < total && ok) {
@@ -602,15 +730,15 @@ function MailUnsealFileRaw(string user, string path) string {
         string nStr = nTask.await();
         String nf = new String(nStr);
         string plainField = nf.field(" ", 0);
-        string hexField = nf.field(" ", 1);
+        string cipherField = nf.field(" ", 1);
         Task<int64> nAtoi = spawn MailAtoiRaw(plainField);
         int64 n = nAtoi.await();
-        Task<int64> hAtoi = spawn MailAtoiRaw(hexField);
-        int64 hexlen = hAtoi.await();
-        if(n <= 0 || hexlen <= 0 || off + n > total) {
+        Task<int64> cAtoi = spawn MailAtoiRaw(cipherField);
+        int64 clen = cAtoi.await();
+        if(n <= 0 || clen <= 0 || off + n > total) {
             ok = false;
         } else {
-            Task<string> hexTask = spawn MailFileReadNHexRaw(fd, hexlen);
+            Task<string> hexTask = spawn MailReadChunkEncodedRaw(fd, clen, binFlag);
             string hex = hexTask.await();
             if(hex == nil || len(hex) == 0) {
                 ok = false;
@@ -1178,6 +1306,21 @@ class MailDisk {
         return t.await();
     }
 
+    method string fileReadNBytes(int64 fd, int64 n) {
+        Task<string> t = spawn MailFileReadNBytesRaw(fd, n);
+        return t.await();
+    }
+
+    method string hexToBin(string hex) {
+        Task<string> t = spawn MailHexToBinRaw(hex);
+        return t.await();
+    }
+
+    method string binToHex(string bin) {
+        Task<string> t = spawn MailBinToHexRaw(bin);
+        return t.await();
+    }
+
     method int64 fileSkip(int64 fd, int64 n) {
         Task<int64> t = spawn MailFileSkipRaw(fd, n);
         return t.await();
@@ -1463,7 +1606,7 @@ class MailView {
         if(fd < 0) {
             return false;
         }
-        string header = cat("O9VAULT2\n", cat(intstr(len(plain)), "\n"));
+        string header = cat("O9VAULT3\n", cat(intstr(len(plain)), "\n"));
         if(disk.fileAppend(fd, header) < 0) {
             disk.fileClose(fd);
             return false;
@@ -1483,12 +1626,16 @@ class MailView {
             if(sealed == nil || len(sealed) == 0) {
                 ok = false;
             } else {
-                string line = cat(intstr(n), " ");
-                line = cat(line, cat(intstr(len(sealed)), "\n"));
-                line = cat(line, sealed);
-                line = cat(line, "\n");
-                if(disk.fileAppend(fd, line) < 0) {
+                string bin = disk.hexToBin(sealed);
+                if(bin == nil || len(bin) == 0) {
                     ok = false;
+                } else {
+                    string line = cat(intstr(n), " ");
+                    line = cat(line, cat(intstr(len(bin)), "\n"));
+                    line = cat(line, bin);
+                    if(disk.fileAppend(fd, line) < 0) {
+                        ok = false;
+                    }
                 }
             }
             off = off + n;
@@ -1517,7 +1664,12 @@ class MailView {
             return nil;
         }
         string magic = disk.fileReadLine(fd, 16);
-        if(magic == nil || cmp(magic, "O9VAULT2") != 0) {
+        bool binary = false;
+        int64 binFlag = 0;
+        if(magic != nil && cmp(magic, "O9VAULT3") == 0) {
+            binary = true;
+            binFlag = 1;
+        } else if(magic == nil || cmp(magic, "O9VAULT2") != 0) {
             disk.fileClose(fd);
             return nil;
         }
@@ -1536,7 +1688,8 @@ class MailView {
             if(n <= 0 || hexlen <= 0 || off + n > total) {
                 ok = false;
             } else {
-                string hex = disk.fileReadNHex(fd, hexlen);
+                Task<string> hexTask = spawn MailReadChunkEncodedRaw(fd, hexlen, binFlag);
+                string hex = hexTask.await();
                 if(hex == nil || len(hex) == 0) {
                     ok = false;
                 } else {
@@ -1613,7 +1766,12 @@ class MailView {
             return nil;
         }
         string magic = disk.fileReadLine(fd, 16);
-        if(magic == nil || cmp(magic, "O9VAULT2") != 0) {
+        bool binary = false;
+        int64 binFlag = 0;
+        if(magic != nil && cmp(magic, "O9VAULT3") == 0) {
+            binary = true;
+            binFlag = 1;
+        } else if(magic == nil || cmp(magic, "O9VAULT2") != 0) {
             disk.fileClose(fd);
             return nil;
         }
@@ -1665,11 +1823,13 @@ class MailView {
                     if(n <= 0 || h <= 0) {
                         done = true;
                     } else if(plainOff + n <= wantStart) {
-                        if(disk.fileSkip(fd, h + 1) < 0) {
+                        Task<int64> skipTask = spawn MailChunkSkipRaw(fd, h, binFlag);
+                        if(skipTask.await() < 0) {
                             done = true;
                         }
                     } else {
-                        string hex = disk.fileReadNHex(fd, h);
+                        Task<string> hxTask = spawn MailReadChunkEncodedRaw(fd, h, binFlag);
+                        string hex = hxTask.await();
                         part = v.open(hex);
                         if(part == nil) {
                             done = true;
@@ -1722,10 +1882,10 @@ class MailView {
             return "";
         }
         String hs = new String(head);
-        if(hs.startsWith("O9SEAL2\n")) {
+        if(hs.startsWith("O9SEAL2\n") || hs.startsWith("O9SEAL3\n")) {
             return seal2Range(id, principal, mid, encPath, offset, count);
         }
-        if(hs.startsWith("O9VAULT2\n")) {
+        if(hs.startsWith("O9VAULT2\n") || hs.startsWith("O9VAULT3\n")) {
             Vault v = vaults.get(id);
             return vault2Range(v, encPath, offset, count);
         }
@@ -1744,7 +1904,7 @@ class MailView {
         Vault v = vaults.get(session);
         String s = new String(head);
 
-        if(s.startsWith("O9SEAL2\n")) {
+        if(s.startsWith("O9SEAL2\n") || s.startsWith("O9SEAL3\n")) {
             string plain = disk.unsealFile(principal, encPath);
             if(plain != nil && len(plain) > 0) {
                 if(vaultSealFile(v, encPath, plain)) {
@@ -1754,7 +1914,7 @@ class MailView {
             return nil;
         }
 
-        if(s.startsWith("O9VAULT2\n")) {
+        if(s.startsWith("O9VAULT2\n") || s.startsWith("O9VAULT3\n")) {
             return vaultOpenFile(v, encPath);
         }
 
