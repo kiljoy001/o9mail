@@ -240,6 +240,21 @@ function SmtpReceiveDataRaw(int64 fd, string path, int64 max) string {
     return out;
 }
 
+function SmtpAtoiRaw(string s) int64 {
+    int64 v;
+    c {
+        char *p;
+
+        v = 0;
+        p = o9_string_cstr(s);
+        if(p != nil){
+            v = atoi(p);
+            free(p);
+        }
+    }
+    return v;
+}
+
 function SmtpEnsureDirRaw(string path) int64 {
     int64 ok;
     c {
@@ -1008,6 +1023,17 @@ class SmtpSession {
             if(sessionState < 1) {
                 write("503 5.5.1 Send HELO/EHLO first");
                 return true;
+            }
+            int64 sizePos = low.indexOf(" size=");
+            if(sizePos >= 0) {
+                String sizeVal = new String(low.slice(sizePos + 6, low.length() - sizePos - 6));
+                string sz = sizeVal.before(" ");
+                Task<int64> szTask = spawn SmtpAtoiRaw(sz);
+                int64 declared = szTask.await();
+                if(declared > 26214400) {
+                    write("552 5.3.4 Message size exceeds fixed maximum message size");
+                    return true;
+                }
             }
             string from = extractAddress(trimmed);
             sender = from;

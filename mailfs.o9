@@ -1119,6 +1119,9 @@ class MailView {
             }
             string senderAddr = cat(cat(principal, "@"), domain);
 
+            Task<string> hdrTask = spawn SmtpEnsureHeadersRaw(rawMsg, domain);
+            rawMsg = hdrTask.await();
+
             // Check for DKIM key to sign outbound mail
             string dkimKey = "";
             string k1 = cat(cat("/mail/o9mail/dkim_", domain), ".key");

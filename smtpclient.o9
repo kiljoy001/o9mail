@@ -23,6 +23,22 @@ function SmtpDateRaw() string {
 }
 
 
+function SmtpEnsureHeadersRaw(string rfc822, string domain) string {
+    string out = rfc822;
+    String s = new String(rfc822);
+    if(s.indexOf("\nDate:") < 0 && !s.startsWith("Date:")) {
+        Task<string> dateTask = spawn SmtpDateRaw();
+        string date = dateTask.await();
+        out = cat(cat("Date: ", cat(date, "\r\n")), out);
+    }
+    String t = new String(out);
+    if(t.indexOf("\nMessage-ID:") < 0 && !t.startsWith("Message-ID:")) {
+        string msgid = cat(cat("<", cat(salt(), cat(".", cat(domain, ">")))), "");
+        out = cat(cat("Message-ID: ", cat(msgid, "\r\n")), out);
+    }
+    return out;
+}
+
 function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string sender, string to, string rfc822, string pinFile) string {
     use { sec mp }
     string out;

@@ -72,6 +72,7 @@ It enables standalone 9front nodes to participate directly in the modern federat
   * Evaluates **DMARC (RFC 7489)** policy against the `From:` header domain.
   * Enforces `p=reject` policies immediately at the SMTP wire level (`550 5.7.1 DMARC policy violation for <domain>`), stopping spoofed emails before they reach storage.
 * **RFC 8601 Stamping**: Prepends an authenticated provenance header recording DKIM, SPF, and DMARC results to all accepted mail.
+* **Size handling**: `MAIL FROM ... SIZE=` above the advertised 25 MiB limit is rejected immediately with `552`, and DATA is streamed with the same bound.
 * **Zero-Knowledge Ingress (`O9SEAL1`)**: Generates an ephemeral 256-bit symmetric key, encrypts the message with **Monocypher XChaCha20-Poly1305**, seals the ephemeral key with the recipient's enrolled RSA-2048 public key via **`libsec` PKCS #1 v1.5**, and persists to disk. Once sealed, the server process cannot read the plaintext back.
 
 ### 2. `security.o9` (Cryptographic Security Suite)
@@ -114,6 +115,7 @@ It enables standalone 9front nodes to participate directly in the modern federat
 ### 4. `smtpout.o9` (Outbound Delivery Agent)
 * **RFC 5321 Client**: Direct delivery to remote destination MX records or smarthosts.
 * **Multiple recipients**: `TO` may be a comma-separated list. With `-s smarthost`, all recipients go in one SMTP transaction; without a smarthost each recipient gets its own MX transaction so different domains work.
+* **Header completion**: adds `Date:` and `Message-ID:` when missing, before DKIM signing, so the signature covers them.
 * **DNS MX Resolution**: Resolves MX records via native `/net/dns` lookups.
 * **Opportunistic STARTTLS**: upgrades to TLS when the remote server advertises it (including a fresh `EHLO` after the handshake).
 * **Certificate pinning**: `-pin <file>` requires the peer certificate to match an `x509 sha256=…` entry; a mismatch returns `451` and the message stays queued.

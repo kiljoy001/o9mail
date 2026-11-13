@@ -273,6 +273,8 @@ main {
         if(body == nil || len(body) == 0) {
             print("smtpout: error: empty message body\n");
         } else {
+            Task<string> hdrTask = spawn SmtpEnsureHeadersRaw(body, domain);
+            body = hdrTask.take();
             // Auto-discover DKIM key if not explicitly provided
             if(len(keyPath) == 0) {
                 string cand1 = cat(cat("/mail/o9mail/dkim_", domain), ".key");
