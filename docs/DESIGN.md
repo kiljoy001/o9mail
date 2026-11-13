@@ -52,6 +52,9 @@ have not yet reached their destination. A queue entry is `<id>.eml` with a
 attempt count, next attempt time, and last error. Transient failures back off
 from 60 seconds to 24 hours; permanent 5xx errors or the attempt limit queue a
 bounce to the envelope sender and set the original aside as `<id>.failed`.
+When a multi-recipient transaction fails permanently, `mailq` retries each
+recipient alone so only the rejected addresses are bounced and the delivered
+ones are not repeated.
 State files are 0600 and the queue directory is 0700, so an operator can read
 the queue but another user cannot. A later version should encrypt queue files
 at rest with an operator key and move the queue under the same authenticated

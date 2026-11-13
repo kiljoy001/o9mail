@@ -415,6 +415,108 @@ function MailqOneRaw(string spool, string id, string smarthost, int64 port, stri
     bool permanent = code >= 500 && code < 600;
     bool exhausted = attempts >= maxAttempts;
 
+    if(permanent) {
+        // One bad recipient must not block the rest.  The first attempt
+        // aborted before DATA, so no recipient has seen the message yet.
+        String rcptList = new String(rcpt);
+        int64 rcptCount = rcptList.count(",") + 1;
+        if(rcptCount > 1) {
+            int64 splitDelivered = 0;
+            int64 bounceIndex = 0;
+            int64 j = 0;
+            bool anyRetry = false;
+            string retryRcpts = "";
+            string retryErr = "";
+            Task<string> flagTask = spawn MailqHeaderRaw(content, "X-O9-Bounce:");
+            string splitIsBounce = flagTask.take();
+
+            while(j < rcptCount) {
+                string oneRcpt = rcptList.field(",", j);
+                String oneTrim = new String(oneRcpt);
+                oneRcpt = oneTrim.trim();
+                if(len(oneRcpt) > 0) {
+                    Task<string> dTask = spawn SmtpDeliverRaw(smarthost, port, domain, sender, oneRcpt, payload, pinFile);
+                    string oneErr = dTask.take();
+                    if(oneErr == nil || len(oneErr) == 0) {
+                        splitDelivered = splitDelivered + 1;
+                        print("mailq: split delivered ", oneRcpt, " (", id, ")\n");
+                    } else {
+                        String oe = new String(oneErr);
+                        string ocodeStr = oe.field(" ", 0);
+                        int64 ocode = 0;
+                        if(len(ocodeStr) > 0) {
+                            Task<int64> ocTask = spawn MailqAtoiRaw(ocodeStr);
+                            ocode = ocTask.take();
+                        }
+                        if(ocode >= 500 && ocode < 600) {
+                            if(len(sender) > 0 && len(splitIsBounce) == 0) {
+                                Task<string> dateTask = spawn SmtpDateRaw();
+                                string date = dateTask.take();
+                                Task<string> bTask = spawn MailqBounceText(domain, sender, oneRcpt, oneErr, payload, date);
+                                string btext = bTask.take();
+                                string bpath = cat(cat(cat(spool, "/"), cat(id, cat("-b", intstr(bounceIndex)))), "-bounce.eml");
+                                bounceIndex = bounceIndex + 1;
+                                Task<int64> bw = spawn MailqWriteRaw(bpath, btext);
+                                if(bw.take() == 0) {
+                                    print("mailq: split bounce queued for <", sender, "> (", oneRcpt, ")\n");
+                                } else {
+                                    print("mailq: split could not queue bounce for <", sender, ">\n");
+                                }
+                            } else {
+                                print("mailq: split dropping undeliverable bounce for ", oneRcpt, "\n");
+                            }
+                        } else {
+                            if(anyRetry) {
+                                retryRcpts = cat(retryRcpts, ",");
+                            }
+                            retryRcpts = cat(retryRcpts, oneRcpt);
+                            retryErr = oneErr;
+                            anyRetry = true;
+                        }
+                    }
+                }
+                j = j + 1;
+            }
+
+            if(len(retryRcpts) == 0) {
+                Task<int64> rm = spawn MailqRemoveRaw(path);
+                rm.take();
+                Task<int64> rms = spawn MailqRemoveRaw(statePath);
+                rms.take();
+                print("mailq: split finished ", id, " delivered=", splitDelivered, "\n");
+                if(splitDelivered > 0) {
+                    return 1;
+                }
+                return 3;
+            }
+
+            string newId = salt();
+            Task<int64> qw = spawn SmtpQueueWriteRaw(spool, newId, sender, retryRcpts, payload);
+            if(qw.take() < 0) {
+                print("mailq: could not rewrite ", id, " for retry\n");
+                return 3;
+            }
+            Task<int64> rmOld = spawn MailqRemoveRaw(path);
+            rmOld.take();
+            Task<int64> rmOldState = spawn MailqRemoveRaw(statePath);
+            rmOldState.take();
+            Task<int64> backoffTask2 = spawn MailqBackoffRaw(attempts);
+            int64 delay2 = backoffTask2.take();
+            string newState2 = cat(intstr(attempts), " ");
+            newState2 = cat(newState2, intstr(now + delay2));
+            newState2 = cat(newState2, " ");
+            newState2 = cat(newState2, retryErr);
+            newState2 = cat(newState2, "\n");
+            Task<int64> ws = spawn MailqWriteRaw(cat(cat(cat(spool, "/"), newId), ".state"), newState2);
+            ws.take();
+            print("mailq: split retry ", newId, " for <", retryRcpts, "> (", id, ")\n");
+            if(splitDelivered > 0) {
+                return 1;
+            }
+            return 2;
+        }
+    }
+
     if(permanent || exhausted) {
         // A bounce with a null sender cannot be bounced again.
         Task<string> bounceFlag = spawn MailqHeaderRaw(content, "X-O9-Bounce:");

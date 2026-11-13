@@ -126,6 +126,7 @@ It enables standalone 9front nodes to participate directly in the modern federat
 * **Durable state**: each message has a `<id>.state` file with attempt count, next attempt time, and last error, so a restart resumes the schedule.
 * **Bounce**: after a permanent 5xx error or the attempt limit, a bounce is queued to the envelope sender with the original message attached.
 * **One queue, many senders**: `smtpout -q <dir>` writes failed deliveries to the queue in the same envelope format `smtpd` uses for its local spool.
+* **Per-recipient failure isolation**: after a permanent multi-recipient rejection, `mailq` retries each recipient separately, keeps only the transient failures queued, and bounces only the rejected addresses.
 * **Run it**: `mailq mailq -s smarthost -p 25 -o /tmp/o9queue` runs forever; add `-1` to make one pass (useful from `cron` or a test).
 
 ### 6. `o9dkim.o9` (DKIM Keypair Generator)
