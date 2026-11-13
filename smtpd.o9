@@ -109,6 +109,35 @@ function SmtpCloseRaw(int64 fd) int64 {
     return out;
 }
 
+function SmtpTlsWrapRaw(int64 fd, string certPath) int64 {
+    use { sec mp }
+    int64 out;
+    c {
+        char *p;
+        TLSconn conn;
+        int tfd;
+
+        out = -1;
+        p = o9_string_cstr(certPath);
+        if(p != nil && fd >= 0){
+            memset(&conn, 0, sizeof conn);
+            conn.cert = readcert(p, &conn.certlen);
+            if(conn.cert != nil){
+                tfd = tlsServer(fd, &conn);
+                if(tfd >= 0)
+                    out = tfd;
+                if(conn.cert != nil)
+                    free(conn.cert);
+                if(conn.sessionID != nil)
+                    free(conn.sessionID);
+            }
+            free(p);
+        }
+    }
+    return out;
+}
+
+
 // Receive the DATA payload as one buffered operation.  The previous per-line
 // design needed one O9 task round-trip per line, which made a 1 MiB message
 // take minutes.  This stops at the RFC 5321 <CRLF>.<CRLF> terminator, removes
@@ -550,6 +579,8 @@ class SmtpSession {
     private string keysPath;
     private string mailRoot;
     private string spoolDir;
+    private string certPath;
+    private bool tlsActive;
     private int64 sessionState;
     private string heloName;
     private string sender;
@@ -557,13 +588,15 @@ class SmtpSession {
     private string spfResult;
     private list<string> recipients;
 
-    method SmtpSession(int64 connFd, string cip, string srvDomain, string trustedKeys, string mailBoxRoot, string spool) {
+    method SmtpSession(int64 connFd, string cip, string srvDomain, string trustedKeys, string mailBoxRoot, string spool, string tlsCert) {
         fd = connFd;
         clientIp = cip;
         domain = srvDomain;
         keysPath = trustedKeys;
         mailRoot = mailBoxRoot;
         spoolDir = spool;
+        certPath = tlsCert;
+        tlsActive = false;
         sessionState = 0; // 0 = GREET, 1 = READY, 2 = MAIL, 3 = RCPT
         heloName = "";
         sender = "";
@@ -927,9 +960,41 @@ class SmtpSession {
             recipients.clear();
             write(cat(cat("250-", domain), " greets you"));
             write("250-SIZE 26214400");
+            if(len(certPath) > 0 && !tlsActive) {
+                write("250-STARTTLS");
+            }
             write("250-8BITMIME");
             write("250-ENHANCEDSTATUSCODES");
             write("250 HELP");
+            return true;
+        }
+
+        if(low.startsWith("starttls")) {
+            if(tlsActive) {
+                write("503 5.5.1 TLS is already active");
+                return true;
+            }
+            if(len(certPath) == 0) {
+                write("454 4.7.0 TLS not available");
+                return true;
+            }
+            write("220 2.0.0 Ready to start TLS");
+            Task<int64> tlsTask = spawn SmtpTlsWrapRaw(fd, certPath);
+            int64 tlsFd = tlsTask.await();
+            if(tlsFd < 0) {
+                print("smtpd: STARTTLS negotiation failed\n");
+                return false;
+            }
+            fd = tlsFd;
+            tlsActive = true;
+            // RFC 3207: discard all knowledge obtained before TLS.
+            sessionState = 0;
+            heloName = "";
+            sender = "";
+            senderDomain = "";
+            spfResult = "none";
+            recipients.clear();
+            print("smtpd: TLS active fd=", fd, "\n");
             return true;
         }
 
@@ -1028,12 +1093,14 @@ main {
     Task<string> keysArg = spawn ProcessArgRaw(3);
     Task<string> mailRootArg = spawn ProcessArgRaw(4);
     Task<string> spoolArg = spawn ProcessArgRaw(5);
+    Task<string> certArg = spawn ProcessArgRaw(6);
 
     string address = addrArg.await();
     string domain = domainArg.await();
     string keysPath = keysArg.await();
     string mailRoot = mailRootArg.await();
     string spoolDir = spoolArg.await();
+    string certPath = certArg.await();
 
     if(len(address) == 0) {
         address = "tcp!*!2525";
@@ -1062,6 +1129,11 @@ main {
         print("o9mail smtpd: open local recipient acceptance (no keys.tab enforced)\n");
     }
     print("o9mail smtpd: raw spool directory is ", spoolDir, "\n");
+    if(len(certPath) > 0) {
+        print("o9mail smtpd: STARTTLS certificate ", certPath, "\n");
+    } else {
+        print("o9mail smtpd: STARTTLS disabled (no certificate path)\n");
+    }
 
     Task<string> announced = spawn SmtpAnnounceRaw(address);
     string token = announced.await();
@@ -1080,7 +1152,7 @@ main {
                 Task<string> ipTask = spawn SmtpRemoteIpRaw(connFd);
                 string clientIp = ipTask.await();
                 print("smtpd: accepted connection fd=", connFd, " from ", clientIp, "\n");
-                SmtpSession session = new SmtpSession(connFd, clientIp, domain, keysPath, mailRoot, spoolDir);
+                SmtpSession session = new SmtpSession(connFd, clientIp, domain, keysPath, mailRoot, spoolDir, certPath);
                 session.run();
                 print("smtpd: session closed fd=", connFd, "\n");
             }

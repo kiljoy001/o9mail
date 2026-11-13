@@ -64,6 +64,7 @@ It enables standalone 9front nodes to participate directly in the modern federat
 
 ### 1. `smtpd.o9` (Inbound SMTP Daemon)
 * **RFC 5321 Engine**: Multi-session concurrency over Plan 9 `/net/tcp` with clean state transitions (`HELO`/`EHLO`, `MAIL FROM`, `RCPT TO`, `DATA`, `QUIT`, `RSET`).
+* **STARTTLS (RFC 3207)**: When started with a certificate path, `EHLO` advertises `STARTTLS`; a successful upgrade resets the session and requires a fresh `EHLO`. The matching RSA private key is read from the user's factotum (`service=tls`).
 * **Connection Introspection**: Queries `/net/tcp/<conv>/remote` to determine the remote client IP address dynamically.
 * **Security Evaluation**:
   * Evaluates **SPF (RFC 7208)** upon `MAIL FROM:`.
@@ -312,6 +313,27 @@ limit advertised in `EHLO`), so large messages are not copied line by line;
 connections idle for five minutes are dropped. Deployments that advertise a
 different limit must change the `SIZE` value in `ehlo` and `maxBytes` in
 `handleData` together.
+
+To enable STARTTLS, append the path of a PEM server certificate as the sixth
+user argument:
+
+```rc
+smtpd smtpd tcp!*!25 mydomain.org /mail/o9mail/trusted_keys.tab \
+	/usr/scott/mail/o9mail /tmp/o9spool /sys/lib/tls/mail.pem &
+```
+
+The certificate's RSA private key must already be in the session's factotum
+with `service=tls`. A certificate generated with the standard tools works:
+
+```rc
+auth/rsagen -b 2048 -t 'service=tls role=client' > /tmp/tlskey
+auth/rsa2x509 'C=US O=example CN=mydomain.org' /tmp/tlskey |
+	auth/pemencode CERTIFICATE > /sys/lib/tls/mail.pem
+cat /tmp/tlskey > /mnt/factotum/ctl
+```
+
+Without the certificate argument, `smtpd` does not advertise or accept
+STARTTLS. Client certificates are not requested.
 
 ### 4. Start the 9P Mailbox Service
 ```rc

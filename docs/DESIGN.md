@@ -68,6 +68,11 @@ mounted service files. The wire data is `.tab` where structured data fits;
 raw RFC 5322 bytes remain raw. A future index can expose subject, sender,
 date, flags, and threading after unlock, generated from encrypted metadata.
 
+Inbound submission can be upgraded with STARTTLS when `smtpd` is given a PEM
+certificate path. The private key stays in factotum, so the daemon never reads
+a key file. STARTTLS only protects the hop from client to this server; it does
+not authenticate the client or replace submission authorization.
+
 Before production, add chunked binary AEAD with bounded memory, durable
 atomic writes, message paging, deletion and quota controls, per-user rate
 limits, session expiry and cleanup, protected transport, and a test of
