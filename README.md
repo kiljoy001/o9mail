@@ -290,8 +290,14 @@ id=alice
 
 ### 3. Start the Inbound SMTP Daemon
 ```rc
-smtpd tcp!*!25 mydomain.org /mail/o9mail/trusted_keys.tab /usr/scott/mail/o9mail /tmp/o9spool &
+smtpd smtpd tcp!*!25 mydomain.org /mail/o9mail/trusted_keys.tab /usr/scott/mail/o9mail /tmp/o9spool &
 ```
+
+The first `smtpd` is the required o9c app name (the 9P attach name), the
+second is the SMTP listen address. `smtpd` accepts multiple `RCPT TO`
+recipients per transaction, rejects recipient domains other than its configured
+domain, and adds `Received:`, `Date:`, and `Message-ID:` headers when the
+sender omitted them. Unenrolled recipients get one durable spool file each.
 
 ### 4. Start the 9P Mailbox Service
 ```rc

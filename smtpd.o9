@@ -289,6 +289,42 @@ function SmtpPrivateWriteRaw(string path, string data) int64 {
     return ok;
 }
 
+function SmtpDateRaw() string {
+    string out;
+    c {
+        static char *wdays[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+        static char *mons[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+        char buf[128];
+        long now;
+        Tm *tm;
+
+        buf[0] = 0;
+        now = time(nil);
+        tm = gmtime(now);
+        if(tm != nil && tm->wday >= 0 && tm->wday < 7 && tm->mon >= 0 && tm->mon < 12)
+            snprint(buf, sizeof buf, "%s, %d %s %d %02d:%02d:%02d +0000",
+                wdays[tm->wday], tm->mday, mons[tm->mon], tm->year + 1900,
+                tm->hour, tm->min, tm->sec);
+        out = o9_string_from_c(buf);
+    }
+    return out;
+}
+
+function SmtpReceivedHeader(string helo, string ip, string domain, string id, string date) string {
+    string h;
+    h = cat("Received: from ", helo);
+    h = cat(h, " (");
+    h = cat(h, ip);
+    h = cat(h, ") by ");
+    h = cat(h, domain);
+    h = cat(h, " with ESMTP id ");
+    h = cat(h, id);
+    h = cat(h, "; ");
+    h = cat(h, date);
+    h = cat(h, "\r\n");
+    return h;
+}
+
 function SmtpSpoolWriteRaw(string spoolDir, string mid, string sender, string rcpt, string data) int64 {
     int64 out;
     c {
@@ -347,7 +383,7 @@ class SmtpSession {
     private string sender;
     private string senderDomain;
     private string spfResult;
-    private string recipient;
+    private list<string> recipients;
 
     method SmtpSession(int64 connFd, string cip, string srvDomain, string trustedKeys, string mailBoxRoot, string spool) {
         fd = connFd;
@@ -361,7 +397,7 @@ class SmtpSession {
         sender = "";
         senderDomain = "";
         spfResult = "none";
-        recipient = "";
+        recipients = new list<string>();
     }
 
     private method bool write(string text) {
@@ -423,6 +459,14 @@ class SmtpSession {
     }
 
     private method bool validateRecipient(string address) {
+        string dom = extractDomain(address);
+        if(len(dom) > 0) {
+            String want = new String(domain);
+            String got = new String(dom);
+            if(cmp(want.lower(), got.lower()) != 0) {
+                return false;
+            }
+        }
         if(len(keysPath) == 0) {
             return true;
         }
@@ -583,7 +627,7 @@ class SmtpSession {
                 write(cat("550 5.7.1 DMARC policy violation for ", fromDomain));
                 sessionState = 1;
                 sender = "";
-                recipient = "";
+                recipients.clear();
                 return true;
             }
 
@@ -594,30 +638,63 @@ class SmtpSession {
                 body = cat(authHeader, body);
             }
 
-            string mid = salt();
-            string localPart = extractLocalPart(recipient);
-            bool delivered = false;
+            string queueid = salt();
+            Task<string> dateTask = spawn SmtpDateRaw();
+            string date = dateTask.await();
 
-            // Attempt zero-knowledge hybrid public-key delivery into recipient vault
-            if(len(localPart) > 0) {
-                delivered = deliverHybrid(mid, localPart, body);
+            // Add the headers a conforming MTA is expected to supply when the
+            // sender omitted them.  Do this after DKIM verification so the
+            // original signature is checked against the original bytes.
+            String headers = new String(body);
+            if(headers.indexOf("\nDate:") < 0 && !headers.startsWith("Date:")) {
+                body = cat(cat("Date: ", cat(date, "\r\n")), body);
+            }
+            if(headers.indexOf("\nMessage-ID:") < 0 && !headers.startsWith("Message-ID:")) {
+                string msgid = cat(cat("<", cat(queueid, cat(".", cat(domain, ">")))), "");
+                body = cat(cat("Message-ID: ", cat(msgid, "\r\n")), body);
             }
 
-            // Fallback to spool file if not enrolled or delivery failed
-            if(!delivered) {
-                Task<int64> spooled = spawn SmtpSpoolWriteRaw(spoolDir, mid, sender, recipient, body);
-                int64 n = spooled.await();
-                print("smtpd: spooled raw message ", mid, " from <", sender, "> for <", recipient, "> (", len(body), " bytes)\n");
-                write(cat("250 2.0.0 OK: message queued as ", mid));
-            } else {
-                write(cat("250 2.0.0 OK: delivered to recipient vault as ", mid));
+            Task<string> receivedTask = spawn SmtpReceivedHeader(heloName, clientIp, domain, queueid, date);
+            string received = receivedTask.await();
+            body = cat(received, body);
+
+            int64 deliveredCount = 0;
+            int64 spooledCount = 0;
+            int64 ri = 0;
+            while(ri < recipients.length()) {
+                string rcpt = recipients.get(ri);
+                string mid = salt();
+                string localPart = extractLocalPart(rcpt);
+                bool delivered = false;
+
+                // Attempt zero-knowledge hybrid public-key delivery into the
+                // recipient vault.  Each recipient gets its own storage id.
+                if(len(localPart) > 0) {
+                    delivered = deliverHybrid(mid, localPart, body);
+                }
+
+                // Fallback to a durable spool file per recipient.
+                if(!delivered) {
+                    Task<int64> spooled = spawn SmtpSpoolWriteRaw(spoolDir, mid, sender, rcpt, body);
+                    int64 n = spooled.await();
+                    print("smtpd: spooled raw message ", mid, " from <", sender, "> for <", rcpt, "> (", len(body), " bytes)\n");
+                    spooledCount = spooledCount + 1;
+                } else {
+                    deliveredCount = deliveredCount + 1;
+                }
+                ri = ri + 1;
             }
+
+            // One SMTP reply covers the whole DATA transaction.  Per-recipient
+            // outcomes are in the log and in the spool/vault files.
+            print("smtpd: message ", queueid, " delivered=", deliveredCount, " spooled=", spooledCount, "\n");
+            write(cat("250 2.0.0 OK: message accepted as ", queueid));
         }
 
         // Reset mail transaction state to READY
         sessionState = 1;
         sender = "";
-        recipient = "";
+        recipients.clear();
         return true;
     }
 
@@ -645,7 +722,7 @@ class SmtpSession {
         if(low.startsWith("rset")) {
             sessionState = 1;
             sender = "";
-            recipient = "";
+            recipients.clear();
             write("250 2.0.0 OK reset");
             return true;
         }
@@ -654,7 +731,7 @@ class SmtpSession {
             heloName = s.after(" ");
             sessionState = 1;
             sender = "";
-            recipient = "";
+            recipients.clear();
             write(cat(cat("250 ", domain), " greets you"));
             return true;
         }
@@ -663,7 +740,7 @@ class SmtpSession {
             heloName = s.after(" ");
             sessionState = 1;
             sender = "";
-            recipient = "";
+            recipients.clear();
             write(cat(cat("250-", domain), " greets you"));
             write("250-SIZE 65536");
             write("250-8BITMIME");
@@ -679,7 +756,7 @@ class SmtpSession {
             }
             string from = extractAddress(trimmed);
             sender = from;
-            recipient = "";
+            recipients.clear();
             sessionState = 2; // MAIL state
 
             senderDomain = extractDomain(sender);
@@ -709,9 +786,9 @@ class SmtpSession {
                 write(cat("550 5.1.1 <", cat(to, ">: User unknown")));
                 return true;
             }
-            recipient = to;
+            recipients.add(to);
             sessionState = 3; // RCPT state
-            write(cat("250 2.1.5 Recipient <", cat(recipient, "> OK")));
+            write(cat("250 2.1.5 Recipient <", cat(to, "> OK")));
             return true;
         }
 
