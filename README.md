@@ -109,6 +109,7 @@ It enables standalone 9front nodes to participate directly in the modern federat
   /<session>/view/outbox/status      status of last send ('sent <mid>' or error)
   ```
 * **Outbox DKIM Auto-Signing**: Automatically detects domain DKIM keys in `/mail/o9mail/` or `/tmp/`, signs queued mail before transmission, and saves a sealed copy into the sender's encrypted Sent vault.
+* **Shared SMTP Client**: Outbox dispatch uses the same `smtpclient.o9` as `smtpout` and `mailq`, including multi-recipient transactions, opportunistic STARTTLS, and optional certificate pinning.
 
 ### 4. `smtpout.o9` (Outbound Delivery Agent)
 * **RFC 5321 Client**: Direct delivery to remote destination MX records or smarthosts.
@@ -246,7 +247,7 @@ On 9front (with native Plan 9 libraries):
 6l -o smtpout smtpout.6 /usr/scott/lib/o9/libo9.a /amd64/lib/libndb.a
 
 6c -FV -I/usr/scott/include -o mailfs.6 mailfs.c
-6l -o mailfs mailfs.6 /usr/scott/lib/o9/libo9.a /amd64/lib/libndb.a
+6l -o mailfs mailfs.6 /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
 
 6c -FV -I/usr/scott/include -o o9dkim.6 o9dkim.c
 6l -o o9dkim o9dkim.6 /usr/scott/lib/o9/libo9.a /amd64/lib/libndb.a
@@ -339,14 +340,20 @@ STARTTLS. Client certificates are not requested.
 
 ### 4. Start the 9P Mailbox Service
 ```rc
-mailfs mailfs /usr/scott/mail/o9mail /mail/o9mail/trusted_keys.tab 127.0.0.1 25 mydomain.org &
+mailfs mailfs /usr/scott/mail/o9mail /mail/o9mail/trusted_keys.tab 127.0.0.1 25 mydomain.org [/path/to/pins] &
 ```
+
+The optional seventh argument is a TLS pin file used by outbox dispatch. With
+it, `mailfs` requires the smarthost certificate to match a pin and refuses a
+plaintext downgrade; without it, outbound TLS is opportunistic.
 
 ### 5. Start the Outbound Queue Runner
 `smtpout` writes a failed delivery into the queue (`/tmp/o9queue` by default,
 override with `-q`). `mailq` retries it. Its directory is separate from the
 inbound spool; `smtpd`'s spool holds locally delivered mail, while the queue
-holds outbound mail that still needs a remote server.```rc
+holds outbound mail that still needs a remote server.
+
+```rc
 mailq mailq -s smtp.mydomain.org -p 25 -o /tmp/o9queue &
 ```
 

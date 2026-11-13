@@ -23,7 +23,7 @@ mailq: mailq.$O
 	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
 
 mailfs: mailfs.$O
-	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libndb.a
+	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
 
 o9dkim: o9dkim.$O
 	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libndb.a
