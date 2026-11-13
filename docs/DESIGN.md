@@ -95,13 +95,14 @@ renames it with `dirwstat`, so a crash cannot truncate the readable copy. The
 The SMTP cap defaults to 250 MiB and can be raised to 1 GiB per daemon. It is
 bounded by the spool and the 9P read path, not by DKIM: verification
 canonicalizes and hashes the body incrementally from the spool file, and
-delivery reads that file in 1 MiB chunks. `inbox/message` is a TEXT tree entry
-refreshed on selection, so a 9P client does not decrypt the message for every
-read. The cache still holds one whole plaintext message; ranged decryption is
-the next step for constant-memory reading above that scale.
+delivery reads that file in 1 MiB chunks. `inbox/message` is a live file whose
+controller implements an optional ranged `readTextAt` hook; the view runtime
+passes the 9P read offset and count, and mailfs decrypts only the chunk that
+covers that range. Reading a large message therefore costs one chunk of
+plaintext plus the record headers, not the whole message.
 
-Before production, add binary rather than hex chunk records, ranged 9P
-decryption, message paging, deletion and quota controls, per-user rate limits,
-session expiry and cleanup, and a test of multiuser isolation and restart
-recovery on 9front. Today `mailfs` is an authenticated encrypted mailbox
+Before production, add binary rather than hex chunk records, a cached chunk
+index so a ranged read does not walk every preceding record header, message
+paging, deletion and quota controls, per-user rate limits, session expiry and
+cleanup, and a test of multiuser isolation and restart recovery on 9front. Today `mailfs` is an authenticated encrypted mailbox
 prototype, not a general-purpose mail server.

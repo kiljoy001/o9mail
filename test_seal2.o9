@@ -29,6 +29,35 @@ main {
             } else {
                 print("ENVELOPE missing\n");
             }
+            Task<string> exTask = spawn MailExtractRaw(plain);
+            string raw = exTask.await();
+            Task<string> skTask = spawn MailSeal2KeyRaw(path);
+            string sealedKey = skTask.await();
+            Task<string> keyTask = spawn MailRsaUnsealKeyRaw(user, sealedKey);
+            string key = keyTask.await();
+            if(raw != nil && key != nil && len(key) > 0) {
+                String rs = new String(raw);
+                int64 off = 0;
+                int64 n = 100;
+                int64 i = 0;
+                while(i < 4) {
+                    if(off + n > len(raw)) {
+                        n = len(raw) - off;
+                    }
+                    if(n > 0) {
+                        Task<string> rangeTask = spawn MailSeal2RangeRaw(key, path, off, n);
+                        string got = rangeTask.await();
+                        string want = rs.slice(off, n);
+                        print("range off=", off, " n=", n, " cmp=", cmp(got, want), "\n");
+                    }
+                    if(i == 0) { off = 1000; n = 100; }
+                    if(i == 1) { off = 1048000; n = 2000; }
+                    if(i == 2) { off = len(raw) - 100; n = 100; }
+                    i = i + 1;
+                }
+            } else {
+                print("RANGE setup failed\n");
+            }
         }
     }
 }

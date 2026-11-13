@@ -337,11 +337,10 @@ the user's vault key. Sealing and unsealing therefore need roughly the message
 plus one chunk of scratch memory, not a second full hex copy of the message.
 Legacy `O9SEAL1` files are still read. DKIM verification and the sealing loop
 both stream from the spool file, so the cap is bounded by disk and the read
-path rather than by a second in-memory copy. The selected message is cached in
-the view tree as a TEXT entry and refreshed on `inbox/select`, so reading it
-through 9P does not decrypt the whole message for every 8 KiB read. The cache
-still holds one whole plaintext message; ranged decryption is the next memory
-improvement for very large mailboxes.
+path rather than by a second in-memory copy. `inbox/message` is a live file
+with a ranged `readTextAt` hook: each 9P read decrypts only the chunk covering
+the requested offset, so reading does not hold or re-decrypt the whole message.
+`inbox/origin` is still a TEXT entry refreshed on `inbox/select`.
 
 To enable STARTTLS, append the path of a PEM server certificate as the sixth
 user argument:

@@ -284,6 +284,36 @@ function MailFileReadNHexRaw(int64 fd, int64 nchars) string {
     return out;
 }
 
+function MailFileSeekRaw(int64 fd, int64 off) int64 {
+    int64 ok;
+    c {
+        ok = -1;
+        if(fd >= 0 && off >= 0)
+            ok = seek((int)fd, off, 0);
+    }
+    return ok;
+}
+
+function MailFileSkipRaw(int64 fd, int64 n) int64 {
+    int64 ok;
+    c {
+        ok = -1;
+        if(fd >= 0 && n >= 0)
+            ok = seek((int)fd, n, 1);
+    }
+    return ok;
+}
+
+function MailByteAtRaw(string s, int64 i) int64 {
+    int64 v;
+    c {
+        v = -1;
+        if(s != nil && i >= 0 && i < o9_string_len(s))
+            v = (uchar)o9_string_data(s)[i];
+    }
+    return v;
+}
+
 function MailBufNewRaw(int64 n) string {
     string out;
     c {
@@ -386,6 +416,152 @@ function MailAtoiRaw(string s) int64 {
         out = (cs != nil) ? atoi(cs) : 0;
         if(cs != nil) free(cs);
     }
+    return out;
+}
+
+function MailSeal2KeyRaw(string path) string {
+    Task<int64> openTask = spawn MailFileOpenRaw(path, 0);
+    int64 fd = openTask.await();
+    if(fd < 0) {
+        return nil;
+    }
+    Task<string> magicTask = spawn MailFileReadLineRaw(fd, 16);
+    string magic = magicTask.await();
+    if(magic == nil || cmp(magic, "O9SEAL2") != 0) {
+        Task<int64> c0 = spawn MailFileCloseRaw(fd);
+        c0.await();
+        return nil;
+    }
+    Task<string> totalTask = spawn MailFileReadLineRaw(fd, 32);
+    totalTask.await();
+    Task<string> keyTask = spawn MailFileReadLineRaw(fd, 2048);
+    string key = keyTask.await();
+    Task<int64> closeTask = spawn MailFileCloseRaw(fd);
+    closeTask.await();
+    return key;
+}
+
+function MailSeal2RangeRaw(string key, string path, int64 offset, int64 count) string {
+    Task<int64> openTask = spawn MailFileOpenRaw(path, 0);
+    int64 fd = openTask.await();
+    if(fd < 0) {
+        return nil;
+    }
+    Task<string> magicTask = spawn MailFileReadLineRaw(fd, 16);
+    string magic = magicTask.await();
+    if(magic == nil || cmp(magic, "O9SEAL2") != 0) {
+        Task<int64> c0 = spawn MailFileCloseRaw(fd);
+        c0.await();
+        return nil;
+    }
+    Task<string> totalTask = spawn MailFileReadLineRaw(fd, 32);
+    string totalStr = totalTask.await();
+    Task<int64> totalAtoi = spawn MailAtoiRaw(totalStr);
+    int64 total = totalAtoi.await();
+    Task<string> sealedTask = spawn MailFileReadLineRaw(fd, 2048);
+    sealedTask.await();
+
+    Task<string> lineTask = spawn MailFileReadLineRaw(fd, 64);
+    string line = lineTask.await();
+    if(line == nil) {
+        Task<int64> c1 = spawn MailFileCloseRaw(fd);
+        c1.await();
+        return "";
+    }
+    String lf = new String(line);
+    string n0s = lf.field(" ", 0);
+    string h0s = lf.field(" ", 1);
+    Task<int64> n0t = spawn MailAtoiRaw(n0s);
+    int64 n0 = n0t.await();
+    Task<int64> h0t = spawn MailAtoiRaw(h0s);
+    int64 h0 = h0t.await();
+    Task<string> hex0Task = spawn MailFileReadNHexRaw(fd, h0);
+    string hex0 = hex0Task.await();
+    string first = decrypt(key, hex0);
+    if(first == nil || len(first) < 10) {
+        Task<int64> c2 = spawn MailFileCloseRaw(fd);
+        c2.await();
+        return "";
+    }
+    Task<int64> b0t = spawn MailByteAtRaw(first, 8);
+    Task<int64> b1t = spawn MailByteAtRaw(first, 9);
+    int64 ns = (b0t.await() * 256) + b1t.await();
+    int64 rawStart = 10 + ns;
+    int64 wantStart = rawStart + offset;
+    if(wantStart >= total) {
+        Task<int64> c3 = spawn MailFileCloseRaw(fd);
+        c3.await();
+        return "";
+    }
+    int64 wantEnd = wantStart + count;
+    if(wantEnd > total) {
+        wantEnd = total;
+    }
+    string out = "";
+    int64 plainOff = 0;
+    int64 chunkIndex = 0;
+    bool done = false;
+    while(!done) {
+        string part = "";
+        int64 n = 0;
+        if(chunkIndex == 0) {
+            part = first;
+            n = n0;
+        } else {
+            Task<string> l2Task = spawn MailFileReadLineRaw(fd, 64);
+            string l2 = l2Task.await();
+            if(l2 == nil) {
+                done = true;
+            } else {
+                String f2 = new String(l2);
+                string n2s = f2.field(" ", 0);
+                string h2s = f2.field(" ", 1);
+                Task<int64> n2t = spawn MailAtoiRaw(n2s);
+                n = n2t.await();
+                Task<int64> h2t = spawn MailAtoiRaw(h2s);
+                int64 h = h2t.await();
+                if(n <= 0 || h <= 0) {
+                    done = true;
+                } else if(plainOff + n <= wantStart) {
+                    Task<int64> skipTask = spawn MailFileSkipRaw(fd, h + 1);
+                    if(skipTask.await() < 0) {
+                        done = true;
+                    }
+                } else {
+                    Task<string> hexTask = spawn MailFileReadNHexRaw(fd, h);
+                    string hex = hexTask.await();
+                    part = decrypt(key, hex);
+                    if(part == nil) {
+                        done = true;
+                    }
+                }
+            }
+        }
+        if(!done) {
+            int64 chunkEnd = plainOff + n;
+            if(chunkEnd > wantStart) {
+                int64 s = 0;
+                if(wantStart > plainOff) {
+                    s = wantStart - plainOff;
+                }
+                int64 e = n;
+                if(plainOff + e > wantEnd) {
+                    e = wantEnd - plainOff;
+                }
+                if(e > s) {
+                    String ps = new String(part);
+                    out = cat(out, ps.slice(s, e - s));
+                }
+            }
+            plainOff = chunkEnd;
+            if(plainOff >= wantEnd) {
+                done = true;
+            }
+        }
+        chunkIndex = chunkIndex + 1;
+    }
+    Task<int64> closeTask = spawn MailFileCloseRaw(fd);
+    closeTask.await();
     return out;
 }
 
@@ -997,6 +1173,21 @@ class MailDisk {
         return t.await();
     }
 
+    method int64 fileSeek(int64 fd, int64 off) {
+        Task<int64> t = spawn MailFileSeekRaw(fd, off);
+        return t.await();
+    }
+
+    method int64 fileSkip(int64 fd, int64 n) {
+        Task<int64> t = spawn MailFileSkipRaw(fd, n);
+        return t.await();
+    }
+
+    method int64 byteAt(string s, int64 i) {
+        Task<int64> t = spawn MailByteAtRaw(s, i);
+        return t.await();
+    }
+
     method int64 bufCopy(string buf, int64 off, string part) {
         Task<int64> t = spawn MailBufCopyRaw(buf, off, part);
         return t.await();
@@ -1046,6 +1237,7 @@ class MailView {
     private dictionary<string> accountFolder;
     private dictionary<Vault> vaults;
     private dictionary<FileTree> trees;
+    private dictionary<string> sealKeys;
     private dictionary<string> outboxTo;
     private dictionary<string> outboxSubject;
     private dictionary<string> outboxBody;
@@ -1070,6 +1262,7 @@ class MailView {
         accountFolder = new dictionary<string>();
         vaults = new dictionary<Vault>();
         trees = new dictionary<FileTree>();
+        sealKeys = new dictionary<string>();
         outboxTo = new dictionary<string>();
         outboxSubject = new dictionary<string>();
         outboxBody = new dictionary<string>();
@@ -1241,7 +1434,7 @@ class MailView {
         tree.dir("inbox");
         tree.live("inbox/index.tab", false);
         tree.live("inbox/select", true);
-        tree.text("inbox/message", "", false);
+        tree.live("inbox/message", false);
         tree.text("inbox/origin", "", false);
         tree.live("inbox/append", true);
         tree.live("inbox/source", true);
@@ -1373,19 +1566,170 @@ class MailView {
             string principal = owners.get(id);
             string mid = selected.get(id);
             if(!unlocked(id) || !disk.hexId(mid)) {
-                tree.text("inbox/message", "", false);
                 tree.text("inbox/origin", "", false);
             } else {
                 string opened = openEnvelope(id, principal, mid);
                 if(opened == nil) {
-                    tree.text("inbox/message", "", false);
                     tree.text("inbox/origin", "", false);
                 } else {
-                    tree.text("inbox/message", disk.extract(opened), false);
                     tree.text("inbox/origin", disk.origin(opened), false);
                 }
             }
         }
+    }
+
+    private method int64 envelopeRawStart(string first) {
+        int64 rawStart = -1;
+        if(first != nil && len(first) >= 10) {
+            int64 ns = (disk.byteAt(first, 8) * 256) + disk.byteAt(first, 9);
+            rawStart = 10 + ns;
+        }
+        return rawStart;
+    }
+
+    private method string seal2Range(string id, string principal, string mid, string path, int64 offset, int64 count) {
+        Task<string> keyTask = spawn MailSeal2KeyRaw(path);
+        string sealedKey = keyTask.await();
+        if(sealedKey == nil || len(sealedKey) == 0) {
+            return nil;
+        }
+        string ck = cat(id, cat(":", mid));
+        string key = sealKeys.get(ck);
+        if(len(key) == 0) {
+            key = disk.rsaUnsealKey(principal, sealedKey);
+            if(key == nil || len(key) == 0) {
+                return "";
+            }
+            sealKeys.set(ck, key);
+        }
+        Task<string> rangeTask = spawn MailSeal2RangeRaw(key, path, offset, count);
+        return rangeTask.await();
+    }
+
+
+    private method string vault2Range(Vault v, string path, int64 offset, int64 count) {
+        int64 fd = disk.fileOpen(path, 0);
+        if(fd < 0) {
+            return nil;
+        }
+        string magic = disk.fileReadLine(fd, 16);
+        if(magic == nil || cmp(magic, "O9VAULT2") != 0) {
+            disk.fileClose(fd);
+            return nil;
+        }
+        string totalStr = disk.fileReadLine(fd, 32);
+        int64 total = disk.toInt(totalStr);
+
+        string line = disk.fileReadLine(fd, 64);
+        String lf = new String(line);
+        int64 n0 = disk.toInt(lf.field(" ", 0));
+        int64 h0 = disk.toInt(lf.field(" ", 1));
+        string hex0 = disk.fileReadNHex(fd, h0);
+        string first = v.open(hex0);
+        if(first == nil || len(first) < 10) {
+            disk.fileClose(fd);
+            return "";
+        }
+        int64 rawStart = envelopeRawStart(first);
+        if(rawStart < 10) {
+            disk.fileClose(fd);
+            return "";
+        }
+        int64 wantStart = rawStart + offset;
+        if(wantStart >= total) {
+            disk.fileClose(fd);
+            return "";
+        }
+        int64 wantEnd = wantStart + count;
+        if(wantEnd > total) {
+            wantEnd = total;
+        }
+        string out = "";
+        int64 plainOff = 0;
+        int64 chunkIndex = 0;
+        bool done = false;
+        while(!done) {
+            string part = "";
+            int64 n = 0;
+            if(chunkIndex == 0) {
+                part = first;
+                n = n0;
+            } else {
+                string l2 = disk.fileReadLine(fd, 64);
+                if(l2 == nil) {
+                    done = true;
+                } else {
+                    String f2 = new String(l2);
+                    n = disk.toInt(f2.field(" ", 0));
+                    int64 h = disk.toInt(f2.field(" ", 1));
+                    if(n <= 0 || h <= 0) {
+                        done = true;
+                    } else if(plainOff + n <= wantStart) {
+                        if(disk.fileSkip(fd, h + 1) < 0) {
+                            done = true;
+                        }
+                    } else {
+                        string hex = disk.fileReadNHex(fd, h);
+                        part = v.open(hex);
+                        if(part == nil) {
+                            done = true;
+                        }
+                    }
+                }
+            }
+            if(!done) {
+                int64 chunkEnd = plainOff + n;
+                if(chunkEnd > wantStart) {
+                    int64 s = 0;
+                    if(wantStart > plainOff) {
+                        s = wantStart - plainOff;
+                    }
+                    int64 e = n;
+                    if(plainOff + e > wantEnd) {
+                        e = wantEnd - plainOff;
+                    }
+                    if(e > s) {
+                        String ps = new String(part);
+                        out = cat(out, ps.slice(s, e - s));
+                    }
+                }
+                plainOff = chunkEnd;
+                if(plainOff >= wantEnd) {
+                    done = true;
+                }
+            }
+            chunkIndex = chunkIndex + 1;
+        }
+        disk.fileClose(fd);
+        return out;
+    }
+
+    internal method string readTextAt(string id, string path, int64 offset, int64 count) {
+        if(cmp(path, "inbox/message") != 0) {
+            return nil;
+        }
+        if(!owners.has(id) || !unlocked(id) || offset < 0 || count <= 0) {
+            return "";
+        }
+        string mid = selected.get(id);
+        if(!disk.hexId(mid)) {
+            return "";
+        }
+        string principal = owners.get(id);
+        string encPath = cat(cat(cat(userDir(principal), "/"), mid), ".enc");
+        string head = disk.readPrefix(encPath, 16);
+        if(head == nil || len(head) == 0) {
+            return "";
+        }
+        String hs = new String(head);
+        if(hs.startsWith("O9SEAL2\n")) {
+            return seal2Range(id, principal, mid, encPath, offset, count);
+        }
+        if(hs.startsWith("O9VAULT2\n")) {
+            Vault v = vaults.get(id);
+            return vault2Range(v, encPath, offset, count);
+        }
+        return nil;
     }
 
     private method string openEnvelope(string session, string principal, string mid) {
@@ -1519,6 +1863,7 @@ class MailView {
             accountHost.set(id, "");
             accountUser.set(id, "");
             accountFolder.set(id, "");
+            sealKeys.remove(id);
             refreshSelected(id);
             return len(text);
         }
