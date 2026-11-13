@@ -235,6 +235,7 @@ Requires `o9c` (Objective-9c compiler) on Linux or Plan 9.
 ```bash
 /path/to/o9c -I/path/to/o9mail smtpd.o9 > smtpd.c
 /path/to/o9c -I/path/to/o9mail smtpout.o9 > smtpout.c
+/path/to/o9c -I/path/to/o9mail mailq.o9 > mailq.c
 /path/to/o9c -I/path/to/o9mail mailfs.o9 > mailfs.c
 /path/to/o9c -I/path/to/o9mail o9dkim.o9 > o9dkim.c
 /path/to/o9c -I/path/to/o9mail o9admin.o9 > o9admin.c
@@ -244,10 +245,13 @@ Requires `o9c` (Objective-9c compiler) on Linux or Plan 9.
 On 9front (with native Plan 9 libraries):
 ```rc
 6c -FV -I/usr/scott/include -o smtpd.6 smtpd.c
-6l -o smtpd smtpd.6 /usr/scott/lib/o9/libo9.a /amd64/lib/libndb.a
+6l -o smtpd smtpd.6 /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
 
 6c -FV -I/usr/scott/include -o smtpout.6 smtpout.c
-6l -o smtpout smtpout.6 /usr/scott/lib/o9/libo9.a /amd64/lib/libndb.a
+6l -o smtpout smtpout.6 /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
+
+6c -FV -I/usr/scott/include -o mailq.6 mailq.c
+6l -o mailq mailq.6 /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
 
 6c -FV -I/usr/scott/include -o mailfs.6 mailfs.c
 6l -o mailfs mailfs.6 /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
