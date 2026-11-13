@@ -110,6 +110,7 @@ It enables standalone 9front nodes to participate directly in the modern federat
 
 ### 4. `smtpout.o9` (Outbound Delivery Agent)
 * **RFC 5321 Client**: Direct delivery to remote destination MX records or smarthosts.
+* **Multiple recipients**: `TO` may be a comma-separated list. With `-s smarthost`, all recipients go in one SMTP transaction; without a smarthost each recipient gets its own MX transaction so different domains work.
 * **DNS MX Resolution**: Resolves MX records via native `/net/dns` lookups.
 * **Outbound DKIM Signing**: Signs outbound mail using specified `-k <keyfile>` or auto-discovered domain keys with `-sel <selector>`.
 

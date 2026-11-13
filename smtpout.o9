@@ -1,5 +1,6 @@
 import "stdlib/process.o9";
 import "stdlib/appuser.o9";
+import "stdlib/string.o9";
 import "security.o9";
 
 function DnsResolveMxRaw(string domain) string {
@@ -121,9 +122,11 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
         char reply[1024];
         char cmd[512];
         char myhost[256];
-        int fd, code, n, target_port;
+        char *rcpts[32];
+        int fd, code, n, target_port, nrcpt, i, rcpt_ok;
         char *err_msg = nil;
 
+        out = nil;
         c_smart = o9_string_cstr(smarthost);
         c_from = o9_string_cstr(sender);
         c_to = o9_string_cstr(to);
@@ -143,6 +146,26 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
                 *end-- = 0;
         }
 
+        nrcpt = 0;
+        if(c_to != nil){
+            char *rp = c_to;
+            while(rp != nil && *rp != 0 && nrcpt < 32){
+                char *comma = strchr(rp, ',');
+                if(comma != nil) *comma = 0;
+                while(*rp == ' ' || *rp == '\t') rp++;
+                char *end = rp + strlen(rp);
+                while(end > rp && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n'))
+                    *--end = 0;
+                if(*rp != 0) rcpts[nrcpt++] = rp;
+                if(comma == nil) break;
+                rp = comma + 1;
+            }
+        }
+        if(nrcpt == 0){
+            err_msg = smprint("no recipients");
+            goto deliver_finish;
+        }
+
         out = nil;
 
         /* Determine local hostname */
@@ -158,9 +181,9 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
             strncpy(target_host, c_smart, sizeof(target_host)-1);
             target_host[sizeof(target_host)-1] = 0;
         } else {
-            /* Extract domain sender recipient */
-            char *at = c_to != nil ? strrchr(c_to, '@') : nil;
-            char *dom = (at != nil) ? (at + 1) : c_to;
+            /* Extract the domain from the first envelope recipient. */
+            char *at = strrchr(rcpts[0], '@');
+            char *dom = (at != nil) ? (at + 1) : rcpts[0];
             if(dom == nil || dom[0] == 0) dom = "localhost";
 
             /* Query MX via /net/dns */
@@ -322,29 +345,37 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
                     if(code != 250){
                         err_msg = smprint("mail sender rejected by %s: %d", target_host, code);
                     } else {
-                        /* 4. Send RCPT TO */
-                        snprint(cmd, sizeof cmd, "RCPT TO:<%s>\r\n", c_to != nil ? c_to : "");
-                        write(fd, cmd, strlen(cmd));
-                        total = 0; lpos = 0; code = 0;
-                        for(;;){
-                            char c;
-                            n = read(fd, &c, 1);
-                            if(n <= 0) break;
-                            if(total < sizeof(reply) - 1) reply[total++] = c;
-                            if(lpos < sizeof(line) - 1) line[lpos++] = c;
-                            if(c == '\n'){
-                                line[lpos] = 0;
-                                if(lpos >= 4 && line[3] != '-'){
-                                    reply[total] = 0;
-                                    code = atoi(line);
-                                    break;
+                        /* 4. Send one RCPT TO per envelope recipient */
+                        rcpt_ok = 1;
+                        for(i = 0; i < nrcpt; i++){
+                            snprint(cmd, sizeof cmd, "RCPT TO:<%s>\r\n", rcpts[i]);
+                            write(fd, cmd, strlen(cmd));
+                            total = 0; lpos = 0; code = 0;
+                            for(;;){
+                                char c;
+                                n = read(fd, &c, 1);
+                                if(n <= 0) break;
+                                if(total < sizeof(reply) - 1) reply[total++] = c;
+                                if(lpos < sizeof(line) - 1) line[lpos++] = c;
+                                if(c == '\n'){
+                                    line[lpos] = 0;
+                                    if(lpos >= 4 && line[3] != '-'){
+                                        reply[total] = 0;
+                                        code = atoi(line);
+                                        break;
+                                    }
+                                    lpos = 0;
                                 }
-                                lpos = 0;
+                            }
+                            if(code != 250 && code != 251){
+                                err_msg = smprint("rcpt %s rejected by %s: %d", rcpts[i], target_host, code);
+                                rcpt_ok = 0;
+                                break;
                             }
                         }
 
-                        if(code != 250 && code != 251){
-                            err_msg = smprint("rcpt to rejected by %s: %d", target_host, code);
+                        if(!rcpt_ok){
+                            /* err_msg is set by the rejected recipient */
                         } else {
                             /* 5. Send DATA */
                             write(fd, "DATA\r\n", 6);
@@ -421,6 +452,7 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
             close(fd);
         }
 
+    deliver_finish:
         if(err_msg != nil){
             out = o9_string_from_c(err_msg);
             free(err_msg);
@@ -607,11 +639,39 @@ main {
                 }
             }
 
-            string err = client.deliver(smarthost, port, domain, sender, to, body);
-            if(err != nil && len(err) > 0) {
-                print("smtpout: delivery failed: ", err, "\n");
+            if(len(smarthost) > 0) {
+                // One transaction through the smarthost with every RCPT.
+                string err = client.deliver(smarthost, port, domain, sender, to, body);
+                if(err != nil && len(err) > 0) {
+                    print("smtpout: delivery failed: ", err, "\n");
+                } else {
+                    print("smtpout: message delivered successfully to ", to, "\n");
+                }
             } else {
-                print("smtpout: message delivered successfully to ", to, "\n");
+                // Direct MX delivery: group by recipient so each domain gets
+                // its own MX transaction.
+                String recipientList = new String(to);
+                int64 recipientCount = recipientList.count(",") + 1;
+                int64 failed = 0;
+                int64 ri = 0;
+                while(ri < recipientCount) {
+                    string one = recipientList.field(",", ri);
+                    String trimmed = new String(one);
+                    one = trimmed.trim();
+                    if(len(one) > 0) {
+                        string err = client.deliver(smarthost, port, domain, sender, one, body);
+                        if(err != nil && len(err) > 0) {
+                            print("smtpout: delivery to ", one, " failed: ", err, "\n");
+                            failed = failed + 1;
+                        } else {
+                            print("smtpout: message delivered successfully to ", one, "\n");
+                        }
+                    }
+                    ri = ri + 1;
+                }
+                if(failed > 0) {
+                    print("smtpout: ", failed, " recipient(s) failed\n");
+                }
             }
         }
     }
