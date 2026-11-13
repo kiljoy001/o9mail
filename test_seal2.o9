@@ -1,0 +1,34 @@
+// Round-trip check for the chunked O9SEAL2 inbox format.
+//
+// This is a live test: the matching AppUser RSA private key must be in
+// factotum, and FILE must be an O9SEAL2 .enc written by smtpd. Run it from the
+// project root so `import "mailfs.o9"` resolves:
+//
+//   o9c test_seal2.o9 > test_seal2.c
+//   ... build ...
+//   ./test_seal2 testseal2 bob /path/to/<mid>.enc
+import "mailfs.o9";
+
+main {
+    Task<string> userTask = spawn ProcessArgRaw(1);
+    Task<string> pathTask = spawn ProcessArgRaw(2);
+    string user = userTask.take();
+    string path = pathTask.take();
+    if(len(user) == 0 || len(path) == 0) {
+        print("usage: test_seal2 APP USER FILE\n");
+    } else {
+        Task<string> t = spawn MailUnsealFileRaw(user, path);
+        string plain = t.take();
+        if(plain == nil || len(plain) == 0) {
+            print("FAIL: unseal returned nothing\n");
+        } else {
+            print("OK len=", len(plain), "\n");
+            String s = new String(plain);
+            if(s.startsWith("O9MAIL2\n")) {
+                print("ENVELOPE ok\n");
+            } else {
+                print("ENVELOPE missing\n");
+            }
+        }
+    }
+}

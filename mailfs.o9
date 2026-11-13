@@ -94,6 +94,39 @@ function MailPrivateReadRaw(string path, int64 max) string {
     return out;
 }
 
+function MailReadPrefixRaw(string path, int64 max) string {
+    string out;
+    c {
+        char *p;
+        Dir *d;
+        int fd;
+        vlong n;
+
+        out = nil;
+        p = o9_string_cstr(path);
+        if(p != nil){
+            d = dirstat(p);
+            if(d != nil && !(d->mode & DMDIR) && d->length > 0 && max > 0){
+                n = d->length < max ? d->length : max;
+                fd = open(p, OREAD);
+                if(fd >= 0){
+                    out = o9_string_new(nil, n);
+                    if(out != nil){
+                        if(readn(fd, o9_string_data(out), n) != n){
+                            o9_string_release(out);
+                            out = nil;
+                        }
+                    }
+                    close(fd);
+                }
+            }
+            free(d);
+            free(p);
+        }
+    }
+    return out;
+}
+
 function MailPrivateRemoveRaw(string path) int64 {
     int64 ok;
     c {
@@ -125,6 +158,307 @@ function MailPrivateExistsRaw(string path) bool {
         }
     }
     return found;
+}
+
+function MailRenameRaw(string path, string newname) int64 {
+    int64 ok;
+    c {
+        char *p, *n;
+        Dir *d;
+
+        ok = -1;
+        p = o9_string_cstr(path);
+        n = o9_string_cstr(newname);
+        if(p != nil && n != nil){
+            d = dirstat(p);
+            if(d != nil){
+                d->name = n;
+                ok = dirwstat(p, d) >= 0 ? 0 : -1;
+                free(d);
+            }
+        }
+        if(p != nil) free(p);
+        if(n != nil) free(n);
+    }
+    return ok;
+}
+
+function MailFileOpenRaw(string path, int64 mode) int64 {
+    int64 fd;
+    c {
+        char *p;
+
+        fd = -1;
+        p = o9_string_cstr(path);
+        if(p != nil){
+            if(mode == 0)
+                fd = open(p, OREAD);
+            else
+                fd = create(p, OWRITE, 0600);
+            free(p);
+        }
+    }
+    return fd;
+}
+
+function MailFileCloseRaw(int64 fd) int64 {
+    int64 ok;
+    c {
+        ok = -1;
+        if(fd >= 0)
+            ok = close((int)fd);
+    }
+    return ok;
+}
+
+function MailFileAppendRaw(int64 fd, string data) int64 {
+    int64 ok;
+    c {
+        vlong n;
+
+        ok = -1;
+        if(fd >= 0 && data != nil){
+            n = o9_string_len(data);
+            if(write((int)fd, o9_string_data(data), n) == n)
+                ok = n;
+        }
+    }
+    return ok;
+}
+
+function MailFileReadLineRaw(int64 fd, int64 max) string {
+    string out;
+    c {
+        char *buf;
+        int n, r, done;
+        char ch;
+
+        out = nil;
+        buf = malloc((int)max + 1);
+        if(fd >= 0 && buf != nil){
+            n = 0;
+            done = 0;
+            while(n < (int)max){
+                r = read((int)fd, &ch, 1);
+                if(r <= 0)
+                    break;
+                if(ch == '\n'){
+                    done = 1;
+                    break;
+                }
+                buf[n++] = ch;
+            }
+            if(n > 0 || done){
+                buf[n] = 0;
+                out = o9_string_from_c(buf);
+            }
+            free(buf);
+        }
+    }
+    return out;
+}
+
+function MailFileReadNHexRaw(int64 fd, int64 nchars) string {
+    string out;
+    c {
+        char *buf;
+        vlong want, n;
+        char ch;
+
+        out = nil;
+        want = nchars;
+        if(fd >= 0 && want > 0 && want < 64*1024*1024){
+            buf = malloc((int)want + 1);
+            if(buf != nil){
+                n = readn((int)fd, buf, want);
+                if(n == want){
+                    if(read((int)fd, &ch, 1) == 1 && ch == '\n'){
+                        buf[want] = 0;
+                        out = o9_string_from_c(buf);
+                    }
+                }
+                free(buf);
+            }
+        }
+    }
+    return out;
+}
+
+function MailBufNewRaw(int64 n) string {
+    string out;
+    c {
+        if(n > 0)
+            out = o9_string_new(nil, n);
+        else
+            out = o9_string_from_c("");
+    }
+    return out;
+}
+
+function MailBufCopyRaw(string buf, int64 off, string part) int64 {
+    int64 ok;
+    c {
+        vlong n, cap;
+
+        ok = -1;
+        if(buf != nil && part != nil){
+            n = o9_string_len(part);
+            cap = o9_string_len(buf);
+            if(off >= 0 && off + n <= cap){
+                memmove(o9_string_data(buf) + off, o9_string_data(part), n);
+                ok = n;
+            }
+        }
+    }
+    return ok;
+}
+
+// Unseal an O9SEAL2 container by streaming its encrypted chunks.
+function MailRsaUnsealKeyRaw(string user, string key_hex) string {
+    use { auth sec mp }
+    string out;
+    c {
+        int fd;
+        AuthRpc *rpc;
+        char *kh, *spec, *mod_hex;
+        uchar encbuf[256];
+        int i, blen, unlen;
+        mpint *m, *n;
+        char symkey_hex[65];
+
+        out = nil;
+        kh = o9_string_cstr(key_hex);
+        if(kh != nil){
+            fd = open("/mnt/factotum/rpc", ORDWR|OCEXEC);
+            if(fd >= 0){
+                rpc = auth_allocrpc(fd);
+                if(rpc != nil){
+                    spec = smprint("proto=rsa service=appuser app=o9mail role=client");
+                    if(spec != nil){
+                        if(auth_rpc(rpc, "start", spec, strlen(spec)) == ARok &&
+                           auth_rpc(rpc, "read", nil, 0) == ARok){
+                            char *pubstr = strdup(rpc->arg);
+                            char *space = pubstr != nil ? strchr(pubstr, ' ') : nil;
+                            if(space != nil){
+                                *space = 0;
+                                mod_hex = pubstr;
+                                if(auth_rpc(rpc, "write", kh, strlen(kh)) == ARok &&
+                                   auth_rpc(rpc, "read", nil, 0) == ARok){
+                                    char *resp_hex = strdup(rpc->arg);
+                                    if(resp_hex != nil){
+                                        m = strtomp(resp_hex, nil, 16, nil);
+                                        n = strtomp(mod_hex, nil, 16, nil);
+                                        if(m != nil && n != nil){
+                                            memset(encbuf, 0, sizeof encbuf);
+                                            blen = mptobe(m, encbuf, sizeof encbuf, nil);
+                                            unlen = pkcs1unpadbuf(encbuf, blen, n, 2);
+                                            if(unlen == 32){
+                                                for(i = 0; i < 32; i++)
+                                                    snprint(symkey_hex + 2*i, 3, "%02x", encbuf[blen - unlen + i]);
+                                                symkey_hex[64] = 0;
+                                                out = o9_string_from_c(symkey_hex);
+                                            }
+                                        }
+                                        if(m != nil) mpfree(m);
+                                        if(n != nil) mpfree(n);
+                                        free(resp_hex);
+                                    }
+                                }
+                                free(pubstr);
+                            }
+                        }
+                        free(spec);
+                    }
+                    auth_freerpc(rpc);
+                }
+                close(fd);
+            }
+            free(kh);
+        }
+    }
+    return out;
+}
+
+function MailAtoiRaw(string s) int64 {
+    int64 out;
+    c {
+        char *cs = o9_string_cstr(s);
+        out = (cs != nil) ? atoi(cs) : 0;
+        if(cs != nil) free(cs);
+    }
+    return out;
+}
+
+// Stream an O9SEAL2 file: RSA-unseal the message key, then decrypt one
+// length-prefixed chunk at a time into a preallocated plaintext buffer.
+function MailUnsealFileRaw(string user, string path) string {
+    Task<int64> openTask = spawn MailFileOpenRaw(path, 0);
+    int64 fd = openTask.await();
+    if(fd < 0) {
+        return nil;
+    }
+    Task<string> magicTask = spawn MailFileReadLineRaw(fd, 16);
+    string magic = magicTask.await();
+    if(magic == nil || cmp(magic, "O9SEAL2") != 0) {
+        Task<int64> c0 = spawn MailFileCloseRaw(fd);
+        c0.await();
+        return nil;
+    }
+    Task<string> totalTask = spawn MailFileReadLineRaw(fd, 32);
+    string totalStr = totalTask.await();
+    Task<int64> totalAtoi = spawn MailAtoiRaw(totalStr);
+    int64 total = totalAtoi.await();
+    Task<string> keyTask = spawn MailFileReadLineRaw(fd, 2048);
+    string sealedKey = keyTask.await();
+    Task<string> kTask = spawn MailRsaUnsealKeyRaw(user, sealedKey);
+    string k = kTask.await();
+    if(k == nil || len(k) == 0) {
+        Task<int64> c1 = spawn MailFileCloseRaw(fd);
+        c1.await();
+        return nil;
+    }
+    Task<string> bufTask = spawn MailBufNewRaw(total);
+    string out = bufTask.await();
+    int64 off = 0;
+    bool ok = true;
+    while(off < total && ok) {
+        Task<string> nTask = spawn MailFileReadLineRaw(fd, 64);
+        string nStr = nTask.await();
+        String nf = new String(nStr);
+        string plainField = nf.field(" ", 0);
+        string hexField = nf.field(" ", 1);
+        Task<int64> nAtoi = spawn MailAtoiRaw(plainField);
+        int64 n = nAtoi.await();
+        Task<int64> hAtoi = spawn MailAtoiRaw(hexField);
+        int64 hexlen = hAtoi.await();
+        if(n <= 0 || hexlen <= 0 || off + n > total) {
+            ok = false;
+        } else {
+            Task<string> hexTask = spawn MailFileReadNHexRaw(fd, hexlen);
+            string hex = hexTask.await();
+            if(hex == nil || len(hex) == 0) {
+                ok = false;
+            } else {
+                string part = decrypt(k, hex);
+                if(part == nil || len(part) != n) {
+                    ok = false;
+                } else {
+                    Task<int64> cpTask = spawn MailBufCopyRaw(out, off, part);
+                    if(cpTask.await() != n) {
+                        ok = false;
+                    } else {
+                        off = off + n;
+                    }
+                }
+            }
+        }
+    }
+    Task<int64> closeTask = spawn MailFileCloseRaw(fd);
+    closeTask.await();
+    if(!ok || off != total) {
+        return nil;
+    }
+    return out;
 }
 
 // Unseal O9SEAL1 hybrid public-key envelope using the user's factotum RSA private key.
@@ -316,7 +650,7 @@ function MailStageRaw(string old, int64 offset, string part) string {
         n = o9_string_len(part);
         out = nil;
         if(offset >= 0 && offset <= before && n >= 0 &&
-           offset+n <= 26214400){
+           offset+n <= 52428800){
             size = before > offset+n ? before : offset+n;
             out = o9_string_new(nil, size);
             if(out != nil){
@@ -407,7 +741,7 @@ function MailEnvelopeRaw(string source, string raw) string {
         if(source != nil && raw != nil){
             ns = o9_string_len(source);
             nr = o9_string_len(raw);
-            if(ns >= 0 && ns <= 512 && nr >= 0 && nr <= 26214400){
+            if(ns >= 0 && ns <= 512 && nr >= 0 && nr <= 52428800){
                 out = o9_string_new(nil, 10 + ns + nr);
                 if(out != nil){
                     p = o9_string_data(out);
@@ -541,15 +875,6 @@ function MailLocalDomainRaw() string {
     return out;
 }
 
-function MailAtoiRaw(string s) int64 {
-    int64 out;
-    c {
-        char *cs = o9_string_cstr(s);
-        out = (cs != nil) ? atoi(cs) : 0;
-        if(cs != nil) free(cs);
-    }
-    return out;
-}
 
 function MailDeliverOutboundRaw(string smarthost, int64 port, string localDomain, string sender, string to, string rfc822, string pinFile) string {
     Task<string> t = spawn SmtpDeliverRaw(smarthost, port, localDomain, sender, to, rfc822, pinFile);
@@ -569,6 +894,11 @@ class MailDisk {
 
     method string read(string path, int64 max) {
         Task<string> t = spawn MailPrivateReadRaw(path, max);
+        return t.await();
+    }
+
+    method string readPrefix(string path, int64 max) {
+        Task<string> t = spawn MailReadPrefixRaw(path, max);
         return t.await();
     }
 
@@ -629,6 +959,56 @@ class MailDisk {
 
     method string unsealO9Seal1(string user, string blob) {
         Task<string> t = spawn MailUnsealO9Seal1Raw(user, blob);
+        return t.await();
+    }
+
+    method int64 fileOpen(string path, int64 mode) {
+        Task<int64> t = spawn MailFileOpenRaw(path, mode);
+        return t.await();
+    }
+
+    method int64 rename(string path, string newname) {
+        Task<int64> t = spawn MailRenameRaw(path, newname);
+        return t.await();
+    }
+
+    method int64 fileClose(int64 fd) {
+        Task<int64> t = spawn MailFileCloseRaw(fd);
+        return t.await();
+    }
+
+    method int64 fileAppend(int64 fd, string data) {
+        Task<int64> t = spawn MailFileAppendRaw(fd, data);
+        return t.await();
+    }
+
+    method string fileReadLine(int64 fd, int64 max) {
+        Task<string> t = spawn MailFileReadLineRaw(fd, max);
+        return t.await();
+    }
+
+    method string fileReadNHex(int64 fd, int64 nchars) {
+        Task<string> t = spawn MailFileReadNHexRaw(fd, nchars);
+        return t.await();
+    }
+
+    method string bufNew(int64 n) {
+        Task<string> t = spawn MailBufNewRaw(n);
+        return t.await();
+    }
+
+    method int64 bufCopy(string buf, int64 off, string part) {
+        Task<int64> t = spawn MailBufCopyRaw(buf, off, part);
+        return t.await();
+    }
+
+    method string rsaUnsealKey(string user, string keyHex) {
+        Task<string> t = spawn MailRsaUnsealKeyRaw(user, keyHex);
+        return t.await();
+    }
+
+    method string unsealFile(string user, string path) {
+        Task<string> t = spawn MailUnsealFileRaw(user, path);
         return t.await();
     }
 
@@ -881,18 +1261,141 @@ class MailView {
         return tree;
     }
 
+    method bool vaultSealFile(Vault v, string path, string plain) {
+        string tmpPath = cat(path, ".tmp");
+        int64 fd = disk.fileOpen(tmpPath, 1);
+        if(fd < 0) {
+            return false;
+        }
+        string header = cat("O9VAULT2\n", cat(intstr(len(plain)), "\n"));
+        if(disk.fileAppend(fd, header) < 0) {
+            disk.fileClose(fd);
+            return false;
+        }
+        int64 chunk = 1048576;
+        int64 total = len(plain);
+        int64 off = 0;
+        String ps = new String(plain);
+        bool ok = true;
+        while(off < total && ok) {
+            int64 n = total - off;
+            if(n > chunk) {
+                n = chunk;
+            }
+            string part = ps.slice(off, n);
+            string sealed = v.seal(part);
+            if(sealed == nil || len(sealed) == 0) {
+                ok = false;
+            } else {
+                string line = cat(intstr(n), " ");
+                line = cat(line, cat(intstr(len(sealed)), "\n"));
+                line = cat(line, sealed);
+                line = cat(line, "\n");
+                if(disk.fileAppend(fd, line) < 0) {
+                    ok = false;
+                }
+            }
+            off = off + n;
+        }
+        disk.fileClose(fd);
+        if(ok) {
+            String ps = new String(path);
+            int64 slash = ps.lastIndexOf("/");
+            string base = path;
+            if(slash >= 0) {
+                base = ps.slice(slash + 1, ps.length() - slash - 1);
+            }
+            if(disk.rename(tmpPath, base) != 0) {
+                ok = false;
+            }
+        }
+        if(!ok) {
+            disk.remove(tmpPath);
+        }
+        return ok;
+    }
+
+    method string vaultOpenFile(Vault v, string path) {
+        int64 fd = disk.fileOpen(path, 0);
+        if(fd < 0) {
+            return nil;
+        }
+        string magic = disk.fileReadLine(fd, 16);
+        if(magic == nil || cmp(magic, "O9VAULT2") != 0) {
+            disk.fileClose(fd);
+            return nil;
+        }
+        string totalStr = disk.fileReadLine(fd, 32);
+        int64 total = disk.toInt(totalStr);
+        string out = disk.bufNew(total);
+        int64 off = 0;
+        bool ok = true;
+        while(off < total && ok) {
+            string nStr = disk.fileReadLine(fd, 64);
+            String nf = new String(nStr);
+            string plainField = nf.field(" ", 0);
+            string hexField = nf.field(" ", 1);
+            int64 n = disk.toInt(plainField);
+            int64 hexlen = disk.toInt(hexField);
+            if(n <= 0 || hexlen <= 0 || off + n > total) {
+                ok = false;
+            } else {
+                string hex = disk.fileReadNHex(fd, hexlen);
+                if(hex == nil || len(hex) == 0) {
+                    ok = false;
+                } else {
+                    string part = v.open(hex);
+                    if(part == nil || len(part) != n) {
+                        ok = false;
+                    } else {
+                        if(disk.bufCopy(out, off, part) != n) {
+                            ok = false;
+                        } else {
+                            off = off + n;
+                        }
+                    }
+                }
+            }
+        }
+        disk.fileClose(fd);
+        if(!ok || off != total) {
+            return nil;
+        }
+        return out;
+    }
+
     private method string openEnvelope(string session, string principal, string mid) {
         if(!unlocked(session) || !disk.hexId(mid)) {
             return nil;
         }
         string encPath = cat(cat(cat(userDir(principal), "/"), mid), ".enc");
-        string blob = disk.read(encPath, 132256);
-        if(blob == nil || len(blob) == 0) {
+        string head = disk.readPrefix(encPath, 16);
+        if(head == nil || len(head) == 0) {
             return nil;
         }
         Vault v = vaults.get(session);
-        String s = new String(blob);
-        if(s.startsWith("O9SEAL1\n")) {
+        String s = new String(head);
+
+        if(s.startsWith("O9SEAL2\n")) {
+            string plain = disk.unsealFile(principal, encPath);
+            if(plain != nil && len(plain) > 0) {
+                if(vaultSealFile(v, encPath, plain)) {
+                    return plain;
+                }
+            }
+            return nil;
+        }
+
+        if(s.startsWith("O9VAULT2\n")) {
+            return vaultOpenFile(v, encPath);
+        }
+
+        string blob = disk.read(encPath, 2*26214400 + 65536);
+        if(blob == nil || len(blob) == 0) {
+            return nil;
+        }
+        String bs = new String(blob);
+        if(bs.startsWith("O9SEAL1\n")) {
             string plain = disk.unsealO9Seal1(principal, blob);
             if(plain != nil && len(plain) > 0) {
                 // Re-seal with the user's unlocked symmetric Vault for instant future access
@@ -1040,7 +1543,7 @@ class MailView {
         }
         if(cmp(path, "inbox/commit") == 0) {
             string draft = staged.get(id);
-            if(len(draft) == 0 || len(draft) > 26214400) { return -1; }
+            if(len(draft) == 0 || len(draft) > 52428800) { return -1; }
             string existing = disk.ids(userDir(principal));
             string source = stagedSource.get(id);
             Vault v = vaults.get(id);

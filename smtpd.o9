@@ -352,30 +352,34 @@ function SmtpReadLineRaw(int64 fd) string {
     string out;
     c {
         char buf[2048];
-        int n;
+        int n, r, over;
         char c;
-        int r;
 
         out = nil;
         if(fd >= 0){
             n = 0;
-            while(n < sizeof(buf) - 1){
+            over = 0;
+            for(;;){
                 r = read((int)fd, &c, 1);
                 if(r <= 0){
-                    if(n > 0)
+                    if(n > 0 && !over)
                         out = o9_string_new(buf, n);
                     break;
                 }
                 if(c == '\r')
                     continue;
                 if(c == '\n'){
-                    out = o9_string_new(buf, n);
+                    if(over)
+                        out = o9_string_from_c("__O9_LINE_TOO_LONG__");
+                    else
+                        out = o9_string_new(buf, n);
                     break;
                 }
-                buf[n++] = c;
+                if(n < (int)sizeof(buf) - 1)
+                    buf[n++] = c;
+                else
+                    over = 1;
             }
-            if(n >= sizeof(buf) - 1 && out == nil)
-                out = o9_string_new(buf, n);
         }
     }
     return out;
@@ -469,7 +473,7 @@ function SmtpEnvelopeRaw(string source, string raw) string {
         if(source != nil && raw != nil){
             ns = o9_string_len(source);
             nr = o9_string_len(raw);
-            if(ns >= 0 && ns <= 512 && nr >= 0 && nr <= 26214400){
+            if(ns >= 0 && ns <= 512 && nr >= 0 && nr <= 52428800){
                 out = o9_string_new(nil, 10 + ns + nr);
                 if(out != nil){
                     p = o9_string_data(out);
@@ -536,8 +540,47 @@ function SmtpPrivateWriteRaw(string path, string data) int64 {
     return ok;
 }
 
-function SmtpReceivedHeader(string helo, string ip, string domain, string id, string date) string {
-    string h;
+function SmtpFileOpenRaw(string path) int64 {
+    int64 fd;
+    c {
+        char *p;
+
+        fd = -1;
+        p = o9_string_cstr(path);
+        if(p != nil){
+            fd = create(p, OWRITE, 0600);
+            free(p);
+        }
+    }
+    return fd;
+}
+
+function SmtpFileAppendRaw(int64 fd, string data) int64 {
+    int64 ok;
+    c {
+        vlong n;
+
+        ok = -1;
+        if(fd >= 0 && data != nil){
+            n = o9_string_len(data);
+            if(write((int)fd, o9_string_data(data), n) == n)
+                ok = n;
+        }
+    }
+    return ok;
+}
+
+function SmtpFileCloseRaw(int64 fd) int64 {
+    int64 ok;
+    c {
+        ok = -1;
+        if(fd >= 0)
+            ok = close((int)fd);
+    }
+    return ok;
+}
+
+function SmtpReceivedHeader(string helo, string ip, string domain, string id, string date) string {    string h;
     h = cat("Received: from ", helo);
     h = cat(h, " (");
     h = cat(h, ip);
@@ -721,6 +764,58 @@ class SmtpSession {
         write(cat(cat("220 ", domain), " ESMTP o9mail Service Ready"));
     }
 
+    private method bool sealHybridFile(string path, string sealedKey, string symKey, string envelope) {
+        Task<int64> openTask = spawn SmtpFileOpenRaw(path);
+        int64 fd = openTask.await();
+        if(fd < 0) {
+            return false;
+        }
+        string header = cat("O9SEAL2\n", cat(intstr(len(envelope)), "\n"));
+        header = cat(header, sealedKey);
+        header = cat(header, "\n");
+        Task<int64> hw = spawn SmtpFileAppendRaw(fd, header);
+        if(hw.await() < 0) {
+            Task<int64> c1 = spawn SmtpFileCloseRaw(fd);
+            c1.await();
+            Task<int64> r1 = spawn SmtpTempRemoveRaw(path);
+            r1.await();
+            return false;
+        }
+        int64 chunk = 1048576;
+        int64 total = len(envelope);
+        int64 off = 0;
+        String es = new String(envelope);
+        bool ok = true;
+        while(off < total && ok) {
+            int64 n = total - off;
+            if(n > chunk) {
+                n = chunk;
+            }
+            string part = es.slice(off, n);
+            string enc = encrypt(symKey, part);
+            if(len(enc) == 0) {
+                ok = false;
+            } else {
+                string line = cat(intstr(n), " ");
+                line = cat(line, cat(intstr(len(enc)), "\n"));
+                line = cat(line, enc);
+                line = cat(line, "\n");
+                Task<int64> lw = spawn SmtpFileAppendRaw(fd, line);
+                if(lw.await() < 0) {
+                    ok = false;
+                }
+            }
+            off = off + n;
+        }
+        Task<int64> closeTask = spawn SmtpFileCloseRaw(fd);
+        closeTask.await();
+        if(!ok) {
+            Task<int64> rmTask = spawn SmtpTempRemoveRaw(path);
+            rmTask.await();
+        }
+        return ok;
+    }
+
     private method bool deliverHybrid(string mid, string localPart, string body) {
         if(len(keysPath) == 0 || len(mailRoot) == 0) {
             return false;
@@ -744,34 +839,27 @@ class SmtpSession {
         // 2. Generate random 32-byte message key (64 hex characters)
         string k = keygen();
 
-        // 3. Encrypt envelope with Monocypher XChaCha20-Poly1305 AEAD
-        string ciphertext = encrypt(k, envelope);
-        if(len(ciphertext) == 0) {
-            return false;
-        }
-
-        // 4. Seal ephemeral message key with recipient's RSA public key
+        // 3. Seal ephemeral message key with recipient's RSA public key
         Task<string> rsaTask = spawn SmtpRSAEncryptRaw(mod, exp, k);
         string sealedKey = rsaTask.await();
         if(sealedKey == nil || len(sealedKey) == 0) {
             return false;
         }
 
-        // 5. Assemble O9SEAL1 hybrid container:
-        // O9SEAL1\n<sealed_key_hex>\n<ciphertext_hex>
-        string blob = cat(cat("O9SEAL1\n", cat(sealedKey, "\n")), ciphertext);
-
-        // 6. Ensure private 0700 mailbox directory exists and write 0600 .enc file
+        // 4. Ensure private 0700 mailbox directory exists
         string userMaildir = cat(cat(mailRoot, "/"), localPart);
         Task<int64> dirTask = spawn SmtpPrivateDirRaw(userMaildir);
         if(dirTask.await() != 1) {
             return false;
         }
+
+        // 5. Write a chunked O9SEAL2 container: header, then one encrypted
+        //    chunk at a time, so peak memory is the message plus one chunk
+        //    rather than the message plus a full hex copy.
         string destPath = cat(cat(cat(userMaildir, "/"), mid), ".enc");
-        Task<int64> writeTask = spawn SmtpPrivateWriteRaw(destPath, blob);
-        int64 written = writeTask.await();
-        if(written > 0) {
-            print("smtpd: zero-knowledge sealed message ", mid, " stored in ", destPath, " (", written, " bytes)\n");
+        bool sealed = sealHybridFile(destPath, sealedKey, k, envelope);
+        if(sealed) {
+            print("smtpd: zero-knowledge sealed message ", mid, " stored in ", destPath, " (", len(envelope), " plaintext bytes)\n");
             return true;
         }
         return false;
@@ -789,14 +877,14 @@ class SmtpSession {
             return true;
         }
         string tmpPath = cat(cat(cat(spoolDir, "/."), queueid), ".tmp");
-        int64 maxBytes = 26214400; // 25 MiB, matches the advertised SIZE
+        int64 maxBytes = 52428800; // 50 MiB, matches the advertised SIZE
         Task<string> recvTask = spawn SmtpReceiveDataRaw(fd, tmpPath, maxBytes);
         string recvStatus = recvTask.await();
         if(recvStatus == nil || cmp(recvStatus, "ok") != 0) {
             Task<int64> rmTask = spawn SmtpTempRemoveRaw(tmpPath);
             rmTask.await();
             if(recvStatus != nil && cmp(recvStatus, "overflow") == 0) {
-                write("552 5.3.4 Error: message size exceeds 25 MiB limit");
+                write("552 5.3.4 Error: message size exceeds 50 MiB limit");
                 sessionState = 1;
                 sender = "";
                 recipients.clear();
@@ -947,6 +1035,10 @@ class SmtpSession {
     }
 
     method bool processCommand(string line) {
+        if(cmp(line, "__O9_LINE_TOO_LONG__") == 0) {
+            write("500 5.5.2 Line too long");
+            return true;
+        }
         String raw = new String(line);
         string trimmed = raw.trim();
         if(len(trimmed) == 0) {
@@ -990,7 +1082,7 @@ class SmtpSession {
             sender = "";
             recipients.clear();
             write(cat(cat("250-", domain), " greets you"));
-            write("250-SIZE 26214400");
+            write("250-SIZE 52428800");
             if(len(certPath) > 0 && !tlsActive) {
                 write("250-STARTTLS");
             }
@@ -1040,7 +1132,7 @@ class SmtpSession {
                 string sz = sizeVal.before(" ");
                 Task<int64> szTask = spawn SmtpAtoiRaw(sz);
                 int64 declared = szTask.await();
-                if(declared > 26214400) {
+                if(declared > 52428800) {
                     write("552 5.3.4 Message size exceeds fixed maximum message size");
                     return true;
                 }

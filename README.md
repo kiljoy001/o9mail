@@ -32,7 +32,7 @@ It enables standalone 9front nodes to participate directly in the modern federat
        [ Zero-Knowledge Vault Hybrid Sealing ]
          Ephemeral Message Key (Monocypher XChaCha20-Poly1305)
          Sealed with Recipient RSA-2048 Public Key (libsec PKCS #1 v1.5)
-         Container: O9SEAL1\n<sealed_key_hex>\n<ciphertext_hex>
+         Container: O9SEAL2 chunk records (1 MiB plaintext blocks)
                         │
                         ▼
       [ Stored on Disk: /usr/scott/mail/o9mail/<user>/<mid>.enc ]
@@ -49,7 +49,7 @@ It enables standalone 9front nodes to participate directly in the modern federat
                         │
   ┌─────────────────────┴─────────────────────┐
   ▼ (Reading Mail)                            ▼ (Sending Mail)
-[ Unseal O9SEAL1 via Factotum ]             [ Stage outbox/{to,subject,body} ]
+[ Unseal O9SEAL2 chunks via Factotum ]             [ Stage outbox/{to,subject,body} ]
   Recipient RSA private key                   Write 'send' to outbox/send
   decrypts ephemeral message key              Auto-discover domain DKIM key
   Decodes O9MAIL2 envelope                    Sign with relaxed/relaxed RSA-SHA256
@@ -72,8 +72,8 @@ It enables standalone 9front nodes to participate directly in the modern federat
   * Evaluates **DMARC (RFC 7489)** policy against the `From:` header domain.
   * Enforces `p=reject` policies immediately at the SMTP wire level (`550 5.7.1 DMARC policy violation for <domain>`), stopping spoofed emails before they reach storage.
 * **RFC 8601 Stamping**: Prepends an authenticated provenance header recording DKIM, SPF, and DMARC results to all accepted mail.
-* **Size handling**: `MAIL FROM ... SIZE=` above the advertised 25 MiB limit is rejected immediately with `552`, and DATA is streamed with the same bound.
-* **Zero-Knowledge Ingress (`O9SEAL1`)**: Generates an ephemeral 256-bit symmetric key, encrypts the message with **Monocypher XChaCha20-Poly1305**, seals the ephemeral key with the recipient's enrolled RSA-2048 public key via **`libsec` PKCS #1 v1.5**, and persists to disk. Once sealed, the server process cannot read the plaintext back.
+* **Size handling**: `MAIL FROM ... SIZE=` above the advertised 50 MiB limit is rejected immediately with `552`, and DATA is streamed with the same bound.
+* **Zero-Knowledge Ingress (`O9SEAL2`)**: Generates an ephemeral 256-bit symmetric key, encrypts each 1 MiB plaintext chunk with **Monocypher XChaCha20-Poly1305**, seals the ephemeral key with the recipient's enrolled RSA-2048 public key via **`libsec` PKCS #1 v1.5**, and persists to disk. Once sealed, the server process cannot read the plaintext back.
 
 ### 2. `security.o9` (Cryptographic Security Suite)
 * **DKIM (RFC 6376)**:
@@ -96,7 +96,7 @@ It enables standalone 9front nodes to participate directly in the modern federat
 
 ### 3. `mailfs.o9` (9P Mailbox Filesystem)
 * **AppUser RSA Authentication**: Validates sessions via challenge-response using Plan 9's native `factotum` (`proto=rsa service=appuser app=o9mail role=client`).
-* **Zero-Knowledge Decryption**: Unseals `O9SEAL1` envelopes on-the-fly using the user's Factotum private key via `/mnt/factotum/rpc` and auto-reseals them into the user's unlocked symmetric Vault for instantaneous future access.
+* **Zero-Knowledge Decryption**: Unseals chunked `O9SEAL2` containers on-the-fly (and legacy `O9SEAL1` files) using the user's Factotum private key via `/mnt/factotum/rpc` and auto-reseals them into the user's unlocked symmetric Vault for instantaneous future access.
 * **Synthetic 9P Tree**:
   ```text
   /<session>/view/inbox/index.tab    opaque message identifiers
@@ -161,7 +161,7 @@ It enables standalone 9front nodes to participate directly in the modern federat
     * **Left Pane (Mailboxes / Folders)**: `DrawTable` displaying `Inbox`, `Sent`, `Drafts`, `Trash` with live unread/message count badges.
     * **Middle Pane (Message Index)**: `DrawTable` with multi-column header (`From` / `To`, `Subject`, `Date`), instantaneous row selection, and keyboard navigation (`j`/`k`).
     * **Right Pane (Message Viewer & Provenance Inspector)**:
-      * `DrawPropertySheet`: Formatted header inspection displaying `From`, `To`, `Date`, `Subject`, and RFC 8601 verdicts (`DKIM: pass`, `SPF: pass`, `DMARC: pass`, `O9SEAL1 Zero-Knowledge Guard`).
+      * `DrawPropertySheet`: Formatted header inspection displaying `From`, `To`, `Date`, `Subject`, and RFC 8601 verdicts (`DKIM: pass`, `SPF: pass`, `DMARC: pass`, `O9SEAL2 Zero-Knowledge Guard`).
       * Direct Action Toolbar: `[ Reply ]`, `[ Forward ]`, `[ Archive ]`, `[ Delete ]`.
       * Message Body: High-performance `DrawScrollText` displaying decrypted RFC 5322 email bodies.
   * **Card Stack Navigation (`DrawTabBar`)**: 3 dedicated workspaces:
@@ -220,7 +220,7 @@ Upon successful verification, the session's private view tree is unlocked.
 ## Security Boundary and Threat Model
 
 * **Transport Layer**: AppUser authenticates the client principal to the server; it does not encrypt the 9P wire transport. Only mount `/srv/mailfs` locally or over a secured network channel (such as TLS or a trusted grid network).
-* **Zero-Knowledge Ingress**: `smtpd` uses public-key hybrid encryption (`O9SEAL1`). When an inbound email arrives, it is sealed using the recipient's RSA public key. The daemon has no access to recipient private keys and **cannot read** stored messages after writing them to disk.
+* **Zero-Knowledge Ingress**: `smtpd` uses public-key hybrid encryption (`O9SEAL2`, 1 MiB chunks). When an inbound email arrives, it is sealed using the recipient's RSA public key. The daemon has no access to recipient private keys and **cannot read** stored messages after writing them to disk.
 * **At-Rest Vault Encryption**: Mailboxes and account records on disk are encrypted using Monocypher XChaCha20-Poly1305 and Argon2id key derivation. Each user directory (`0700`) contains random opaque `.enc` files (`0600`).
 * **Daemon Restart State**: After a daemon restart, all mailboxes remain locked. Unsealing requires the authenticated client presenting their Factotum credentials. There is no server escrow of user private keys.
 * **Enrollment Gate**: The operator controls `trusted_keys.tab`. Arbitrary self-enrollment is rejected to prevent mailbox impersonation.
@@ -318,11 +318,20 @@ second is the SMTP listen address. `smtpd` accepts multiple `RCPT TO`
 recipients per transaction, rejects recipient domains other than its configured
 domain, and adds `Received:`, `Date:`, and `Message-ID:` headers when the
 sender omitted them. Unenrolled recipients get one durable spool file each.
-The DATA payload is streamed to a temporary spool file (25 MiB maximum, the
+The DATA payload is streamed to a temporary spool file (50 MiB maximum, the
 limit advertised in `EHLO`), so large messages are not copied line by line;
 connections idle for five minutes are dropped. Deployments that advertise a
 different limit must change the `SIZE` value in `ehlo` and `maxBytes` in
 `handleData` together.
+
+New mail is stored as `O9SEAL2`: a short header followed by 1 MiB plaintext
+blocks, each independently encrypted and length-prefixed. Mailfs decrypts one
+block at a time into a preallocated buffer and re-seals it as `O9VAULT2` with
+the user's vault key. Sealing and unsealing therefore need roughly the message
+plus one chunk of scratch memory, not a second full hex copy of the message.
+Legacy `O9SEAL1` files are still read. 50 MiB is the current cap because DKIM
+canonicalization still works on the whole message; pushing higher needs a
+streaming DKIM verifier.
 
 To enable STARTTLS, append the path of a PEM server certificate as the sixth
 user argument:

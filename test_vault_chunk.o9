@@ -1,0 +1,34 @@
+import "mailfs.o9";
+
+main {
+    MailView view = new MailView("/tmp/o9vault-test", "", 25, "example.com", "");
+    Vault v = new Vault("chunk-test-passphrase");
+    string unit = "0123456789abcdef";
+    int64 i = 0;
+    while(i < 12) {
+        unit = cat(unit, unit);
+        i = i + 1;
+    }
+    string plain = "VAULT_MARKER\n";
+    i = 0;
+    while(i < 40) {
+        plain = cat(plain, unit);
+        i = i + 1;
+    }
+    print("plain len=", len(plain), "\n");
+    bool sealed = view.vaultSealFile(v, "/tmp/o9vault-test.enc", plain);
+    print("seal=", sealed, "\n");
+    if(sealed) {
+        string out = view.vaultOpenFile(v, "/tmp/o9vault-test.enc");
+        if(out == nil) {
+            print("FAIL open nil\n");
+        } else {
+            print("open len=", len(out), "\n");
+            if(cmp(out, plain) == 0) {
+                print("MATCH\n");
+            } else {
+                print("MISMATCH\n");
+            }
+        }
+    }
+}
