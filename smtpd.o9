@@ -1445,6 +1445,32 @@ class SmtpSession {
     }
 }
 
+function SmtpDialProbeRaw(string address) int64 {
+    int64 out;
+    c {
+        char *a = o9_string_cstr(address);
+        out = 0;
+        if(a != nil && a[0] != 0){
+            int fd = dial(a, nil, nil, nil);
+            if(fd >= 0){
+                close(fd);
+                out = 1;
+            }
+        }
+        if(a != nil) free(a);
+    }
+    return out;
+}
+
+function SmtpSleepRaw(int64 ms) int64 {
+    int64 out;
+    c {
+        sleep((int)ms);
+        out = 0;
+    }
+    return out;
+}
+
 function SmtpSecondaryAddrRaw(string address) string {
     string out = "";
     c {
@@ -1698,6 +1724,23 @@ main {
             int64 forked = forkTask.await();
             if(forked == 0) {
                 print("smtpd: IPv4 listener forked on ", secondary, "\n");
+                /* The child must announce before the wildcard parent.  A
+                 * successful connect means the child is inside listen(), so
+                 * the wildcard announce cannot steal the IPv4 address. */
+                int64 ready = 0;
+                int64 tries = 0;
+                while(ready == 0 && tries < 20) {
+                    Task<int64> probeTask = spawn SmtpDialProbeRaw(secondary);
+                    ready = probeTask.await();
+                    if(ready == 0) {
+                        Task<int64> sleepTask = spawn SmtpSleepRaw(100);
+                        sleepTask.await();
+                    }
+                    tries = tries + 1;
+                }
+                if(ready == 0) {
+                    print("smtpd: IPv4 child not ready; the wildcard listener will serve IPv4 if it can\n");
+                }
             } else {
                 print("smtpd: could not start IPv4 listener on ", secondary, "\n");
             }
