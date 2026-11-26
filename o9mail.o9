@@ -895,7 +895,9 @@ class O9MailApp {
     }
 
     method void deleteCurrentMessage() {
-        if(selectedMessage >= 0 && selectedMessage < totalMessages) {
+        if(viewMode) {
+            statusBar.setNotice("Delete is not exposed by the mailfs view; the sealed message is unchanged");
+        } else if(selectedMessage >= 0 && selectedMessage < totalMessages) {
             msgFolders[selectedMessage] = "Trash";
             syncFolderView();
             statusBar.setNotice("Message moved to Trash");
@@ -911,6 +913,10 @@ class O9MailApp {
     method void setView(string path) {
         viewPath = path;
         viewMode = len(path) > 0;
+        if(viewMode) {
+            inputDkimDom.setText("mailfs server key");
+            inputDkimSel.setText("auto");
+        }
     }
 
     method void setAllowSend(bool on) {

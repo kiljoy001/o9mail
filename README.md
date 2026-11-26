@@ -211,7 +211,10 @@ session expiry, multiuser isolation, and restart recovery are future work. See `
 > the real 9P files. Verdicts are read from the `Authentication-Results`
 > header that `smtpd` prepends; imported mail may not carry one. Headless
 > verification never dispatches mail: real sending is enabled only by the
-> interactive `-i` window (or the explicit `viewtest` fixture mode).
+> interactive `-i` window (or the explicit `viewtest` fixture mode). Delete
+> is refused in view mode because mailfs exposes no delete file; the sealed
+> message is unchanged. The compose DKIM fields show that mailfs holds the
+> signing key.
 * **Sovereign Desktop Email Experience**: Full-featured graphical email client built natively in `o9` using Plan 9 `/dev/draw` and `libdraw`. Completely eliminates command-line mail reading while preserving zero-knowledge cryptographic guarantees.
 * **Designing Interfaces (O'Reilly) Architecture**:
   * **Three-Pane Email Reader**:
