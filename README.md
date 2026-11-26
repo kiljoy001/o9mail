@@ -715,8 +715,9 @@ offline self-tests.
 
 `test/test_mailfs_qemu.py <9front.img>` builds `mailfs`, `enroll`, `respond`,
 and `upas-sync` with `O9_ROOT` (default `../o9c-build-latest`), boots a
-disposable 386 image, and exercises the AppUser handshake, vault reads, view
-reads, and a UPAS import. It needs `mtools` and `qemu-system-i386`.
+disposable amd64 image (the image must provide `9pc64`), and exercises the
+AppUser handshake, vault reads, view reads, and a UPAS import. It needs
+`mtools` and `qemu-system-x86_64`.
 
 ---
 

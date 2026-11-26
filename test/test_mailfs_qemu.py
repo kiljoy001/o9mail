@@ -38,14 +38,21 @@ def main():
         disk = work / "test.img"
         subprocess.run(["cp", "--sparse=always", sys.argv[1], disk], check=True)
         fat = f"{disk}@@{builder.ninefat_offset(disk)}"
-        (work / "plan9.ini").write_text(builder.BUILD_PLAN9INI)
+        (work / "plan9.ini").write_text(
+            "bootfile=9pc64\n"
+            "bootargs=local!/dev/sdC0/fs -A\n"
+            "nobootprompt=local!/dev/sdC0/fs -A\n"
+            "user=glenda\n"
+            "console=0 b115200\n"
+            "mouseport=ps2\n"
+        )
         subprocess.run(["mcopy", "-o", "-i", fat, str(work / "plan9.ini"),
                         "::plan9.ini"], check=True)
         subprocess.run(["mmd", "-i", fat, "::o9mail"], check=True)
         subprocess.run(["mmd", "-i", fat, "::o9mlib"], check=True)
         runtime = ("mkfile", "o9.h", "o9_runtime.c", "o9_filetree.c",
                    "o9_view.c", "o9_tab_discard.c", "o9_crypto.c",
-                   "monocypher.c", "monocypher.h", "o9_dispatch_386.s")
+                   "monocypher.c", "monocypher.h", "o9_dispatch_amd64.s")
         for name, path in ((name, work / name) for name in
                            ("mailfs.c", "enroll.c", "respond.c", "upas-sync.c", "vault-test.c")):
             subprocess.run(["mcopy", "-i", fat, str(path),
@@ -59,7 +66,7 @@ def main():
         subprocess.run(["mcopy", "-i", fat, str(imaps.trust),
                         "::o9mail/mail-trust"], check=True)
 
-        qemu = ["qemu-system-i386", "-m", "1024", "-display", "none",
+        qemu = ["qemu-system-x86_64", "-m", "1024", "-display", "none",
                 "-monitor", "none", "-serial", "stdio", "-no-reboot",
                 "-netdev", f"user,id=n0,guestfwd=tcp:{IMAP_HOST}:993-tcp:127.0.0.1:{imaps.port}",
                 "-device", "ne2k_pci,netdev=n0",
@@ -91,18 +98,17 @@ def main():
                     "9fs 9fat", "ramfs", "mkdir /tmp/o9mail", "mkdir /tmp/o9mail/libtab",
                     "cp /n/9fat/o9mail/* /tmp/o9mail",
                     "cp /n/9fat/o9mlib/* /tmp/o9mail/libtab",
-                    "bind -b /usr/glenda/bin/386 /bin",
                     "cd /tmp/o9mail; mk libo9.a",
-                    "8c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/mailfs.8 /tmp/o9mail/mailfs.c",
-                    "8c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/enroll.8 /tmp/o9mail/enroll.c",
-                    "8c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/respond.8 /tmp/o9mail/respond.c",
-                    "8c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/upas-sync.8 /tmp/o9mail/upas-sync.c",
-                    "8c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/vault-test.8 /tmp/o9mail/vault-test.c",
-                    "8l -o /tmp/mailfs /tmp/o9mail/mailfs.8 /tmp/o9mail/libo9.a /386/lib/libndb.a /386/lib/libauth.a /386/lib/libmp.a /386/lib/libsec.a",
-                    "8l -o /tmp/mail-enroll /tmp/o9mail/enroll.8 /tmp/o9mail/libo9.a /386/lib/libndb.a /386/lib/libauth.a /386/lib/libmp.a /386/lib/libsec.a",
-                    "8l -o /tmp/mail-respond /tmp/o9mail/respond.8 /tmp/o9mail/libo9.a /386/lib/libndb.a /386/lib/libauth.a /386/lib/libmp.a /386/lib/libsec.a",
-                    "8l -o /tmp/upas-sync /tmp/o9mail/upas-sync.8 /tmp/o9mail/libo9.a /386/lib/libndb.a /386/lib/libauth.a /386/lib/libmp.a /386/lib/libsec.a",
-                    "8l -o /tmp/vault-test /tmp/o9mail/vault-test.8 /tmp/o9mail/libo9.a /386/lib/libndb.a /386/lib/libauth.a /386/lib/libmp.a /386/lib/libsec.a",
+                    "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/mailfs.6 /tmp/o9mail/mailfs.c",
+                    "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/enroll.6 /tmp/o9mail/enroll.c",
+                    "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/respond.6 /tmp/o9mail/respond.c",
+                    "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/upas-sync.6 /tmp/o9mail/upas-sync.c",
+                    "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/vault-test.6 /tmp/o9mail/vault-test.c",
+                    "6l -o /tmp/mailfs /tmp/o9mail/mailfs.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
+                    "6l -o /tmp/mail-enroll /tmp/o9mail/enroll.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
+                    "6l -o /tmp/mail-respond /tmp/o9mail/respond.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
+                    "6l -o /tmp/upas-sync /tmp/o9mail/upas-sync.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
+                    "6l -o /tmp/vault-test /tmp/o9mail/vault-test.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "/tmp/vault-test",
                     "mkdir /tmp/o9mail-private", "chmod 700 /tmp/o9mail-private",
                     "auth/rsagen -b 2048 -t 'service=appuser app=o9mail hash=sha256' >/tmp/o9mail-key",
