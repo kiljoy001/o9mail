@@ -72,7 +72,7 @@ function SmtpRemoteIpRaw(int64 fd) string {
     c {
         char path[128];
         char rem[128];
-        out = o9_string_new("127.0.0.1", 9);
+        out = o9_string_from_c("");
         if(fd >= 0){
             if(fd2path((int)fd, path, sizeof path) == 0){
                 char *slash = strrchr(path, '/');
@@ -148,7 +148,7 @@ function SmtpReceiveDataRaw(int64 fd, string path, int64 max) string {
     c {
         char *inbuf, *line;
         char *p;
-        int inlen, inpos, lfd, n, done, eof, overflow, toolong;
+        int inlen, inpos, lfd, n, done, eof, overflow, toolong, pending_cr, badline;
         vlong total;
         char c;
 
@@ -172,6 +172,8 @@ function SmtpReceiveDataRaw(int64 fd, string path, int64 max) string {
         eof = 0;
         overflow = 0;
         toolong = 0;
+        pending_cr = 0;
+        badline = 0;
         total = 0;
 
         while(!done && !eof){
@@ -189,15 +191,33 @@ function SmtpReceiveDataRaw(int64 fd, string path, int64 max) string {
                     }
                     c = inbuf[inpos++];
                 }
-                if(c == '\r')
+                if(c == '\r'){
+                    if(pending_cr){
+                        badline = 1;
+                        break;
+                    }
+                    pending_cr = 1;
                     continue;
-                if(c == '\n')
+                }
+                if(c == '\n'){
+                    if(!pending_cr){
+                        badline = 1;
+                        break;
+                    }
+                    pending_cr = 0;
                     break;
+                }
+                if(pending_cr){
+                    badline = 1;
+                    break;
+                }
                 if(n < 16384 - 1)
                     line[n++] = c;
                 else
                     toolong = 1;
             }
+            if(badline)
+                break;
             if(eof)
                 break;
             line[n] = 0;
@@ -222,7 +242,9 @@ function SmtpReceiveDataRaw(int64 fd, string path, int64 max) string {
             }
         }
 
-        if(eof)
+        if(badline)
+            out = o9_string_from_c("badline");
+        else if(eof)
             out = o9_string_from_c("eof");
         else if(overflow)
             out = o9_string_from_c("overflow");
@@ -697,6 +719,77 @@ function SmtpReceivedHeader(string helo, string ip, string domain, string id, st
 }
 
 
+function SmtpExtractFromDomainRaw(string rfc822) string {
+    Task<string> t = spawn FromHeaderDomainRaw(rfc822);
+    return t.await();
+}
+
+function SmtpSmtpdCountRaw(string app) int64 {
+    int64 count;
+    c {
+        Dir *d;
+        long n;
+        int fd, i, afd, sn, plen;
+        char path[64], buf[2048], prefix[300];
+        char *a = o9_string_cstr(app);
+
+        count = 0;
+        snprint(prefix, sizeof prefix, "%s-s", (a != nil && a[0] != 0) ? a : "smtpd");
+        plen = strlen(prefix);
+        d = nil;
+        fd = open("/proc", OREAD);
+        if(fd >= 0){
+            for(;;){
+                n = dirread(fd, &d);
+                if(n <= 0)
+                    break;
+                for(i = 0; i < n; i++){
+                    if(d[i].name[0] < '0' || d[i].name[0] > '9')
+                        continue;
+                    snprint(path, sizeof path, "/proc/%s/args", d[i].name);
+                    afd = open(path, OREAD);
+                    if(afd >= 0){
+                        sn = read(afd, buf, sizeof(buf) - 1);
+                        close(afd);
+                        if(sn > 0){
+                            buf[sn] = 0;
+                            char *p = strchr(buf, ' ');
+                            if(p != nil){
+                                while(*p == ' ' || *p == '\t') p++;
+                                char *e = p;
+                                while(*e != 0 && *e != ' ' && *e != '\t') e++;
+                                if(e - p >= plen && strncmp(p, prefix, plen) == 0)
+                                    count++;
+                            }
+                        }
+                    }
+                }
+                free(d);
+                d = nil;
+            }
+            close(fd);
+        }
+        if(d != nil)
+            free(d);
+        if(a != nil)
+            free(a);
+    }
+    return count;
+}
+
+function SmtpTooManyRaw(int64 fd) int64 {
+    int64 out;
+    c {
+        out = -1;
+        if(fd >= 0){
+            write((int)fd, "421 4.7.0 too many concurrent sessions\r\n", 40);
+            close((int)fd);
+            out = 0;
+        }
+    }
+    return out;
+}
+
 class SmtpSession {
     private int64 fd;
     private string clientIp;
@@ -782,18 +875,8 @@ class SmtpSession {
     }
 
     private method string extractFromDomain(string rfc822) {
-        String s = new String(rfc822);
-        int64 idx = s.indexOf("From:");
-        if(idx < 0) {
-            idx = s.indexOf("from:");
-        }
-        if(idx < 0) {
-            return "";
-        }
-        String after = new String(s.slice(idx + 5, s.length() - idx - 5));
-        string line = after.before("\n");
-        string addr = extractAddress(line);
-        return extractDomain(addr);
+        Task<string> t = spawn SmtpExtractFromDomainRaw(rfc822);
+        return t.await();
     }
 
     private method bool validateRecipient(string address) {
@@ -983,6 +1066,13 @@ class SmtpSession {
             if(recvStatus != nil && cmp(recvStatus, "eof") == 0) {
                 return false;
             }
+            if(recvStatus != nil && cmp(recvStatus, "badline") == 0) {
+                write("550 5.6.0 Message must use CRLF line endings");
+                sessionState = 1;
+                sender = "";
+                recipients.clear();
+                return false;
+            }
             write("451 4.3.0 Cannot receive message data");
             sessionState = 1;
             sender = "";
@@ -1016,7 +1106,7 @@ class SmtpSession {
             }
 
             // 1. Verify DKIM
-            Task<string> dkimTask = spawn DkimVerifyFile(head, tmpPath);
+            Task<string> dkimTask = spawn DkimVerifyFile(head, tmpPath, mailRoot);
             string dkimReport = dkimTask.await();
             string dkimRes = "none";
             string dkimDom = "";
@@ -1037,7 +1127,13 @@ class SmtpSession {
             // 2. Evaluate DMARC
             string fromDomain = extractFromDomain(head);
             if(len(fromDomain) == 0) {
-                fromDomain = senderDomain;
+                Task<int64> rmNoFrom = spawn SmtpTempRemoveRaw(tmpPath);
+                rmNoFrom.await();
+                write("550 5.6.0 Missing, duplicate, or invalid From header");
+                sessionState = 1;
+                sender = "";
+                recipients.clear();
+                return false;
             }
             Task<string> dmarcTask = spawn DmarcEvaluatePolicy(fromDomain, senderDomain, spfResult, dkimDom, dkimRes);
             string dmarcReport = dmarcTask.await();
@@ -1349,6 +1445,157 @@ class SmtpSession {
     }
 }
 
+function SmtpSecondaryAddrRaw(string address) string {
+    string out = "";
+    c {
+        char *a = o9_string_cstr(address);
+        if(a != nil){
+            char *b1 = strchr(a, '!');
+            if(b1 != nil && b1[1] == '*' && b1[2] == '!'){
+                char ip[64];
+                char net[32];
+                int n = 0, netlen = b1 - a;
+                int fd = open("/net/ndb", OREAD);
+                if(fd >= 0){
+                    char buf[4096];
+                    int bn = read(fd, buf, sizeof(buf)-1);
+                    close(fd);
+                    if(bn > 0){
+                        buf[bn] = 0;
+                        char *p = strstr(buf, "ip=");
+                        if(p != nil){
+                            p += 3;
+                            while(*p != 0 && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' && n < (int)sizeof(ip)-1)
+                                ip[n++] = *p++;
+                            ip[n] = 0;
+                        }
+                    }
+                }
+                if(n > 0){
+                    char buf2[320];
+                    if(netlen > (int)sizeof(net)-1)
+                        netlen = sizeof(net)-1;
+                    memmove(net, a, netlen);
+                    net[netlen] = 0;
+                    snprint(buf2, sizeof buf2, "%s!%s!%s", net, ip, b1+3);
+                    out = o9_string_from_c(buf2);
+                }
+            }
+            free(a);
+        }
+    }
+    return out;
+}
+
+function SmtpForkSelfRaw(string app, string address, string domain, string keysPath, string mailRoot, string spoolDir, string certPath, string maxStr, string maxProcStr) int64 {
+    int64 out;
+    c {
+        char *c_app = o9_string_cstr(app);
+        char *c_addr = o9_string_cstr(address);
+        char *c_dom = o9_string_cstr(domain);
+        char *c_keys = o9_string_cstr(keysPath);
+        char *c_root = o9_string_cstr(mailRoot);
+        char *c_spool = o9_string_cstr(spoolDir);
+        char *c_cert = o9_string_cstr(certPath);
+        char *c_max = o9_string_cstr(maxStr);
+        char *c_maxproc = o9_string_cstr(maxProcStr);
+        char selfpath[64];
+        char childapp[256];
+        char *args[11];
+        int pid, i;
+
+        out = -1;
+        if(c_addr != nil && c_dom != nil && c_keys != nil && c_root != nil && c_spool != nil && c_cert != nil && c_max != nil && c_maxproc != nil){
+            snprint(selfpath, sizeof selfpath, "/proc/%d/text", getpid());
+            snprint(childapp, sizeof childapp, "%s-v4", (c_app != nil && c_app[0] != 0) ? c_app : "smtpd");
+            args[0] = selfpath;
+            args[1] = childapp;
+            args[2] = c_addr;
+            args[3] = c_dom;
+            args[4] = c_keys;
+            args[5] = c_root;
+            args[6] = c_spool;
+            args[7] = c_cert;
+            args[8] = c_max;
+            args[9] = c_maxproc;
+            args[10] = nil;
+            pid = rfork(RFPROC|RFFDG);
+            if(pid == 0){
+                for(i = 3; i < 64; i++)
+                    close(i);
+                exec(selfpath, args);
+                exits("exec");
+            }
+            if(pid > 0)
+                out = 0;
+        }
+        if(c_app != nil) free(c_app);
+        if(c_addr != nil) free(c_addr);
+        if(c_dom != nil) free(c_dom);
+        if(c_keys != nil) free(c_keys);
+        if(c_root != nil) free(c_root);
+        if(c_spool != nil) free(c_spool);
+        if(c_cert != nil) free(c_cert);
+        if(c_max != nil) free(c_max);
+        if(c_maxproc != nil) free(c_maxproc);
+    }
+    return out;
+}
+
+function SmtpForkSessionRaw(string app, int64 connFd, string domain, string keysPath, string mailRoot, string spoolDir, string certPath, string maxStr) int64 {
+    int64 out;
+    c {
+        char *c_app = o9_string_cstr(app);
+        char *c_dom = o9_string_cstr(domain);
+        char *c_keys = o9_string_cstr(keysPath);
+        char *c_root = o9_string_cstr(mailRoot);
+        char *c_spool = o9_string_cstr(spoolDir);
+        char *c_cert = o9_string_cstr(certPath);
+        char *c_max = o9_string_cstr(maxStr);
+        char selfpath[64];
+        char childapp[256];
+        char *args[10];
+        int pid, i;
+
+        out = -1;
+        if(connFd >= 0 && c_dom != nil && c_keys != nil && c_root != nil &&
+           c_spool != nil && c_cert != nil && c_max != nil){
+            snprint(selfpath, sizeof selfpath, "/proc/%d/text", getpid());
+            args[0] = selfpath;
+            args[1] = childapp;
+            args[2] = "-session";
+            args[3] = c_dom;
+            args[4] = c_keys;
+            args[5] = c_root;
+            args[6] = c_spool;
+            args[7] = c_cert;
+            args[8] = c_max;
+            args[9] = nil;
+            pid = rfork(RFPROC|RFFDG|RFNOWAIT);
+            if(pid == 0){
+                snprint(childapp, sizeof childapp, "%s-s%d",
+                    (c_app != nil && c_app[0] != 0) ? c_app : "smtpd", getpid());
+                dup((int)connFd, 0);
+                close((int)connFd);
+                for(i = 3; i < 64; i++)
+                    close(i);
+                exec(selfpath, args);
+                exits("exec");
+            }
+            if(pid > 0)
+                out = 0;
+        }
+        if(c_app != nil) free(c_app);
+        if(c_dom != nil) free(c_dom);
+        if(c_keys != nil) free(c_keys);
+        if(c_root != nil) free(c_root);
+        if(c_spool != nil) free(c_spool);
+        if(c_cert != nil) free(c_cert);
+        if(c_max != nil) free(c_max);
+    }
+    return out;
+}
+
 main {
     Task<string> firstArg = spawn ProcessArgRaw(1);
     Task<string> domainArg = spawn ProcessArgRaw(2);
@@ -1357,6 +1604,7 @@ main {
     Task<string> spoolArg = spawn ProcessArgRaw(5);
     Task<string> certArg = spawn ProcessArgRaw(6);
     Task<string> maxArg = spawn ProcessArgRaw(7);
+    Task<string> procArg = spawn ProcessArgRaw(8);
 
     string address = firstArg.await();
     bool sessionMode = cmp(address, "-session") == 0;
@@ -1380,6 +1628,18 @@ main {
     }
     if(maxSize > 4294967296) {
         maxSize = 4294967296;
+    }
+    int64 maxProc = 64;
+    if(!sessionMode) {
+        string procStr = procArg.await();
+        if(len(procStr) > 0) {
+            Task<int64> pTask = spawn SmtpAtoiRaw(procStr);
+            int64 p = pTask.await();
+            if(p >= 1) {
+                maxProc = p;
+            }
+        }
+        print("o9mail smtpd: maximum concurrent sessions is ", maxProc, "\n");
     }
 
     if(len(address) == 0) {
@@ -1428,29 +1688,59 @@ main {
         session.run();
         print("smtpd: session closed\n");
     } else {
-
-    Task<string> announced = spawn SmtpAnnounceRaw(address);
-    string token = announced.await();
-    if(len(token) == 0) {
-        print("smtpd: failed to announce on ", address, "\n");
-    } else {
-        print("smtpd: listening for incoming SMTP connections...\n");
-        bool running = true;
-        while(running) {
-            Task<int64> accepted = spawn SmtpAcceptRaw(token);
-            int64 connFd = accepted.await();
-            if(connFd < 0) {
-                print("smtpd: accept failed or interrupted\n");
-                running = false;
+        Task<string> appTask = spawn ProcessArgRaw(0);
+        string app = appTask.await();
+        Task<string> secTask = spawn SmtpSecondaryAddrRaw(address);
+        string secondary = secTask.await();
+        string maxStr = intstr(maxSize);
+        if(len(secondary) > 0) {
+            Task<int64> forkTask = spawn SmtpForkSelfRaw(app, secondary, domain, keysPath, mailRoot, spoolDir, certPath, maxStr, intstr(maxProc));
+            int64 forked = forkTask.await();
+            if(forked == 0) {
+                print("smtpd: IPv4 listener forked on ", secondary, "\n");
             } else {
-                Task<string> ipTask = spawn SmtpRemoteIpRaw(connFd);
-                string clientIp = ipTask.await();
-                print("smtpd: accepted connection fd=", connFd, " from ", clientIp, "\n");
-                SmtpSession session = new SmtpSession(connFd, clientIp, domain, keysPath, mailRoot, spoolDir, certPath, maxSize);
-                session.run();
-                print("smtpd: session closed fd=", connFd, "\n");
+                print("smtpd: could not start IPv4 listener on ", secondary, "\n");
             }
         }
-    }
+        Task<string> announced = spawn SmtpAnnounceRaw(address);
+        string token = announced.await();
+        if(len(token) == 0) {
+            print("smtpd: failed to announce on ", address, "\n");
+        } else {
+            print("smtpd: listening on ", address, "\n");
+            bool running = true;
+            while(running) {
+                Task<int64> accepted = spawn SmtpAcceptRaw(token);
+                int64 connFd = accepted.await();
+                if(connFd < 0) {
+                    print("smtpd: accept failed or interrupted\n");
+                    running = false;
+                } else {
+                    Task<string> ipTask = spawn SmtpRemoteIpRaw(connFd);
+                    string clientIp = ipTask.await();
+                    print("smtpd: accepted connection fd=", connFd, " from ", clientIp, "\n");
+                    Task<int64> countTask = spawn SmtpSmtpdCountRaw(app);
+                    int64 procCount = countTask.await();
+                    if(procCount >= maxProc) {
+                        Task<int64> tooMany = spawn SmtpTooManyRaw(connFd);
+                        tooMany.await();
+                        print("smtpd: rejected connection from ", clientIp, ": too many sessions (", procCount, ")\n");
+                    } else {
+                    Task<int64> sessTask = spawn SmtpForkSessionRaw(app, connFd, domain, keysPath, mailRoot, spoolDir, certPath, maxStr);
+                    int64 sessionForked = sessTask.await();
+                    if(sessionForked == 0) {
+                        Task<int64> closed = spawn SmtpCloseRaw(connFd);
+                        closed.await();
+                        print("smtpd: session forked fd=", connFd, "\n");
+                    } else {
+                        print("smtpd: could not fork session; serializing fd=", connFd, "\n");
+                        SmtpSession session = new SmtpSession(connFd, clientIp, domain, keysPath, mailRoot, spoolDir, certPath, maxSize);
+                        session.run();
+                        print("smtpd: session closed fd=", connFd, "\n");
+                    }
+                    }
+                }
+            }
+        }
     }
 }

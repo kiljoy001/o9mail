@@ -66,14 +66,16 @@ function MailqReadRaw(string path, int64 max) string {
         p = o9_string_cstr(path);
         if(p != nil){
             d = dirstat(p);
-            if(d != nil && !(d->mode & DMDIR) && d->length >= 0 &&
-               d->length <= max){
+            if(d != nil && !(d->mode & DMDIR) && d->length >= 0){
+                vlong want = d->length;
+                if(want > max)
+                    want = max;
                 fd = open(p, OREAD);
                 if(fd >= 0){
-                    out = o9_string_new(nil, d->length);
+                    out = o9_string_new(nil, want);
                     if(out != nil){
-                        n = readn(fd, o9_string_data(out), d->length);
-                        if(n != d->length){
+                        n = readn(fd, o9_string_data(out), want);
+                        if(n != want){
                             o9_string_release(out);
                             out = nil;
                         }
@@ -308,6 +310,42 @@ function MailqPayloadRaw(string content) string {
     return out;
 }
 
+function MailqPayloadOffsetRaw(string path) int64 {
+    int64 off;
+    c {
+        char buf[4096];
+        char *p, *end, *cpath;
+        int fd, n;
+
+        off = -1;
+        cpath = o9_string_cstr(path);
+        fd = -1;
+        if(cpath != nil)
+            fd = open(cpath, OREAD);
+        if(fd >= 0){
+            n = read(fd, buf, sizeof(buf)-1);
+            if(n > 0){
+                buf[n] = 0;
+                p = buf;
+                end = buf + n;
+                if(n >= 12 && strncmp(p, "Return-Path:", 12) == 0){
+                    p = memchr(p, '\n', end - p);
+                    if(p != nil) p++;
+                }
+                if(p != nil && end - p >= 14 && strncmp(p, "X-Envelope-To:", 14) == 0){
+                    p = memchr(p, '\n', end - p);
+                    if(p != nil) p++;
+                }
+                if(p != nil)
+                    off = p - buf;
+            }
+            close(fd);
+        }
+        if(cpath != nil) free(cpath);
+    }
+    return off;
+}
+
 function MailqBackoffRaw(int64 attempts) int64 {
     int64 delay;
     c {
@@ -396,6 +434,15 @@ function MailqOneRaw(string spool, string id, string smarthost, int64 port, stri
         return 3;
     }
 
+    Task<int64> offTask = spawn MailqPayloadOffsetRaw(path);
+    int64 payloadOff = offTask.take();
+    if(payloadOff < 0) {
+        print("mailq: cannot locate payload in ", path, ", discarding\n");
+        Task<int64> rm = spawn MailqRemoveRaw(path);
+        Task<int64> rms = spawn MailqRemoveRaw(statePath);
+        return 3;
+    }
+
     Task<string> senderTask = spawn MailqHeaderRaw(content, "Return-Path:");
     string sender = senderTask.take();
     Task<string> rcptTask = spawn MailqHeaderRaw(content, "X-Envelope-To:");
@@ -410,7 +457,7 @@ function MailqOneRaw(string spool, string id, string smarthost, int64 port, stri
         return 3;
     }
 
-    Task<string> delivery = spawn SmtpDeliverRaw(smarthost, port, domain, sender, rcpt, payload, pinFile);
+    Task<string> delivery = spawn SmtpDeliverRaw(smarthost, port, domain, sender, rcpt, "", path, payloadOff, pinFile);
     string err = delivery.take();
 
     if(err == nil || len(err) == 0) {
@@ -452,7 +499,7 @@ function MailqOneRaw(string spool, string id, string smarthost, int64 port, stri
                 String oneTrim = new String(oneRcpt);
                 oneRcpt = oneTrim.trim();
                 if(len(oneRcpt) > 0) {
-                    Task<string> dTask = spawn SmtpDeliverRaw(smarthost, port, domain, sender, oneRcpt, payload, pinFile);
+                    Task<string> dTask = spawn SmtpDeliverRaw(smarthost, port, domain, sender, oneRcpt, "", path, payloadOff, pinFile);
                     string oneErr = dTask.take();
                     if(oneErr == nil || len(oneErr) == 0) {
                         splitDelivered = splitDelivered + 1;
@@ -508,7 +555,7 @@ function MailqOneRaw(string spool, string id, string smarthost, int64 port, stri
             }
 
             string newId = salt();
-            Task<int64> qw = spawn SmtpQueueWriteRaw(spool, newId, sender, retryRcpts, payload);
+            Task<int64> qw = spawn SmtpQueueWriteFileRaw(spool, newId, sender, retryRcpts, path, payloadOff);
             if(qw.take() < 0) {
                 print("mailq: could not rewrite ", id, " for retry\n");
                 return 3;

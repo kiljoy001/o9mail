@@ -183,6 +183,21 @@ function MailRenameRaw(string path, string newname) int64 {
     return ok;
 }
 
+function MailFileExistsRaw(string path) int64 {
+    int64 ok;
+    c {
+        char *p;
+
+        ok = 0;
+        p = o9_string_cstr(path);
+        if(p != nil){
+            ok = access(p, 0) == 0 ? 1 : 0;
+            free(p);
+        }
+    }
+    return ok;
+}
+
 function MailFileOpenRaw(string path, int64 mode) int64 {
     int64 fd;
     c {
@@ -464,20 +479,54 @@ function MailRsaUnsealKeyRaw(string user, string key_hex) string {
     c {
         int fd;
         AuthRpc *rpc;
-        char *kh, *spec, *mod_hex;
+        char *kh, *spec, *mod_hex, *u;
         uchar encbuf[256];
-        int i, blen, unlen;
+        int i, blen, unlen, hasuser;
         mpint *m, *n;
         char symkey_hex[65];
 
+        // The private key is never read from a file here; the RSA
+        // operation is delegated to the factotum this process uses.
         out = nil;
         kh = o9_string_cstr(key_hex);
+        u = o9_string_cstr(user);
         if(kh != nil){
             fd = open("/mnt/factotum/rpc", ORDWR|OCEXEC);
             if(fd >= 0){
                 rpc = auth_allocrpc(fd);
                 if(rpc != nil){
-                    spec = smprint("proto=rsa service=appuser app=o9mail role=client");
+                    hasuser = 0;
+                    if(u != nil && u[0] != 0){
+                        int cfd = open("/mnt/factotum/ctl", OREAD);
+                        if(cfd >= 0){
+                            char cbuf[8192];
+                            int cn = read(cfd, cbuf, sizeof(cbuf)-1);
+                            close(cfd);
+                            if(cn > 0){
+                                cbuf[cn] = 0;
+                                char *line = cbuf;
+                                char utag[300];
+                                snprint(utag, sizeof utag, "user=%s", u);
+                                while(line != nil && *line){
+                                    char *nl = strchr(line, '\n');
+                                    char *end = nl ? nl : line + strlen(line);
+                                    char save = *end;
+                                    *end = 0;
+                                    if(strstr(line, "service=appuser") != nil &&
+                                       strstr(line, "app=o9mail") != nil &&
+                                       strstr(line, utag) != nil)
+                                        hasuser = 1;
+                                    *end = save;
+                                    if(nl == nil || hasuser) break;
+                                    line = nl + 1;
+                                }
+                            }
+                        }
+                    }
+                    if(hasuser)
+                        spec = smprint("proto=rsa service=appuser app=o9mail role=client user=%s", u);
+                    else
+                        spec = smprint("proto=rsa service=appuser app=o9mail role=client");
                     if(spec != nil){
                         if(auth_rpc(rpc, "start", spec, strlen(spec)) == ARok &&
                            auth_rpc(rpc, "read", nil, 0) == ARok){
@@ -519,6 +568,7 @@ function MailRsaUnsealKeyRaw(string user, string key_hex) string {
             }
             free(kh);
         }
+        if(u != nil) free(u);
     }
     return out;
 }
@@ -1181,7 +1231,7 @@ function MailLocalDomainRaw() string {
 
 
 function MailDeliverOutboundRaw(string smarthost, int64 port, string localDomain, string sender, string to, string rfc822, string pinFile) string {
-    Task<string> t = spawn SmtpDeliverRaw(smarthost, port, localDomain, sender, to, rfc822, pinFile);
+    Task<string> t = spawn SmtpDeliverRaw(smarthost, port, localDomain, sender, to, rfc822, "", 0, pinFile);
     return t.await();
 }
 
@@ -1648,8 +1698,30 @@ class MailView {
             if(slash >= 0) {
                 base = ps.slice(slash + 1, ps.length() - slash - 1);
             }
-            if(disk.rename(tmpPath, base) != 0) {
+            // dirwstat rename refuses to replace an existing name.  Move the
+            // readable copy aside first so a crash cannot lose both it and
+            // the completed .tmp, then replace it and drop the backup.
+            string oldPath = cat(path, ".old");
+            string oldBase = cat(base, ".old");
+            bool movedOld = false;
+            Task<int64> existsTask = spawn MailFileExistsRaw(path);
+            int64 pathExists = existsTask.await();
+            if(pathExists != 0) {
+                disk.remove(oldPath);
+                if(disk.rename(path, oldBase) == 0) {
+                    movedOld = true;
+                } else {
+                    ok = false;
+                }
+            }
+            if(ok && disk.rename(tmpPath, base) != 0) {
+                if(movedOld) {
+                    disk.rename(oldPath, base);
+                }
                 ok = false;
+            }
+            if(ok && movedOld) {
+                disk.remove(oldPath);
             }
         }
         if(!ok) {
@@ -2118,10 +2190,14 @@ class MailView {
             return len(text);
         }
         if(cmp(path, "outbox/to") == 0) {
+            String t = new String(text);
+            text = t.trim();
             outboxTo.set(id, text);
             return len(text);
         }
         if(cmp(path, "outbox/subject") == 0) {
+            String t = new String(text);
+            text = t.trim();
             outboxSubject.set(id, text);
             return len(text);
         }
@@ -2143,38 +2219,59 @@ class MailView {
                 outboxStatus.set(id, "error: recipient 'outbox/to' is empty\n");
                 return -1;
             }
+            Task<int64> toOkTask = spawn SmtpValidListRaw(targetTo);
+            int64 toOk = toOkTask.await();
+            if(toOk == 0) {
+                outboxStatus.set(id, "error: invalid recipient address\n");
+                return -1;
+            }
+            string senderAddr = cat(cat(principal, "@"), domain);
             string rawMsg = outboxMessage.get(id);
             if(len(rawMsg) == 0) {
                 string subj = outboxSubject.get(id);
+                Task<int64> subjOkTask = spawn SmtpSingleLineRaw(subj);
+                int64 subjOk = subjOkTask.await();
+                if(subjOk == 0) {
+                    outboxStatus.set(id, "error: subject must be a single line\n");
+                    return -1;
+                }
                 string b = outboxBody.get(id);
                 string draftMid = salt();
                 rawMsg = cat("Subject: ", cat(subj, "\n"));
-                rawMsg = cat(rawMsg, cat("From: ", cat(cat(principal, "@"), cat(domain, "\n"))));
+                rawMsg = cat(rawMsg, cat("From: ", cat(senderAddr, "\n")));
                 rawMsg = cat(rawMsg, cat("To: ", cat(targetTo, "\n")));
                 rawMsg = cat(rawMsg, cat("Message-ID: <", cat(cat(draftMid, "@"), cat(domain, ">\n\n"))));
                 rawMsg = cat(rawMsg, cat(b, "\n"));
             }
-            string senderAddr = cat(cat(principal, "@"), domain);
 
             Task<string> hdrTask = spawn SmtpEnsureHeadersRaw(rawMsg, domain);
             rawMsg = hdrTask.await();
+            Task<string> fromTask = spawn SmtpEnforceFromRaw(rawMsg, senderAddr);
+            rawMsg = fromTask.await();
+            if(rawMsg == nil) {
+                outboxStatus.set(id, cat(cat("error: From: must be <", senderAddr), ">\n"));
+                return -1;
+            }
 
-            // Check for DKIM key to sign outbound mail
+            // The signing key lives in the private mail root; never in /tmp.
             string dkimKey = "";
-            string k1 = cat(cat("/mail/o9mail/dkim_", domain), ".key");
-            string k2 = cat(cat("/tmp/dkim_", domain), ".key");
-            string k3 = "/mail/o9mail/dkim.key";
+            string k1 = cat(cat(cat(root, "/dkim_"), domain), ".key");
+            string k3 = cat(root, "/dkim.key");
             if(disk.exists(k1)) {
                 dkimKey = k1;
-            } else if(disk.exists(k2)) {
-                dkimKey = k2;
             } else if(disk.exists(k3)) {
                 dkimKey = k3;
             }
 
             if(len(dkimKey) > 0) {
-                print("mailfs: signing outbox message with DKIM (key: ", dkimKey, ")\n");
-                Task<string> signTask = spawn DkimSignMessage(domain, "2026", dkimKey, rawMsg);
+                string selector = "2026";
+                Task<string> selTask = spawn DkimSelectorRaw(dkimKey);
+                string s = selTask.await();
+                if(s != nil && len(s) > 0) {
+                    selector = s;
+                }
+                print("mailfs: signing outbox message with DKIM (selector: ", selector, ", key: ", dkimKey, ")\n");
+                Task<string> signTask = spawn DkimSignMessage(domain, selector, dkimKey, rawMsg);
                 string signedMsg = signTask.await();
                 if(signedMsg != nil && len(signedMsg) > 0) {
                     rawMsg = signedMsg;
@@ -2231,6 +2328,8 @@ main {
         print("usage: mailfs SERVICE PRIVATE_ROOT TRUSTED_KEYS.tab [SMARTHOST] [PORT] [DOMAIN] [TLS_PIN_FILE]\n");
     } else {
         AppUserRSAProvider provider = new AppUserRSAProvider("o9mail", "mailfs", 60);
+        // trusted_keys.tab carries public enrollment data only (id,
+        // modulus, exponent). No user private key is read from it.
         tabula keys = new tabula(enrollment);
         int64 n = keys.first();
         int64 count = 0;

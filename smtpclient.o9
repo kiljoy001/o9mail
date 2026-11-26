@@ -23,6 +23,90 @@ function SmtpDateRaw() string {
 }
 
 
+function SmtpEnsureHeadersFileRaw(string inPath, string outPath, string dateStr, string msgidStr) int64 {
+    int64 ok;
+    c {
+        char *ip = o9_string_cstr(inPath);
+        char *op = o9_string_cstr(outPath);
+        char *date = o9_string_cstr(dateStr);
+        char *mid = o9_string_cstr(msgidStr);
+        char *hdr = nil;
+        char *cbuf = nil;
+        char line[2048];
+        int ifd = -1, ofd = -1, n;
+        long cap = 1<<20, hlen = 0, hlim;
+        int needDate = 1, needMid = 1;
+        char *p;
+
+        ok = -1;
+        if(ip == nil || op == nil) goto finish;
+
+        ifd = open(ip, OREAD);
+        if(ifd < 0) goto finish;
+        hdr = malloc(cap + 1);
+        if(hdr == nil) goto finish;
+        while(hlen < cap){
+            n = read(ifd, hdr + hlen, cap - hlen);
+            if(n <= 0) break;
+            hlen += n;
+        }
+        hdr[hlen] = 0;
+
+        p = strstr(hdr, "\r\n\r\n");
+        char *q = strstr(hdr, "\n\n");
+        if(q != nil && (p == nil || q < p)) p = q;
+        hlim = (p != nil) ? (p - hdr) : hlen;
+
+        if(hlim >= 5 && strncmp(hdr, "Date:", 5) == 0)
+            needDate = 0;
+        else {
+            p = strstr(hdr, "\nDate:");
+            if(p != nil && (p - hdr) < hlim)
+                needDate = 0;
+        }
+        if(hlim >= 11 && strncmp(hdr, "Message-ID:", 11) == 0)
+            needMid = 0;
+        else {
+            p = strstr(hdr, "\nMessage-ID:");
+            if(p != nil && (p - hdr) < hlim)
+                needMid = 0;
+        }
+
+        ofd = create(op, OWRITE|OTRUNC, 0600);
+        if(ofd < 0) goto finish;
+        if(needDate && date != nil && date[0] != 0){
+            n = snprint(line, sizeof line, "Date: %s\r\n", date);
+            if(write(ofd, line, n) != n) goto finish;
+        }
+        if(needMid && mid != nil && mid[0] != 0){
+            n = snprint(line, sizeof line, "Message-ID: %s\r\n", mid);
+            if(write(ofd, line, n) != n) goto finish;
+        }
+
+        if(seek(ifd, 0, 0) < 0) goto finish;
+        cbuf = malloc(65536);
+        if(cbuf == nil) goto finish;
+        while((n = read(ifd, cbuf, 65536)) > 0){
+            if(write(ofd, cbuf, n) != n) goto finish;
+        }
+        ok = 0;
+
+    finish:
+        if(ifd >= 0) close(ifd);
+        if(ofd >= 0){
+            close(ofd);
+            if(ok != 0) remove(op);
+        }
+        if(hdr != nil) free(hdr);
+        if(cbuf != nil) free(cbuf);
+        if(ip != nil) free(ip);
+        if(op != nil) free(op);
+        if(date != nil) free(date);
+        if(mid != nil) free(mid);
+    }
+    return ok;
+}
+
 function SmtpEnsureHeadersRaw(string rfc822, string domain) string {
     string out = rfc822;
     String s = new String(rfc822);
@@ -39,11 +123,11 @@ function SmtpEnsureHeadersRaw(string rfc822, string domain) string {
     return out;
 }
 
-function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string sender, string to, string rfc822, string pinFile) string {
+function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string sender, string to, string rfc822, string bodyPath, int64 bodyOffset, string pinFile) string {
     use { sec mp }
     string out;
     c {
-        char *c_smart, *c_from, *c_to, *c_body, *c_dom, *c_pin;
+        char *c_smart, *c_from, *c_to, *c_body, *c_path, *c_dom, *c_pin;
         char target_host[256];
         char addr[320];
         char reply[1024];
@@ -58,10 +142,20 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
         c_from = o9_string_cstr(sender);
         c_to = o9_string_cstr(to);
         c_body = o9_string_cstr(rfc822);
+        c_path = o9_string_cstr(bodyPath);
         c_dom = o9_string_cstr(localDomain);
         c_pin = o9_string_cstr(pinFile);
         target_port = (int)port;
         if(target_port <= 0) target_port = 25;
+
+        if(c_path != nil && c_path[0] != 0){
+            int pfd = open(c_path, OREAD);
+            if(pfd < 0){
+                err_msg = smprint("451 4.3.0 cannot read message file: %r");
+                goto deliver_finish;
+            }
+            close(pfd);
+        }
 
         if(c_from != nil){
             char *end = c_from + strlen(c_from) - 1;
@@ -92,6 +186,51 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
         if(nrcpt == 0){
             err_msg = smprint("551 5.5.1 no recipients");
             goto deliver_finish;
+        }
+
+        /* Reject control characters and envelope address injection. */
+        {
+            int badaddr = 0;
+            if(c_from != nil && c_from[0] != 0){
+                int n = strlen(c_from), at = 0;
+                if(n >= 512)
+                    badaddr = 1;
+                for(i = 0; i < n && !badaddr; i++){
+                    unsigned char ch = c_from[i];
+                    if(ch <= 0x20 || ch == 0x7f || ch == '<' || ch == '>' ||
+                       ch == ',' || ch == '"' || ch == '\\')
+                        badaddr = 1;
+                    if(ch == '@') at++;
+                }
+                if(at != 1 || c_from[0] == '@' || c_from[n-1] == '@')
+                    badaddr = 1;
+            }
+            if(!badaddr){
+                for(i = 0; i < nrcpt; i++){
+                    char *a = rcpts[i];
+                    int n = strlen(a), at = 0;
+                    if(n <= 0 || n >= 512){
+                        badaddr = 1;
+                        break;
+                    }
+                    for(int k = 0; k < n; k++){
+                        unsigned char ch = a[k];
+                        if(ch <= 0x20 || ch == 0x7f || ch == '<' || ch == '>' ||
+                           ch == ',' || ch == '"' || ch == '\\'){
+                            badaddr = 1;
+                            break;
+                        }
+                        if(ch == '@') at++;
+                    }
+                    if(at != 1 || a[0] == '@' || a[n-1] == '@')
+                        badaddr = 1;
+                    if(badaddr) break;
+                }
+            }
+            if(badaddr){
+                err_msg = smprint("553 5.1.3 invalid sender or recipient address");
+                goto deliver_finish;
+            }
         }
 
         out = nil;
@@ -418,21 +557,72 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
                                 err_msg = smprint("%d data rejected by %s", code >= 400 ? code : 451, target_host);
                             } else {
                                 /* 6. Send message content with dot stuffing */
-                                char *p = c_body != nil ? c_body : "";
                                 int at_bol = 1;
-                                while(p != nil && *p != 0){
-                                    char *next = strchr(p, '\n');
-                                    int linelen = next != nil ? (next - p) : strlen(p);
-                                    if(at_bol && *p == '.'){
-                                        write(fd, ".", 1);
+                                if(c_path != nil && c_path[0] != 0){
+                                    int bfd = open(c_path, OREAD);
+                                    if(bfd < 0){
+                                        err_msg = smprint("451 4.3.0 cannot read message file: %r");
+                                    } else {
+                                        long c_offset = (long)bodyOffset;
+                                        if(c_offset > 0 && seek(bfd, c_offset, 0) < 0){
+                                            err_msg = smprint("451 4.3.0 cannot seek message file: %r");
+                                            close(bfd);
+                                            bfd = -1;
+                                        }
                                     }
-                                    int wlen = linelen;
-                                    if(wlen > 0 && p[wlen-1] == '\r') wlen--;
-                                    if(wlen > 0) write(fd, p, wlen);
-                                    write(fd, "\r\n", 2);
-                                    if(next == nil) break;
-                                    p = next + 1;
-                                    at_bol = 1;
+                                    if(bfd >= 0){
+                                        char fbuf[4096];
+                                        char *fline = nil;
+                                        long flcap = 0, fllen = 0;
+                                        for(;;){
+                                            int bn = read(bfd, fbuf, sizeof fbuf);
+                                            if(bn <= 0) break;
+                                            for(int bi = 0; bi < bn; bi++){
+                                                char ch = fbuf[bi];
+                                                if(ch == '\n'){
+                                                    int w = fllen;
+                                                    if(w > 0 && fline[w-1] == '\r') w--;
+                                                    if(at_bol && w > 0 && fline[0] == '.') write(fd, ".", 1);
+                                                    if(w > 0) write(fd, fline, w);
+                                                    write(fd, "\r\n", 2);
+                                                    fllen = 0;
+                                                } else {
+                                                    if(fllen + 2 > flcap){
+                                                        flcap = flcap ? flcap*2 : 4096;
+                                                        fline = realloc(fline, flcap);
+                                                        if(fline == nil) break;
+                                                    }
+                                                    fline[fllen++] = ch;
+                                                }
+                                            }
+                                            if(fline == nil) break;
+                                        }
+                                        if(fline != nil && fllen > 0){
+                                            int w = fllen;
+                                            if(w > 0 && fline[w-1] == '\r') w--;
+                                            if(at_bol && w > 0 && fline[0] == '.') write(fd, ".", 1);
+                                            if(w > 0) write(fd, fline, w);
+                                            write(fd, "\r\n", 2);
+                                        }
+                                        if(fline != nil) free(fline);
+                                        close(bfd);
+                                    }
+                                } else {
+                                    char *p = c_body != nil ? c_body : "";
+                                    while(p != nil && *p != 0){
+                                        char *next = strchr(p, '\n');
+                                        int linelen = next != nil ? (next - p) : strlen(p);
+                                        if(at_bol && *p == '.'){
+                                            write(fd, ".", 1);
+                                        }
+                                        int wlen = linelen;
+                                        if(wlen > 0 && p[wlen-1] == '\r') wlen--;
+                                        if(wlen > 0) write(fd, p, wlen);
+                                        write(fd, "\r\n", 2);
+                                        if(next == nil) break;
+                                        p = next + 1;
+                                        at_bol = 1;
+                                    }
                                 }
                                 /* End of data */
                                 write(fd, ".\r\n", 3);
@@ -479,6 +669,7 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
         if(c_from != nil) free(c_from);
         if(c_to != nil) free(c_to);
         if(c_body != nil) free(c_body);
+        if(c_path != nil) free(c_path);
         if(c_dom != nil) free(c_dom);
         if(c_pin != nil) free(c_pin);
     }
@@ -543,6 +734,309 @@ function SmtpQueueWriteRaw(string queueDir, string id, string sender, string rcp
         if(s != nil) free(s);
         if(r != nil) free(r);
         if(d != nil) free(d);
+    }
+    return out;
+}
+
+function SmtpQueueWriteFileRaw(string queueDir, string id, string sender, string rcpt, string path, int64 bodyOffset) int64 {
+    int64 out;
+    c {
+        char *dir, *mid, *s, *r, *p;
+        char qpath[256], tmp[256], base[64];
+        char buf[4096];
+        int fd = -1, bfd = -1, n;
+        vlong total;
+        Dir *st, *dt;
+
+        out = -1;
+        total = 0;
+        dir = o9_string_cstr(queueDir);
+        mid = o9_string_cstr(id);
+        s = o9_string_cstr(sender);
+        r = o9_string_cstr(rcpt);
+        p = o9_string_cstr(path);
+
+        if(dir != nil && mid != nil && p != nil){
+            st = dirstat(dir);
+            if(st == nil){
+                fd = create(dir, OREAD, DMDIR|0700);
+                if(fd >= 0)
+                    close(fd);
+                fd = -1;
+            } else {
+                free(st);
+            }
+
+            snprint(base, sizeof base, "%s.eml", mid);
+            snprint(qpath, sizeof qpath, "%s/%s", dir, base);
+            snprint(tmp, sizeof tmp, "%s/.%s.tmp", dir, mid);
+            fd = create(tmp, OWRITE, 0600);
+            if(fd >= 0){
+                if(s != nil && s[0] != '\0')
+                    fprint(fd, "Return-Path: <%s>\r\n", s);
+                if(r != nil && r[0] != '\0')
+                    fprint(fd, "X-Envelope-To: <%s>\r\n", r);
+                bfd = open(p, OREAD);
+                if(bfd >= 0){
+                    long c_offset = (long)bodyOffset;
+                    if(c_offset > 0 && seek(bfd, c_offset, 0) < 0){
+                        close(bfd);
+                        bfd = -1;
+                    }
+                }
+                if(bfd < 0){
+                    close(fd);
+                    fd = -1;
+                } else {
+                    for(;;){
+                        n = read(bfd, buf, sizeof buf);
+                        if(n < 0) break;
+                        if(n == 0){ out = total; break; }
+                        if(write(fd, buf, n) != n) break;
+                        total += n;
+                    }
+                    close(bfd);
+                    bfd = -1;
+                }
+                if(fd >= 0){
+                    close(fd);
+                    fd = -1;
+                    if(out >= 0){
+                        remove(qpath);
+                        dt = dirstat(tmp);
+                        if(dt != nil){
+                            dt->name = base;
+                            if(dirwstat(tmp, dt) >= 0)
+                                out = total;
+                            else
+                                out = -1;
+                            free(dt);
+                        }
+                    }
+                }
+                if(out < 0)
+                    remove(tmp);
+            }
+        }
+        if(fd >= 0) close(fd);
+        if(bfd >= 0) close(bfd);
+        if(dir != nil) free(dir);
+        if(mid != nil) free(mid);
+        if(s != nil) free(s);
+        if(r != nil) free(r);
+        if(p != nil) free(p);
+    }
+    return out;
+}
+
+function SmtpCopyStdinRaw(string path) int64 {
+    int64 ok;
+    c {
+        char *p = o9_string_cstr(path);
+        char buf[4096];
+        int fd, n;
+        long total;
+
+        ok = -1;
+        total = 0;
+        if(p != nil){
+            fd = create(p, OWRITE|OTRUNC, 0600);
+            if(fd >= 0){
+                for(;;){
+                    n = read(0, buf, sizeof buf);
+                    if(n < 0) break;
+                    if(n == 0){ ok = total; break; }
+                    if(write(fd, buf, n) != n) break;
+                    total += n;
+                }
+                close(fd);
+            }
+            free(p);
+        }
+    }
+    return ok;
+}
+
+function SmtpRemoveRaw(string path) int64 {
+    int64 ok;
+    c {
+        char *p = o9_string_cstr(path);
+        ok = -1;
+        if(p != nil){
+            remove(p);
+            ok = 0;
+            free(p);
+        }
+    }
+    return ok;
+}
+
+function SmtpInputPathRaw(string path) string {
+    if(cmp(path, "-") == 0 || len(path) == 0) {
+        string tmp = cat("/tmp/o9send-in-", salt());
+        Task<int64> t = spawn SmtpCopyStdinRaw(tmp);
+        int64 n = t.await();
+        if(n < 0) {
+            return "";
+        }
+        return tmp;
+    }
+    return path;
+}
+
+function SmtpValidListRaw(string list) int64 {
+    int64 ok;
+    c {
+        char *s = o9_string_cstr(list);
+        ok = 0;
+        if(s != nil){
+            char *p = s;
+            int any = 0, bad = 0;
+            while(*p != 0 && !bad){
+                while(*p == ' ' || *p == '\t') p++;
+                if(*p == 0) break;
+                char *start = p;
+                while(*p != 0 && *p != ',') p++;
+                char *end = p;
+                while(end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+                int n = end - start, at = 0;
+                if(n <= 0 || n >= 512){
+                    bad = 1;
+                    break;
+                }
+                for(int k = 0; k < n; k++){
+                    unsigned char ch = start[k];
+                    if(ch <= 0x20 || ch == 0x7f || ch == '<' || ch == '>' ||
+                       ch == ',' || ch == '"' || ch == '\\'){
+                        bad = 1;
+                        break;
+                    }
+                    if(ch == '@') at++;
+                }
+                if(at != 1 || start[0] == '@' || end[-1] == '@')
+                    bad = 1;
+                any = 1;
+                if(*p == ','){
+                    p++;
+                    if(*p == 0 || *p == ',')
+                        bad = 1;
+                }
+            }
+            if(any && !bad) ok = 1;
+            free(s);
+        }
+    }
+    return ok;
+}
+
+function SmtpSingleLineRaw(string text) int64 {
+    int64 ok;
+    c {
+        char *s = o9_string_cstr(text);
+        ok = 1;
+        if(s != nil){
+            for(char *p = s; *p != 0; p++){
+                if(*p == '\r' || *p == '\n'){
+                    ok = 0;
+                    break;
+                }
+            }
+            free(s);
+        }
+    }
+    return ok;
+}
+
+function SmtpEnforceFromRaw(string rfc822, string expected) string {
+    string out;
+    c {
+        char *m = o9_string_cstr(rfc822);
+        char *e = o9_string_cstr(expected);
+        out = nil;
+        if(m != nil && e != nil && e[0] != 0){
+            char *hdr_end = strstr(m, "\r\n\r\n");
+            if(hdr_end == nil) hdr_end = strstr(m, "\n\n");
+            if(hdr_end == nil) hdr_end = m + strlen(m);
+            char *line = m;
+            int found = 0, bad = 0;
+            while(line < hdr_end){
+                char *next = strchr(line, '\n');
+                if(next == nil || next > hdr_end)
+                    next = hdr_end;
+                if(cistrncmp(line, "From", 4) == 0){
+                    char *cp = line + 4;
+                    while(cp < next && (*cp == ' ' || *cp == '\t')) cp++;
+                    if(cp < next && *cp == ':'){
+                    if(found){
+                        bad = 1;
+                        break;
+                    }
+                    found = 1;
+                    char *v = cp + 1;
+                    char *ve = next;
+                    while(v < ve && (*v == ' ' || *v == '\t')) v++;
+                    while(ve > v && (ve[-1] == '\r' || ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+                    char *addr = v;
+                    int alen = ve - v;
+                    char *lt = memchr(v, '<', ve - v);
+                    char *gt = memchr(v, '>', ve - v);
+                    if(lt != nil && gt != nil && gt > lt){
+                        for(long k = 0; k < lt - v; k++){
+                            if(v[k] == '@' || v[k] == ','){
+                                bad = 1;
+                                break;
+                            }
+                        }
+                        if(!bad){
+                            for(long k = (gt + 1) - v; k < ve - v; k++){
+                                if(v[k] != ' ' && v[k] != '\t'){
+                                    bad = 1;
+                                    break;
+                                }
+                            }
+                        }
+                        if(!bad){
+                            addr = lt + 1;
+                            alen = gt - addr;
+                        }
+                    } else if(lt != nil || gt != nil){
+                        bad = 1;
+                    }
+                    for(int k = 0; k < alen; k++){
+                        unsigned char ch = addr[k];
+                        if(ch <= 0x20 || ch == 0x7f || ch == '<' || ch == '>' ||
+                           ch == ',' || ch == '"' || ch == '\\'){
+                            bad = 1;
+                            break;
+                        }
+                    }
+                    if(!bad){
+                        char save = addr[alen];
+                        addr[alen] = 0;
+                        if(cistrcmp(addr, e) != 0)
+                            bad = 1;
+                        addr[alen] = save;
+                    }
+                    if(bad) break;
+                    }
+                }
+                if(next >= hdr_end) break;
+                line = next + 1;
+            }
+            if(!bad){
+                if(found){
+                    out = o9_string_from_c(m);
+                } else {
+                    char *newmsg = smprint("From: %s\r\n%s", e, m);
+                    if(newmsg != nil){
+                        out = o9_string_from_c(newmsg);
+                        free(newmsg);
+                    }
+                }
+            }
+        }
+        if(m != nil) free(m);
+        if(e != nil) free(e);
     }
     return out;
 }

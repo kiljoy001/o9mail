@@ -5,7 +5,76 @@ import "stdlib/string.o9";
 // o9mail Security Suite: DKIM (RFC 6376), SPF (RFC 7208), DMARC (RFC 7489)
 // ====================================================================
 
-function DkimSignMessage(string domain, string selector, string keyPath, string rfc822) string {
+function DkimSpoolRaw(string path, string data) int64 {
+    int64 ok;
+    c {
+        char *p = o9_string_cstr(path);
+        int fd;
+        long n;
+
+        ok = -1;
+        if(p != nil){
+            fd = create(p, OWRITE|OTRUNC, 0600);
+            if(fd >= 0){
+                n = o9_string_len(data);
+                if(write(fd, o9_string_data(data), n) == n)
+                    ok = 0;
+                close(fd);
+            }
+            free(p);
+        }
+    }
+    return ok;
+}
+
+function DkimSpoolRemoveRaw(string path) int64 {
+    int64 ok;
+    c {
+        char *p = o9_string_cstr(path);
+        ok = -1;
+        if(p != nil){
+            remove(p);
+            ok = 0;
+            free(p);
+        }
+    }
+    return ok;
+}
+
+function DkimSelectorRaw(string keyPath) string {
+    string out;
+    c {
+        char kbuf[4096];
+        char *p = o9_string_cstr(keyPath);
+        out = nil;
+        if(p != nil){
+            int fd = open(p, OREAD);
+            if(fd >= 0){
+                int n = read(fd, kbuf, sizeof(kbuf)-1);
+                close(fd);
+                if(n > 0){
+                    kbuf[n] = 0;
+                    char *fields[32];
+                    int nf = tokenize(kbuf, fields, 32);
+                    for(int i = 0; i < nf; i++){
+                        if(strncmp(fields[i], "selector=", 9) == 0){
+                            out = o9_string_from_c(fields[i] + 9);
+                            break;
+                        }
+                    }
+                }
+            }
+            free(p);
+        }
+    }
+    return out;
+}
+
+/* Sign with an explicit header list.  Header names may repeat (for example
+ * "received:received:from:to") to sign duplicate fields bottom-up as
+ * required by RFC 6376 section 5.4.2.  simple != 0 selects simple/simple
+ * canonicalization; otherwise relaxed/relaxed is used. */
+function DkimSignEx(string domain, string selector, string keyPath, string rfc822, string hNames, int64 simple) string {
     use { sec mp }
     string out;
     c {
@@ -18,11 +87,14 @@ function DkimSignMessage(string domain, string selector, string keyPath, string 
         char *sel = o9_string_cstr(selector);
         char *kpath = o9_string_cstr(keyPath);
         char *c_msg = o9_string_cstr(rfc822);
+        char *c_names = o9_string_cstr(hNames);
         RSApriv *priv = nil;
         char *signed_res = nil;
+        char *to_sign = nil;
+        char *hdr_tmpl = nil;
 
         out = nil;
-        if(dom == nil || sel == nil || kpath == nil || c_msg == nil)
+        if(dom == nil || sel == nil || kpath == nil || c_msg == nil || c_names == nil)
             goto dkim_sign_finish;
 
         /* 1. Read RSA Private Key */
@@ -76,40 +148,91 @@ function DkimSignMessage(string domain, string selector, string keyPath, string 
                 hlen = strlen(c_msg);
             }
         }
-        char *hdrs = malloc(hlen + 1);
-        memmove(hdrs, c_msg, hlen);
-        hdrs[hlen] = 0;
 
-        /* 3. Canonicalize Body (relaxed) & Compute Body Hash (bh=) */
-        int blen = strlen(body);
-        char *cbody = malloc(blen + 4);
-        int opos = 0;
-        char *bp = body;
-        while(*bp != 0){
-            char *eol = strchr(bp, '\n');
-            int lsize = (eol != nil) ? (eol - bp) : strlen(bp);
-            int in_sp = 0;
-            int lstart = opos;
-            for(int i = 0; i < lsize; i++){
-                char c = bp[i];
-                if(c == '\r') continue;
-                if(c == ' ' || c == '\t'){
-                    if(!in_sp){ cbody[opos++] = ' '; in_sp = 1; }
-                } else {
-                    cbody[opos++] = c; in_sp = 0;
+        /* Header block including the final field terminator. */
+        char *hblock = malloc(hlen + 3);
+        if(hblock == nil) goto dkim_sign_finish;
+        memmove(hblock, c_msg, hlen);
+        if(c_msg[hlen] == '\r'){
+            hblock[hlen++] = '\r';
+            hblock[hlen++] = '\n';
+        } else if(c_msg[hlen] == '\n'){
+            hblock[hlen++] = '\n';
+        }
+        hblock[hlen] = 0;
+
+        /* 3. Canonicalize Body & Compute Body Hash (bh=) */
+        long blen = (long)strlen(body);
+        long bcap = blen * 2 + 8;
+        char *cbody = malloc(bcap);
+        if(cbody == nil){ free(hblock); goto dkim_sign_finish; }
+        long opos = 0;
+        if(simple){
+            /* RFC 6376 section 3.4.3 (simple). */
+            int line_has = 0;
+            long pending_empty = 0;
+            char *bp = body;
+            while(*bp != 0){
+                char sc = *bp++;
+                if(sc == '\r')
+                    continue;
+                if(sc == '\n'){
+                    if(line_has){
+                        for(long k = 0; k < pending_empty; k++){
+                            cbody[opos++] = '\r';
+                            cbody[opos++] = '\n';
+                        }
+                        pending_empty = 0;
+                        cbody[opos++] = '\r';
+                        cbody[opos++] = '\n';
+                        line_has = 0;
+                    } else {
+                        pending_empty++;
+                    }
+                    continue;
                 }
+                if(!line_has){
+                    for(long k = 0; k < pending_empty; k++){
+                        cbody[opos++] = '\r';
+                        cbody[opos++] = '\n';
+                    }
+                    pending_empty = 0;
+                    line_has = 1;
+                }
+                cbody[opos++] = sc;
             }
-            while(opos > lstart && cbody[opos-1] == ' ') opos--;
-            cbody[opos++] = '\r';
-            cbody[opos++] = '\n';
-            if(eol == nil) break;
-            bp = eol + 1;
+            if(line_has){
+                cbody[opos++] = '\r';
+                cbody[opos++] = '\n';
+            }
+        } else {
+            char *bp = body;
+            while(*bp != 0){
+                char *eol = strchr(bp, '\n');
+                long lsize = (eol != nil) ? (long)(eol - bp) : (long)strlen(bp);
+                int in_sp = 0;
+                long lstart = opos;
+                for(long i = 0; i < lsize; i++){
+                    char c = bp[i];
+                    if(c == '\r') continue;
+                    if(c == ' ' || c == '\t'){
+                        if(!in_sp){ cbody[opos++] = ' '; in_sp = 1; }
+                    } else {
+                        cbody[opos++] = c; in_sp = 0;
+                    }
+                }
+                while(opos > lstart && cbody[opos-1] == ' ') opos--;
+                cbody[opos++] = '\r';
+                cbody[opos++] = '\n';
+                if(eol == nil) break;
+                bp = eol + 1;
+            }
+            while(opos >= 4 && cbody[opos-4] == '\r' && cbody[opos-3] == '\n' && cbody[opos-2] == '\r' && cbody[opos-1] == '\n'){
+                opos -= 2;
+            }
+            if(opos == 2 && cbody[0] == '\r' && cbody[1] == '\n')
+                opos = 0;
         }
-        while(opos >= 4 && cbody[opos-4] == '\r' && cbody[opos-3] == '\n' && cbody[opos-2] == '\r' && cbody[opos-1] == '\n'){
-            opos -= 2;
-        }
-        if(opos == 2 && cbody[0] == '\r' && cbody[1] == '\n')
-            opos = 0;
         cbody[opos] = 0;
 
         uchar b_digest[SHA2_256dlen];
@@ -120,67 +243,231 @@ function DkimSignMessage(string domain, string selector, string keyPath, string 
         int bh_len = enc64(bh_b64, sizeof bh_b64, b_digest, sizeof b_digest);
         bh_b64[bh_len] = 0;
 
-        /* 4. Canonicalize Headers in standard order */
-        char *h_order[] = { "from", "to", "subject", "date", "message-id", nil };
-        char to_sign[8192];
-        to_sign[0] = 0;
-        char h_list[256];
+        /* 4. Index the header fields, then select bottom-up per hNames. */
+        int nfields = 0, fcap = 64;
+        long *fstart = malloc(sizeof(long) * fcap);
+        int *fname = malloc(sizeof(int) * fcap);
+        int *fcolon = malloc(sizeof(int) * fcap);
+        long *fend = malloc(sizeof(long) * fcap);
+        long to_sign_cap = (long)hlen + 4096;
+        to_sign = malloc(to_sign_cap);
+        char h_list[512];
         h_list[0] = 0;
+        if(fstart == nil || fname == nil || fcolon == nil || fend == nil || to_sign == nil){
+            if(fstart != nil) free(fstart);
+            if(fname != nil) free(fname);
+            if(fcolon != nil) free(fcolon);
+            if(fend != nil) free(fend);
+            free(hblock);
+            goto dkim_sign_finish;
+        }
+        to_sign[0] = 0;
+        long ppos = 0;
+        while(ppos < hlen){
+            if(hblock[ppos] == '\r' || hblock[ppos] == '\n'){
+                ppos++;
+                continue;
+            }
+            long fs = ppos;
+            long le = fs;
+            while(le < hlen && hblock[le] != '\n') le++;
+            int colon = -1;
+            for(long q = fs; q < le; q++){
+                if(hblock[q] == ':'){ colon = q - fs; break; }
+            }
+            if(colon <= 0){
+                ppos = (le < hlen) ? le + 1 : le;
+                continue;
+            }
+            long fe = (le < hlen) ? le + 1 : le;
+            while(fe < hlen && (hblock[fe] == ' ' || hblock[fe] == '\t')){
+                long cl = fe;
+                while(cl < hlen && hblock[cl] != '\n') cl++;
+                fe = (cl < hlen) ? cl + 1 : cl;
+            }
+            if(nfields == fcap){
+                int ncap = fcap * 2;
+                long *ns = malloc(sizeof(long) * ncap);
+                int *nn = malloc(sizeof(int) * ncap);
+                int *nc = malloc(sizeof(int) * ncap);
+                long *ne = malloc(sizeof(long) * ncap);
+                if(ns != nil && nn != nil && nc != nil && ne != nil){
+                    memmove(ns, fstart, sizeof(long) * nfields);
+                    memmove(nn, fname, sizeof(int) * nfields);
+                    memmove(nc, fcolon, sizeof(int) * nfields);
+                    memmove(ne, fend, sizeof(long) * nfields);
+                    free(fstart);
+                    free(fname);
+                    free(fcolon);
+                    free(fend);
+                    fstart = ns;
+                    fname = nn;
+                    fcolon = nc;
+                    fend = ne;
+                    fcap = ncap;
+                } else {
+                    if(ns != nil) free(ns);
+                    if(nn != nil) free(nn);
+                    if(nc != nil) free(nc);
+                    if(ne != nil) free(ne);
+                    free(fstart);
+                    free(fname);
+                    free(fcolon);
+                    free(fend);
+                    free(hblock);
+                    goto dkim_sign_finish;
+                }
+            }
+            int nl = colon;
+            while(nl > 0 && (hblock[fs + nl - 1] == ' ' || hblock[fs + nl - 1] == '\t'))
+                nl--;
+            fstart[nfields] = fs;
+            fname[nfields] = nl;
+            fcolon[nfields] = colon;
+            fend[nfields] = fe;
+            nfields++;
+            ppos = fe;
+        }
 
-        for(int i = 0; h_order[i] != nil; i++){
-            int nlen = strlen(h_order[i]);
-            char *hp = hdrs;
-            while(hp != nil && *hp != 0){
-                if(cistrncmp(hp, h_order[i], nlen) == 0 && (hp[nlen] == ':' || hp[nlen] == ' ')){
-                    char *colon = strchr(hp, ':');
-                    if(colon != nil){
-                        char *eol = strstr(colon, "\r\n");
-                        if(eol == nil) eol = strchr(colon, '\n');
-                        char *val = colon + 1;
-                        while(*val == ' ' || *val == '\t') val++;
-                        int vlen = (eol != nil) ? (eol - val) : strlen(val);
-
-                        char *cleanval = malloc(vlen + 1);
-                        int cj = 0, in_sp = 0;
-                        for(int k = 0; k < vlen; k++){
-                            char c = val[k];
-                            if(c == '\r' || c == '\n') continue;
-                            if(c == ' ' || c == '\t'){
-                                if(!in_sp){ cleanval[cj++] = ' '; in_sp = 1; }
-                            } else {
-                                cleanval[cj++] = c; in_sp = 0;
-                            }
-                        }
-                        while(cj > 0 && cleanval[cj-1] == ' ') cj--;
-                        cleanval[cj] = 0;
-
-                        char *chdr = smprint("%s:%s\r\n", h_order[i], cleanval);
-                        strcat(to_sign, chdr);
-                        free(chdr);
-                        free(cleanval);
-
-                        if(h_list[0] != 0) strcat(h_list, ":");
-                        strcat(h_list, h_order[i]);
+        char *used = calloc(nfields > 0 ? nfields : 1, 1);
+        if(used == nil){
+            free(fstart); free(fname); free(fcolon); free(fend); free(hblock);
+            goto dkim_sign_finish;
+        }
+        char *names = strdup(c_names);
+        char *tokp = names;
+        while(tokp != nil && *tokp != 0){
+            char *te = strchr(tokp, ':');
+            if(te != nil) *te = 0;
+            while(*tokp == ' ' || *tokp == '\t') tokp++;
+            int tl = strlen(tokp);
+            while(tl > 0 && (tokp[tl-1] == ' ' || tokp[tl-1] == '\t'))
+                tokp[--tl] = 0;
+            for(int q = 0; q < tl; q++){
+                if(tokp[q] >= 'A' && tokp[q] <= 'Z')
+                    tokp[q] = tokp[q] - 'A' + 'a';
+            }
+            if(tl > 0){
+                if(h_list[0] != 0 && strlen(h_list) + tl + 2 < sizeof(h_list))
+                    strcat(h_list, ":");
+                if(strlen(h_list) + tl + 1 < sizeof(h_list))
+                    strcat(h_list, tokp);
+                int idx = -1;
+                for(int q = nfields - 1; q >= 0; q--){
+                    if(used[q]) continue;
+                    if(fname[q] == tl && cistrncmp(hblock + fstart[q], tokp, tl) == 0){
+                        idx = q;
                         break;
                     }
                 }
-                char *next = strstr(hp, "\r\n");
-                if(next != nil) hp = next + 2;
-                else {
-                    next = strchr(hp, '\n');
-                    if(next != nil) hp = next + 1;
-                    else break;
+                if(idx >= 0){
+                    used[idx] = 1;
+                    if(simple){
+                        long rawlen = fend[idx] - fstart[idx];
+                        long al = strlen(to_sign);
+                        if(al + rawlen + 3 < to_sign_cap){
+                            memmove(to_sign + al, hblock + fstart[idx], rawlen);
+                            al += rawlen;
+                            if(rawlen == 0 || hblock[fend[idx]-1] != '\n'){
+                                to_sign[al++] = '\r';
+                                to_sign[al++] = '\n';
+                            }
+                            to_sign[al] = 0;
+                        }
+                    } else {
+                        long vs = fstart[idx] + fcolon[idx] + 1;
+                        while(vs < fend[idx] && (hblock[vs] == ' ' || hblock[vs] == '\t'))
+                            vs++;
+                        long ve = fend[idx];
+                        while(ve > vs && (hblock[ve-1] == '\n' || hblock[ve-1] == '\r'))
+                            ve--;
+                        char *cleanval = malloc(ve - vs + 1);
+                        if(cleanval != nil){
+                            int cj = 0, in_sp = 0;
+                            for(long q = vs; q < ve; q++){
+                                char ch = hblock[q];
+                                if(ch == '\r' || ch == '\n') continue;
+                                if(ch == ' ' || ch == '\t'){
+                                    if(!in_sp){ cleanval[cj++] = ' '; in_sp = 1; }
+                                } else {
+                                    cleanval[cj++] = ch; in_sp = 0;
+                                }
+                            }
+                            while(cj > 0 && cleanval[cj-1] == ' ') cj--;
+                            cleanval[cj] = 0;
+                            long al = strlen(to_sign);
+                            if(al + tl + cj + 4 < to_sign_cap){
+                                memmove(to_sign + al, tokp, tl);
+                                al += tl;
+                                to_sign[al++] = ':';
+                                memmove(to_sign + al, cleanval, cj);
+                                al += cj;
+                                to_sign[al++] = '\r';
+                                to_sign[al++] = '\n';
+                                to_sign[al] = 0;
+                            }
+                            free(cleanval);
+                        }
+                    }
+                } else {
+                    /* Oversigned or absent header: sign an empty field. */
+                    long al = strlen(to_sign);
+                    if(al + tl + 4 < to_sign_cap){
+                        memmove(to_sign + al, tokp, tl);
+                        al += tl;
+                        to_sign[al++] = ':';
+                        to_sign[al++] = '\r';
+                        to_sign[al++] = '\n';
+                        to_sign[al] = 0;
+                    }
                 }
             }
+            if(te == nil) break;
+            tokp = te + 1;
         }
-        free(hdrs);
+        free(names);
+        free(used);
+        free(fstart);
+        free(fname);
+        free(fcolon);
+        free(fend);
 
-        /* 5. Append DKIM-Signature header template up to b= */
-        char dkim_tmpl[1024];
-        snprint(dkim_tmpl, sizeof dkim_tmpl,
-            "dkim-signature:v=1; a=rsa-sha256; c=relaxed/relaxed; d=%s; s=%s; h=%s; bh=%s; b=",
+        /* 5. Append the DKIM-Signature header template up to b= */
+        hdr_tmpl = smprint(
+            "DKIM-Signature: v=1; a=rsa-sha256; c=%s; d=%s; s=%s;\r\n"
+            " h=%s;\r\n"
+            " bh=%s;\r\n"
+            " b=",
+            simple ? "simple/simple" : "relaxed/relaxed",
             dom, sel, h_list, bh_b64);
-        strcat(to_sign, dkim_tmpl);
+        if(hdr_tmpl == nil){ free(hblock); goto dkim_sign_finish; }
+        free(hblock);
+
+        if(simple){
+            long al = strlen(to_sign);
+            long hl = strlen(hdr_tmpl);
+            if(al + hl + 3 < to_sign_cap){
+                memmove(to_sign + al, hdr_tmpl, hl);
+                al += hl;
+                to_sign[al++] = '\r';
+                to_sign[al++] = '\n';
+                to_sign[al] = 0;
+            }
+        } else {
+            /* Relaxed form of the same header, with folds collapsed. */
+            char *rt = smprint(
+                "dkim-signature:v=1; a=rsa-sha256; c=relaxed/relaxed; d=%s; s=%s; h=%s; bh=%s; b=\r\n",
+                dom, sel, h_list, bh_b64);
+            if(rt != nil){
+                long al = strlen(to_sign);
+                long rl = strlen(rt);
+                if(al + rl + 1 < to_sign_cap){
+                    memmove(to_sign + al, rt, rl);
+                    to_sign[al + rl] = 0;
+                }
+                free(rt);
+            }
+        }
 
         /* 6. Compute SHA256 of canonicalized headers */
         uchar h_digest[SHA2_256dlen];
@@ -188,7 +475,11 @@ function DkimSignMessage(string domain, string selector, string keyPath, string 
 
         /* 7. PKCS #1 v1.5 RSA Signing */
         int k = (mpsignif(priv->pub.n) + 7) / 8;
+        if(k < 128 || k > 512)
+            goto dkim_sign_finish;
         uchar *block = malloc(k);
+        if(block == nil)
+            goto dkim_sign_finish;
         block[0] = 0x00;
         block[1] = 0x01;
         int padlen = k - 3 - sizeof(sha256_prefix) - sizeof(h_digest);
@@ -199,6 +490,18 @@ function DkimSignMessage(string domain, string selector, string keyPath, string 
 
         mpint *in = betomp(block, k, nil);
         mpint *sig = rsadecrypt(priv, in, nil);
+        /* Refuse to emit a signature that does not verify.  This catches a
+         * corrupted key or CRT parameters written with a foreign convention
+         * (for example an OpenSSL iqmp in !c2) instead of sending bad mail. */
+        mpint *vb = (sig != nil) ? rsaencrypt(&priv->pub, sig, nil) : nil;
+        if(vb == nil || in == nil || mpcmp(vb, in) != 0){
+            if(vb != nil) mpfree(vb);
+            if(in != nil) mpfree(in);
+            if(sig != nil) mpfree(sig);
+            free(block);
+            goto dkim_sign_finish;
+        }
+        mpfree(vb);
         uchar *sigbytes = malloc(k);
         memset(sigbytes, 0, k);
         int slen = (mpsignif(sig) + 7) / 8;
@@ -208,19 +511,11 @@ function DkimSignMessage(string domain, string selector, string keyPath, string 
         int b64len = enc64(b64sig, k * 2 + 64, sigbytes, k);
         b64sig[b64len] = 0;
 
-        char *dkim_header = smprint(
-            "DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=%s; s=%s;\r\n"
-            " h=%s;\r\n"
-            " bh=%s;\r\n"
-            " b=%s\r\n",
-            dom, sel, h_list, bh_b64, b64sig);
-
-        signed_res = smprint("%s%s", dkim_header, c_msg);
+        signed_res = smprint("%s%s\r\n%s", hdr_tmpl, b64sig, c_msg);
 
         free(block);
         free(sigbytes);
         free(b64sig);
-        free(dkim_header);
         mpfree(in);
         mpfree(sig);
 
@@ -230,6 +525,9 @@ function DkimSignMessage(string domain, string selector, string keyPath, string 
         if(sel != nil) free(sel);
         if(kpath != nil) free(kpath);
         if(c_msg != nil) free(c_msg);
+        if(c_names != nil) free(c_names);
+        if(to_sign != nil) free(to_sign);
+        if(hdr_tmpl != nil) free(hdr_tmpl);
 
         if(signed_res != nil){
             out = o9_string_from_c(signed_res);
@@ -239,7 +537,539 @@ function DkimSignMessage(string domain, string selector, string keyPath, string 
     return out;
 }
 
-function DkimVerifyCore(string rfc822, string bodyPath) string {
+function DkimSignMessage(string domain, string selector, string keyPath, string rfc822) string {
+    Task<string> t = spawn DkimSignEx(domain, selector, keyPath, rfc822,
+        "from:to:subject:date:message-id", 0);
+    return t.await();
+}
+
+/* Streaming signer.  See DkimSignEx for the header list and canonicalization
+ * arguments.  The body is canonicalized and hashed in fixed memory. */
+function DkimSignFileExRaw(string domain, string selector, string keyPath, string inPath, string outPath, string hNames, int64 simple) int64 {
+    int64 ok;
+    use { sec mp }
+    c {
+        static uchar sha256_prefix[] = {
+            0x30,0x31,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,
+            0x65,0x03,0x04,0x02,0x01,0x05,0x00,0x04,0x20
+        };
+
+        char *dom = o9_string_cstr(domain);
+        char *sel = o9_string_cstr(selector);
+        char *kpath = o9_string_cstr(keyPath);
+        char *inp = o9_string_cstr(inPath);
+        char *outp = o9_string_cstr(outPath);
+        char *c_names = o9_string_cstr(hNames);
+        RSApriv *priv = nil;
+        char *hdrs = nil;
+        char *line = nil;
+        char *to_sign = nil;
+        char *hdr_tmpl = nil;
+        char *dkim_header = nil;
+        long hcap = 0, hlen = 0, lcap = 0, llen = 0;
+        int fd = -1, ofd = -1, ifd = -1, n, c, i;
+        int eof = 0, blank = 0;
+        uchar rbuf[8192];
+        int rpos = 0, rlen = 0;
+        DigestState *st = nil;
+        uchar b_digest[SHA2_256dlen];
+        char bh_b64[128];
+        int bh_len;
+        char h_list[512];
+
+        ok = -1;
+        if(dom == nil || sel == nil || kpath == nil || inp == nil || outp == nil || c_names == nil)
+            goto finish;
+
+        /* 1. Read RSA private key */
+        fd = open(kpath, OREAD);
+        if(fd < 0) goto finish;
+        char kbuf[4096];
+        int kn = read(fd, kbuf, sizeof(kbuf)-1);
+        close(fd);
+        fd = -1;
+        if(kn <= 0) goto finish;
+        kbuf[kn] = 0;
+
+        char *fields[32];
+        int nf = tokenize(kbuf, fields, 32);
+        char *ek = nil, *dk = nil, *n_hex = nil, *p = nil, *q = nil, *kp = nil, *kq = nil, *c2 = nil;
+        for(i = 0; i < nf; i++){
+            if(strncmp(fields[i], "ek=", 3) == 0) ek = fields[i] + 3;
+            else if(strncmp(fields[i], "!dk=", 4) == 0) dk = fields[i] + 4;
+            else if(strncmp(fields[i], "n=", 2) == 0) n_hex = fields[i] + 2;
+            else if(strncmp(fields[i], "!p=", 3) == 0) p = fields[i] + 3;
+            else if(strncmp(fields[i], "!q=", 3) == 0) q = fields[i] + 3;
+            else if(strncmp(fields[i], "!kp=", 4) == 0) kp = fields[i] + 4;
+            else if(strncmp(fields[i], "!kq=", 4) == 0) kq = fields[i] + 4;
+            else if(strncmp(fields[i], "!c2=", 4) == 0) c2 = fields[i] + 4;
+        }
+        if(n_hex == nil || ek == nil || dk == nil || p == nil || q == nil)
+            goto finish;
+        priv = rsaprivalloc();
+        priv->pub.ek = strtomp(ek, nil, 16, nil);
+        priv->pub.n  = strtomp(n_hex, nil, 16, nil);
+        priv->dk     = strtomp(dk, nil, 16, nil);
+        priv->p      = strtomp(p, nil, 16, nil);
+        priv->q      = strtomp(q, nil, 16, nil);
+        if(kp != nil) priv->kp = strtomp(kp, nil, 16, nil);
+        if(kq != nil) priv->kq = strtomp(kq, nil, 16, nil);
+        if(c2 != nil) priv->c2 = strtomp(c2, nil, 16, nil);
+
+        /* 2. Read the header block (bounded by what fits in memory) */
+        fd = open(inp, OREAD);
+        if(fd < 0) goto finish;
+        hcap = 65536;
+        hdrs = malloc(hcap);
+        lcap = 4096;
+        line = malloc(lcap);
+        if(hdrs == nil || line == nil) goto finish;
+        for(;;){
+            if(rpos < rlen)
+                c = (int)rbuf[rpos++];
+            else {
+                rlen = read(fd, rbuf, sizeof rbuf);
+                if(rlen <= 0){ eof = 1; break; }
+                rpos = 0;
+                c = (int)rbuf[rpos++];
+            }
+            if(c == '\n'){
+                if(llen == 0 || (llen == 1 && line[0] == '\r')){
+                    blank = 1;
+                    break;
+                }
+                if(hlen + llen + 2 > hcap){
+                    hcap *= 2;
+                    hdrs = realloc(hdrs, hcap);
+                    if(hdrs == nil) goto finish;
+                }
+                memmove(hdrs + hlen, line, llen);
+                hlen += llen;
+                hdrs[hlen++] = '\n';
+                llen = 0;
+            } else {
+                if(llen + 2 > lcap){
+                    lcap *= 2;
+                    line = realloc(line, lcap);
+                    if(line == nil) goto finish;
+                }
+                line[llen++] = c;
+            }
+        }
+        if(eof && llen > 0){
+            if(hlen + llen + 2 > hcap){
+                hcap = hlen + llen + 4096;
+                hdrs = realloc(hdrs, hcap);
+                if(hdrs == nil) goto finish;
+            }
+            memmove(hdrs + hlen, line, llen);
+            hlen += llen;
+            hdrs[hlen++] = '\n';
+            llen = 0;
+        }
+        hdrs[hlen] = 0;
+
+        /* 3. Index headers and select bottom-up per hNames. */
+        int nfields = 0, fcap = 64;
+        long *fstart = malloc(sizeof(long) * fcap);
+        int *fname = malloc(sizeof(int) * fcap);
+        int *fcolon = malloc(sizeof(int) * fcap);
+        long *fend = malloc(sizeof(long) * fcap);
+        long to_sign_cap = hlen + 4096;
+        to_sign = malloc(to_sign_cap);
+        h_list[0] = 0;
+        if(fstart == nil || fname == nil || fcolon == nil || fend == nil || to_sign == nil){
+            if(fstart != nil) free(fstart);
+            if(fname != nil) free(fname);
+            if(fcolon != nil) free(fcolon);
+            if(fend != nil) free(fend);
+            goto finish;
+        }
+        to_sign[0] = 0;
+        long ppos = 0;
+        while(ppos < hlen){
+            if(hdrs[ppos] == '\r' || hdrs[ppos] == '\n'){
+                ppos++;
+                continue;
+            }
+            long fs = ppos;
+            long le = fs;
+            while(le < hlen && hdrs[le] != '\n') le++;
+            int colon = -1;
+            for(long q = fs; q < le; q++){
+                if(hdrs[q] == ':'){ colon = q - fs; break; }
+            }
+            if(colon <= 0){
+                ppos = (le < hlen) ? le + 1 : le;
+                continue;
+            }
+            long fe = (le < hlen) ? le + 1 : le;
+            while(fe < hlen && (hdrs[fe] == ' ' || hdrs[fe] == '\t')){
+                long cl = fe;
+                while(cl < hlen && hdrs[cl] != '\n') cl++;
+                fe = (cl < hlen) ? cl + 1 : cl;
+            }
+            if(nfields == fcap){
+                int ncap = fcap * 2;
+                long *ns = malloc(sizeof(long) * ncap);
+                int *nn = malloc(sizeof(int) * ncap);
+                int *nc = malloc(sizeof(int) * ncap);
+                long *ne = malloc(sizeof(long) * ncap);
+                if(ns != nil && nn != nil && nc != nil && ne != nil){
+                    memmove(ns, fstart, sizeof(long) * nfields);
+                    memmove(nn, fname, sizeof(int) * nfields);
+                    memmove(nc, fcolon, sizeof(int) * nfields);
+                    memmove(ne, fend, sizeof(long) * nfields);
+                    free(fstart);
+                    free(fname);
+                    free(fcolon);
+                    free(fend);
+                    fstart = ns;
+                    fname = nn;
+                    fcolon = nc;
+                    fend = ne;
+                    fcap = ncap;
+                } else {
+                    if(ns != nil) free(ns);
+                    if(nn != nil) free(nn);
+                    if(nc != nil) free(nc);
+                    if(ne != nil) free(ne);
+                    free(fstart);
+                    free(fname);
+                    free(fcolon);
+                    free(fend);
+                    goto finish;
+                }
+            }
+            int nl = colon;
+            while(nl > 0 && (hdrs[fs + nl - 1] == ' ' || hdrs[fs + nl - 1] == '\t'))
+                nl--;
+            fstart[nfields] = fs;
+            fname[nfields] = nl;
+            fcolon[nfields] = colon;
+            fend[nfields] = fe;
+            nfields++;
+            ppos = fe;
+        }
+
+        char *used = calloc(nfields > 0 ? nfields : 1, 1);
+        char *names = strdup(c_names);
+        if(used == nil || names == nil){
+            if(used != nil) free(used);
+            if(names != nil) free(names);
+            free(fstart); free(fname); free(fcolon); free(fend);
+            goto finish;
+        }
+        char *tokp = names;
+        while(tokp != nil && *tokp != 0){
+            char *te = strchr(tokp, ':');
+            if(te != nil) *te = 0;
+            while(*tokp == ' ' || *tokp == '\t') tokp++;
+            int tl = strlen(tokp);
+            while(tl > 0 && (tokp[tl-1] == ' ' || tokp[tl-1] == '\t'))
+                tokp[--tl] = 0;
+            for(int q = 0; q < tl; q++){
+                if(tokp[q] >= 'A' && tokp[q] <= 'Z')
+                    tokp[q] = tokp[q] - 'A' + 'a';
+            }
+            if(tl > 0){
+                if(h_list[0] != 0 && strlen(h_list) + tl + 2 < sizeof(h_list))
+                    strcat(h_list, ":");
+                if(strlen(h_list) + tl + 1 < sizeof(h_list))
+                    strcat(h_list, tokp);
+                int idx = -1;
+                for(int q = nfields - 1; q >= 0; q--){
+                    if(used[q]) continue;
+                    if(fname[q] == tl && cistrncmp(hdrs + fstart[q], tokp, tl) == 0){
+                        idx = q;
+                        break;
+                    }
+                }
+                if(idx >= 0){
+                    used[idx] = 1;
+                    if(simple){
+                        long rawlen = fend[idx] - fstart[idx];
+                        long al = strlen(to_sign);
+                        if(al + rawlen + 3 < to_sign_cap){
+                            memmove(to_sign + al, hdrs + fstart[idx], rawlen);
+                            al += rawlen;
+                            if(rawlen == 0 || hdrs[fend[idx]-1] != '\n'){
+                                to_sign[al++] = '\r';
+                                to_sign[al++] = '\n';
+                            }
+                            to_sign[al] = 0;
+                        }
+                    } else {
+                        long vs = fstart[idx] + fcolon[idx] + 1;
+                        while(vs < fend[idx] && (hdrs[vs] == ' ' || hdrs[vs] == '\t'))
+                            vs++;
+                        long ve = fend[idx];
+                        while(ve > vs && (hdrs[ve-1] == '\n' || hdrs[ve-1] == '\r'))
+                            ve--;
+                        char *cleanval = malloc(ve - vs + 1);
+                        if(cleanval != nil){
+                            int cj = 0, in_sp = 0;
+                            for(long q = vs; q < ve; q++){
+                                char ch = hdrs[q];
+                                if(ch == '\r' || ch == '\n') continue;
+                                if(ch == ' ' || ch == '\t'){
+                                    if(!in_sp){ cleanval[cj++] = ' '; in_sp = 1; }
+                                } else {
+                                    cleanval[cj++] = ch; in_sp = 0;
+                                }
+                            }
+                            while(cj > 0 && cleanval[cj-1] == ' ') cj--;
+                            cleanval[cj] = 0;
+                            long al = strlen(to_sign);
+                            if(al + tl + cj + 4 < to_sign_cap){
+                                memmove(to_sign + al, tokp, tl);
+                                al += tl;
+                                to_sign[al++] = ':';
+                                memmove(to_sign + al, cleanval, cj);
+                                al += cj;
+                                to_sign[al++] = '\r';
+                                to_sign[al++] = '\n';
+                                to_sign[al] = 0;
+                            }
+                            free(cleanval);
+                        }
+                    }
+                } else {
+                    long al = strlen(to_sign);
+                    if(al + tl + 4 < to_sign_cap){
+                        memmove(to_sign + al, tokp, tl);
+                        al += tl;
+                        to_sign[al++] = ':';
+                        to_sign[al++] = '\r';
+                        to_sign[al++] = '\n';
+                        to_sign[al] = 0;
+                    }
+                }
+            }
+            if(te == nil) break;
+            tokp = te + 1;
+        }
+        free(names);
+        free(used);
+        free(fstart);
+        free(fname);
+        free(fcolon);
+        free(fend);
+
+        /* 4. Hash the body incrementally. */
+        st = sha2_256((uchar*)"", 0, nil, nil);
+        if(st == nil) goto finish;
+        long pendingEmpty = 0;
+        int haveContent = 0;
+        llen = 0;
+        for(;;){
+            if(rpos < rlen)
+                c = (int)rbuf[rpos++];
+            else {
+                rlen = read(fd, rbuf, sizeof rbuf);
+                if(rlen <= 0){
+                    if(llen > 0){
+                        /* process the final partial line */
+                    } else
+                        break;
+                }
+                rpos = 0;
+                c = (rlen > 0) ? (int)rbuf[rpos++] : -1;
+            }
+            if(c < 0 || c == '\n'){
+                long clen = llen;
+                if(clen > 0 && line[clen-1] == '\r') clen--;
+                if(simple){
+                    if(clen > 0){
+                        if(haveContent)
+                            sha2_256((uchar*)"\r\n", 2, nil, st);
+                        for(long k = 0; k < pendingEmpty; k++)
+                            sha2_256((uchar*)"\r\n", 2, nil, st);
+                        sha2_256((uchar*)line, clen, nil, st);
+                        haveContent = 1;
+                        pendingEmpty = 0;
+                    } else {
+                        pendingEmpty++;
+                    }
+                } else {
+                    long cl = 0;
+                    int in_sp = 0;
+                    for(long k = 0; k < clen; k++){
+                        char ch = line[k];
+                        if(ch == '\r') continue;
+                        if(ch == ' ' || ch == '\t'){
+                            if(!in_sp){ line[cl++] = ' '; in_sp = 1; }
+                        } else {
+                            line[cl++] = ch; in_sp = 0;
+                        }
+                    }
+                    while(cl > 0 && line[cl-1] == ' ') cl--;
+                    if(cl > 0){
+                        if(haveContent)
+                            sha2_256((uchar*)"\r\n", 2, nil, st);
+                        for(long k = 0; k < pendingEmpty; k++)
+                            sha2_256((uchar*)"\r\n", 2, nil, st);
+                        sha2_256((uchar*)line, cl, nil, st);
+                        haveContent = 1;
+                        pendingEmpty = 0;
+                    } else {
+                        pendingEmpty++;
+                    }
+                }
+                llen = 0;
+                if(c < 0) break;
+            } else {
+                if(llen + 2 > lcap){
+                    lcap *= 2;
+                    line = realloc(line, lcap);
+                    if(line == nil) goto finish;
+                }
+                line[llen++] = c;
+            }
+        }
+        if(haveContent)
+            sha2_256((uchar*)"\r\n", 2, nil, st);
+        sha2_256((uchar*)"", 0, b_digest, st);
+        st = nil;
+        close(fd);
+        fd = -1;
+
+        bh_len = enc64(bh_b64, sizeof bh_b64, b_digest, sizeof b_digest);
+        bh_b64[bh_len] = 0;
+
+        /* 5. Append the DKIM-Signature template up to b= */
+        hdr_tmpl = smprint(
+            "DKIM-Signature: v=1; a=rsa-sha256; c=%s; d=%s; s=%s;\r\n"
+            " h=%s;\r\n"
+            " bh=%s;\r\n"
+            " b=",
+            simple ? "simple/simple" : "relaxed/relaxed",
+            dom, sel, h_list, bh_b64);
+        if(hdr_tmpl == nil) goto finish;
+        if(simple){
+            long al = strlen(to_sign);
+            long hl = strlen(hdr_tmpl);
+            if(al + hl + 3 < to_sign_cap){
+                memmove(to_sign + al, hdr_tmpl, hl);
+                al += hl;
+                to_sign[al++] = '\r';
+                to_sign[al++] = '\n';
+                to_sign[al] = 0;
+            }
+        } else {
+            char *rt = smprint(
+                "dkim-signature:v=1; a=rsa-sha256; c=relaxed/relaxed; d=%s; s=%s; h=%s; bh=%s; b=\r\n",
+                dom, sel, h_list, bh_b64);
+            if(rt == nil) goto finish;
+            long al = strlen(to_sign);
+            long rl = strlen(rt);
+            if(al + rl + 1 < to_sign_cap){
+                memmove(to_sign + al, rt, rl);
+                to_sign[al + rl] = 0;
+            }
+            free(rt);
+        }
+
+        uchar h_digest[SHA2_256dlen];
+        sha2_256((uchar*)to_sign, strlen(to_sign), h_digest, nil);
+
+        int klen = (mpsignif(priv->pub.n) + 7) / 8;
+        if(klen < 128 || klen > 512) goto finish;
+        uchar *block = malloc(klen);
+        if(block == nil) goto finish;
+        block[0] = 0x00;
+        block[1] = 0x01;
+        int padlen = klen - 3 - sizeof(sha256_prefix) - sizeof(h_digest);
+        memset(block + 2, 0xFF, padlen);
+        block[2 + padlen] = 0x00;
+        memmove(block + 2 + padlen + 1, sha256_prefix, sizeof(sha256_prefix));
+        memmove(block + klen - sizeof(h_digest), h_digest, sizeof(h_digest));
+
+        mpint *in = betomp(block, klen, nil);
+        mpint *sig = rsadecrypt(priv, in, nil);
+        /* See DkimSignEx: never write a signature that does not verify. */
+        mpint *vb = (sig != nil) ? rsaencrypt(&priv->pub, sig, nil) : nil;
+        if(vb == nil || in == nil || mpcmp(vb, in) != 0){
+            if(vb != nil) mpfree(vb);
+            if(in != nil) mpfree(in);
+            if(sig != nil) mpfree(sig);
+            free(block);
+            goto finish;
+        }
+        mpfree(vb);
+        uchar *sigbytes = malloc(klen);
+        if(sigbytes == nil){ free(block); mpfree(in); mpfree(sig); goto finish; }
+        memset(sigbytes, 0, klen);
+        int slen = (mpsignif(sig) + 7) / 8;
+        mptobe(sig, sigbytes + klen - slen, slen, nil);
+
+        char *b64sig = malloc(klen * 2 + 64);
+        if(b64sig == nil){ free(block); free(sigbytes); mpfree(in); mpfree(sig); goto finish; }
+        int b64len = enc64(b64sig, klen * 2 + 64, sigbytes, klen);
+        b64sig[b64len] = 0;
+
+        dkim_header = smprint("%s%s\r\n", hdr_tmpl, b64sig);
+
+        free(block);
+        free(sigbytes);
+        free(b64sig);
+        mpfree(in);
+        mpfree(sig);
+
+        if(dkim_header == nil) goto finish;
+
+        /* 6. Write the DKIM header followed by the original message */
+        ofd = create(outp, OWRITE|OTRUNC, 0600);
+        if(ofd < 0) goto finish;
+        int dhlen = strlen(dkim_header);
+        if(write(ofd, dkim_header, dhlen) != dhlen)
+            goto finish;
+
+        ifd = open(inp, OREAD);
+        if(ifd < 0) goto finish;
+        for(;;){
+            n = read(ifd, rbuf, sizeof rbuf);
+            if(n < 0) break;
+            if(n == 0){ ok = 0; break; }
+            if(write(ofd, rbuf, n) != n) break;
+        }
+        close(ifd);
+        ifd = -1;
+
+    finish:
+        if(priv != nil) rsaprivfree(priv);
+        if(fd >= 0) close(fd);
+        if(ifd >= 0) close(ifd);
+        if(ofd >= 0){
+            close(ofd);
+            if(ok != 0) remove(outp);
+        }
+        if(st != nil){
+            uchar tmp[64];
+            sha2_256((uchar*)"", 0, tmp, st);
+        }
+        if(hdrs != nil) free(hdrs);
+        if(line != nil) free(line);
+        if(to_sign != nil) free(to_sign);
+        if(hdr_tmpl != nil) free(hdr_tmpl);
+        if(dkim_header != nil) free(dkim_header);
+        if(dom != nil) free(dom);
+        if(sel != nil) free(sel);
+        if(kpath != nil) free(kpath);
+        if(inp != nil) free(inp);
+        if(outp != nil) free(outp);
+        if(c_names != nil) free(c_names);
+    }
+    return ok;
+}
+
+function DkimSignFileRaw(string domain, string selector, string keyPath, string inPath, string outPath) int64 {
+    Task<int64> t = spawn DkimSignFileExRaw(domain, selector, keyPath, inPath, outPath,
+        "from:to:subject:date:message-id", 0);
+    return t.await();
+}
+
+function DkimVerifyCore(string rfc822, string bodyPath, string keyDir) string {
     use { sec mp }
     string out;
     c {
@@ -250,8 +1080,10 @@ function DkimVerifyCore(string rfc822, string bodyPath) string {
 
         char *c_msg = o9_string_cstr(rfc822);
         char *c_bodypath = o9_string_cstr(bodyPath);
+        char *c_keydir = o9_string_cstr(keyDir);
         char *report = nil;
         RSApub *pub = nil;
+        char *to_verify = nil;
 
         out = nil;
         if(c_msg == nil) goto dkim_ver_finish;
@@ -279,6 +1111,8 @@ function DkimVerifyCore(string rfc822, string bodyPath) string {
         /* 2. Unfold and parse tags: d=, s=, h=, bh=, b= */
         char domain[128] = {0}, selector[64] = {0}, h_list[256] = {0}, bh_val[128] = {0};
         char b64sig[1024] = {0};
+        char c_hdr[32] = "simple", c_body_alg[32] = "simple";
+        int hdr_simple = 1, body_simple = 1;
 
         char *hp = sig_hdr;
         char dkim_raw[2048] = {0};
@@ -314,20 +1148,41 @@ function DkimVerifyCore(string rfc822, string bodyPath) string {
                 int i = 0;
                 while(*tag && *tag != ';' && *tag != ' ' && i < sizeof(selector)-1) selector[i++] = *tag++;
                 selector[i] = 0;
+            } else if(strncmp(tag, "c=", 2) == 0){
+                tag += 2;
+                int i = 0;
+                while(*tag && *tag != ';' && *tag != ' ' && i < (int)sizeof(c_hdr)-1) c_hdr[i++] = *tag++;
+                c_hdr[i] = 0;
+                char *slash = strchr(c_hdr, '/');
+                if(slash != nil){
+                    *slash = 0;
+                    snprint(c_body_alg, sizeof c_body_alg, "%s", slash + 1);
+                } else {
+                    snprint(c_body_alg, sizeof c_body_alg, "%s", c_hdr);
+                }
             } else if(strncmp(tag, "h=", 2) == 0){
                 tag += 2;
                 int i = 0;
-                while(*tag && *tag != ';' && *tag != ' ' && i < sizeof(h_list)-1) h_list[i++] = *tag++;
+                while(*tag && *tag != ';' && i < sizeof(h_list)-1){
+                    if(*tag == ' ' || *tag == '\t'){ tag++; continue; }
+                    h_list[i++] = *tag++;
+                }
                 h_list[i] = 0;
             } else if(strncmp(tag, "bh=", 3) == 0){
                 tag += 3;
                 int i = 0;
-                while(*tag && *tag != ';' && *tag != ' ' && i < sizeof(bh_val)-1) bh_val[i++] = *tag++;
+                while(*tag && *tag != ';' && i < sizeof(bh_val)-1){
+                    if(*tag == ' ' || *tag == '\t'){ tag++; continue; }
+                    bh_val[i++] = *tag++;
+                }
                 bh_val[i] = 0;
             } else if(strncmp(tag, "b=", 2) == 0){
                 tag += 2;
                 int i = 0;
-                while(*tag && *tag != ';' && *tag != ' ' && i < sizeof(b64sig)-1) b64sig[i++] = *tag++;
+                while(*tag && *tag != ';' && i < sizeof(b64sig)-1){
+                    if(*tag == ' ' || *tag == '\t'){ tag++; continue; }
+                    b64sig[i++] = *tag++;
+                }
                 b64sig[i] = 0;
             } else {
                 tag = strpbrk(tag, ";");
@@ -338,6 +1193,54 @@ function DkimVerifyCore(string rfc822, string bodyPath) string {
         if(domain[0] == 0 || selector[0] == 0 || bh_val[0] == 0 || b64sig[0] == 0){
             report = smprint("fail\n%s\n%s\nincomplete DKIM tags: raw='%s'",
                 domain, selector, dkim_raw);
+            goto dkim_ver_finish;
+        }
+
+        /* RFC 6376 section 5.4: the From header field must be covered by
+         * h=.  A signature that leaves From unsigned can be replayed with a
+         * different sender and must not count as a pass. */
+        {
+            int has_from = 0;
+            char *ht = strdup(h_list);
+            if(ht != nil){
+                char *q = ht;
+                while(q != nil && *q != 0){
+                    char *e = strchr(q, ':');
+                    if(e != nil) *e = 0;
+                    while(*q == ' ' || *q == '\t') q++;
+                    int ql = strlen(q);
+                    while(ql > 0 && (q[ql-1] == ' ' || q[ql-1] == '\t')) q[--ql] = 0;
+                    if(ql == 4 && cistrncmp(q, "from", 4) == 0)
+                        has_from = 1;
+                    if(e == nil) break;
+                    q = e + 1;
+                }
+                free(ht);
+            }
+            if(!has_from){
+                report = smprint("fail\n%s\n%s\nh= does not cover From", domain, selector);
+                goto dkim_ver_finish;
+            }
+        }
+
+        /* RFC 6376 section 3.5: an absent c= tag means simple/simple.
+         * Only the two defined algorithms are accepted. */
+        if(strcmp(c_hdr, "simple") == 0)
+            hdr_simple = 1;
+        else if(strcmp(c_hdr, "relaxed") == 0)
+            hdr_simple = 0;
+        else {
+            report = smprint("fail\n%s\n%s\nunsupported header canonicalization '%s'",
+                domain, selector, c_hdr);
+            goto dkim_ver_finish;
+        }
+        if(strcmp(c_body_alg, "simple") == 0)
+            body_simple = 1;
+        else if(strcmp(c_body_alg, "relaxed") == 0)
+            body_simple = 0;
+        else {
+            report = smprint("fail\n%s\n%s\nunsupported body canonicalization '%s'",
+                domain, selector, c_body_alg);
             goto dkim_ver_finish;
         }
 
@@ -358,7 +1261,7 @@ function DkimVerifyCore(string rfc822, string bodyPath) string {
             if(body != nil && body >= c_msg && body <= c_msg + strlen(c_msg))
                 bodyoff = body - c_msg;
             if(bodyoff < 0){
-                char *probe = malloc(1<<20);
+                char *probe = malloc((1<<20) + 1);
                 int pn = probe != nil ? read(bfd, probe, 1<<20) : -1;
                 if(pn > 0){
                     probe[pn] = 0;
@@ -378,81 +1281,160 @@ function DkimVerifyCore(string rfc822, string bodyPath) string {
             seek(bfd, bodyoff, 0);
 
             DigestState *st = nil;
-            int pending_empty = 0, line_has = 0, pending_space = 0;
             uchar crlfbytes[2] = {'\r', '\n'};
-            uchar spacebyte = ' ';
             char *sbuf = malloc(65536);
             int sn;
-            while(sbuf != nil && (sn = read(bfd, sbuf, 65536)) > 0){
-                for(int si = 0; si < sn; si++){
-                    char sc = sbuf[si];
-                    if(sc == '\r')
-                        continue;
-                    if(sc == '\n'){
-                        if(line_has){
+            if(body_simple){
+                /* RFC 6376 section 3.4.3: preserve content and interior empty
+                 * lines, drop trailing empty lines, ensure one trailing CRLF. */
+                int line_has = 0;
+                long pending_empty = 0;
+                while(sbuf != nil && (sn = read(bfd, sbuf, 65536)) > 0){
+                    for(int si = 0; si < sn; si++){
+                        char sc = sbuf[si];
+                        if(sc == '\r')
+                            continue;
+                        if(sc == '\n'){
+                            if(line_has){
+                                for(long k = 0; k < pending_empty; k++)
+                                    st = sha2_256(crlfbytes, 2, nil, st);
+                                pending_empty = 0;
+                                st = sha2_256(crlfbytes, 2, nil, st);
+                                line_has = 0;
+                            } else {
+                                pending_empty++;
+                            }
+                            continue;
+                        }
+                        if(!line_has){
+                            for(long k = 0; k < pending_empty; k++)
+                                st = sha2_256(crlfbytes, 2, nil, st);
+                            pending_empty = 0;
+                            line_has = 1;
+                        }
+                        st = sha2_256((uchar*)&sc, 1, nil, st);
+                    }
+                }
+                if(line_has)
+                    st = sha2_256(crlfbytes, 2, nil, st);
+            } else {
+                int pending_empty = 0, line_has = 0, pending_space = 0;
+                uchar spacebyte = ' ';
+                while(sbuf != nil && (sn = read(bfd, sbuf, 65536)) > 0){
+                    for(int si = 0; si < sn; si++){
+                        char sc = sbuf[si];
+                        if(sc == '\r')
+                            continue;
+                        if(sc == '\n'){
+                            if(line_has){
+                                for(int k = 0; k < pending_empty; k++)
+                                    st = sha2_256(crlfbytes, 2, nil, st);
+                                pending_empty = 0;
+                                st = sha2_256(crlfbytes, 2, nil, st);
+                                line_has = 0;
+                            } else {
+                                pending_empty++;
+                            }
+                            pending_space = 0;
+                            continue;
+                        }
+                        if(sc == ' ' || sc == '\t'){
+                            pending_space = 1;
+                            continue;
+                        }
+                        if(!line_has){
                             for(int k = 0; k < pending_empty; k++)
                                 st = sha2_256(crlfbytes, 2, nil, st);
                             pending_empty = 0;
-                            st = sha2_256(crlfbytes, 2, nil, st);
-                            line_has = 0;
-                        } else {
-                            pending_empty++;
+                            line_has = 1;
                         }
-                        pending_space = 0;
-                        continue;
+                        if(pending_space){
+                            st = sha2_256(&spacebyte, 1, nil, st);
+                            pending_space = 0;
+                        }
+                        st = sha2_256((uchar*)&sc, 1, nil, st);
                     }
-                    if(sc == ' ' || sc == '\t'){
-                        pending_space = 1;
-                        continue;
-                    }
-                    if(!line_has){
-                        for(int k = 0; k < pending_empty; k++)
-                            st = sha2_256(crlfbytes, 2, nil, st);
-                        pending_empty = 0;
-                        line_has = 1;
-                    }
-                    if(pending_space){
-                        st = sha2_256(&spacebyte, 1, nil, st);
-                        pending_space = 0;
-                    }
-                    st = sha2_256((uchar*)&sc, 1, nil, st);
                 }
+                if(line_has)
+                    st = sha2_256(crlfbytes, 2, nil, st);
             }
-            if(line_has)
-                st = sha2_256(crlfbytes, 2, nil, st);
             if(sbuf != nil) free(sbuf);
             close(bfd);
             sha2_256(nil, 0, b_digest, st);
         } else {
-            int blen = strlen(body);
-            char *cbody = malloc(blen + 4);
-            int opos = 0;
-            char *bp = body;
-            while(*bp != 0){
-                char *eol = strchr(bp, '\n');
-                int lsize = (eol != nil) ? (eol - bp) : strlen(bp);
-                int in_sp = 0;
-                int lstart = opos;
-                for(int i = 0; i < lsize; i++){
-                    char c = bp[i];
-                    if(c == '\r') continue;
-                    if(c == ' ' || c == '\t'){
-                        if(!in_sp){ cbody[opos++] = ' '; in_sp = 1; }
-                    } else {
-                        cbody[opos++] = c; in_sp = 0;
+            long blen = (long)strlen(body);
+            long bcap = blen * 2 + 8;
+            char *cbody = malloc(bcap);
+            if(cbody == nil){
+                report = smprint("fail\n%s\n%s\nout of memory", domain, selector);
+                goto dkim_ver_finish;
+            }
+            long opos = 0;
+            if(body_simple){
+                int line_has = 0;
+                long pending_empty = 0;
+                char *bp = body;
+                while(*bp != 0){
+                    char sc = *bp++;
+                    if(sc == '\r')
+                        continue;
+                    if(sc == '\n'){
+                        if(line_has){
+                            for(long k = 0; k < pending_empty; k++){
+                                cbody[opos++] = '\r';
+                                cbody[opos++] = '\n';
+                            }
+                            pending_empty = 0;
+                            cbody[opos++] = '\r';
+                            cbody[opos++] = '\n';
+                            line_has = 0;
+                        } else {
+                            pending_empty++;
+                        }
+                        continue;
                     }
+                    if(!line_has){
+                        for(long k = 0; k < pending_empty; k++){
+                            cbody[opos++] = '\r';
+                            cbody[opos++] = '\n';
+                        }
+                        pending_empty = 0;
+                        line_has = 1;
+                    }
+                    cbody[opos++] = sc;
                 }
-                while(opos > lstart && cbody[opos-1] == ' ') opos--;
-                cbody[opos++] = '\r';
-                cbody[opos++] = '\n';
-                if(eol == nil) break;
-                bp = eol + 1;
+                if(line_has){
+                    cbody[opos++] = '\r';
+                    cbody[opos++] = '\n';
+                }
+            } else {
+                char *bp = body;
+                while(*bp != 0){
+                    char *eol = strchr(bp, '\n');
+                    long lsize = (eol != nil) ? (long)(eol - bp) : (long)strlen(bp);
+                    int in_sp = 0;
+                    long lstart = opos;
+                    for(long i = 0; i < lsize; i++){
+                        char c = bp[i];
+                        if(c == '\r') continue;
+                        if(c == ' ' || c == '\t'){
+                            if(!in_sp){ cbody[opos++] = ' '; in_sp = 1; }
+                        } else {
+                            cbody[opos++] = c; in_sp = 0;
+                        }
+                    }
+                    while(opos > lstart && cbody[opos-1] == ' ') opos--;
+                    cbody[opos++] = '\r';
+                    cbody[opos++] = '\n';
+                    if(eol == nil) break;
+                    bp = eol + 1;
+                }
+                while(opos >= 4 && cbody[opos-4] == '\r' && cbody[opos-3] == '\n' && cbody[opos-2] == '\r' && cbody[opos-1] == '\n'){
+                    opos -= 2;
+                }
+                if(opos == 2 && cbody[0] == '\r' && cbody[1] == '\n')
+                    opos = 0;
             }
-            while(opos >= 4 && cbody[opos-4] == '\r' && cbody[opos-3] == '\n' && cbody[opos-2] == '\r' && cbody[opos-1] == '\n'){
-                opos -= 2;
-            }
-            if(opos == 2 && cbody[0] == '\r' && cbody[1] == '\n')
-                opos = 0;
             cbody[opos] = 0;
 
             sha2_256((uchar*)cbody, opos, b_digest, nil);
@@ -488,26 +1470,52 @@ function DkimVerifyCore(string rfc822, string bodyPath) string {
         dnsbuf[dtot] = 0;
 
         char *pk_b64 = nil;
-        char *p_tag = strstr(dnsbuf, "p=");
-        if(p_tag != nil){
-            p_tag += 2;
-            char *p_end = p_tag;
-            while(*p_end && *p_end != ';' && *p_end != ' ' && *p_end != '\t' && *p_end != '\r' && *p_end != '\n')
-                p_end++;
-            int pklen = p_end - p_tag;
-            pk_b64 = malloc(pklen + 1);
-            memmove(pk_b64, p_tag, pklen);
-            pk_b64[pklen] = 0;
+        int record_found = 0, p_empty = 0;
+        char *rec = strstr(dnsbuf, "v=DKIM1");
+        if(rec != nil){
+            record_found = 1;
+            char *p_tag = nil;
+            for(char *q = rec; q != nil && *q != 0; ){
+                while(*q == ' ' || *q == '\t') q++;
+                if(strncmp(q, "p=", 2) == 0){
+                    p_tag = q + 2;
+                    break;
+                }
+                char *semi = strchr(q, ';');
+                if(semi == nil) break;
+                q = semi + 1;
+            }
+            if(p_tag == nil){
+                p_empty = 1;
+            } else {
+                char *p_end = p_tag;
+                while(*p_end && *p_end != ';' && *p_end != ' ' && *p_end != '\t' &&
+                      *p_end != '\r' && *p_end != '\n')
+                    p_end++;
+                if(p_end == p_tag){
+                    p_empty = 1;
+                } else {
+                    int pklen = p_end - p_tag;
+                    pk_b64 = malloc(pklen + 1);
+                    if(pk_b64 != nil){
+                        memmove(pk_b64, p_tag, pklen);
+                        pk_b64[pklen] = 0;
+                    }
+                }
+            }
         }
 
-        /* Fallback: if not in public DNS, check local keyfile */
-        if(pk_b64 == nil || pk_b64[0] == 0){
-            char localkey[128];
-            snprint(localkey, sizeof localkey, "/tmp/dkim_%s.key", domain);
+        if(record_found && p_empty){
+            report = smprint("fail\n%s\n%s\nrevoked or missing public key", domain, selector);
+            goto dkim_ver_finish;
+        }
+
+        /* Fallback only when no DKIM record was found (offline deployment). */
+        if(!record_found){
+            char localkey[512];
+            char *kd = (c_keydir != nil && c_keydir[0] != 0) ? c_keydir : "/mail/o9mail";
+            snprint(localkey, sizeof localkey, "%s/dkim_%s.key", kd, domain);
             int lfd = open(localkey, OREAD);
-            if(lfd < 0) snprint(localkey, sizeof localkey, "/mail/o9mail/dkim_%s.key", domain);
-            else close(lfd);
-            lfd = open(localkey, OREAD);
             if(lfd >= 0){
                 char lbuf[4096];
                 int ln = read(lfd, lbuf, sizeof(lbuf)-1);
@@ -529,24 +1537,33 @@ function DkimVerifyCore(string rfc822, string bodyPath) string {
                 }
             }
         } else {
+            if(pk_b64 == nil){
+                report = smprint("fail\n%s\n%s\nout of memory", domain, selector);
+                goto dkim_ver_finish;
+            }
             uchar der[2048];
             int dlen = dec64(der, sizeof der, pk_b64, strlen(pk_b64));
             if(dlen > 0){
                 /* SubjectPublicKeyInfo to RSApub */
-                for(int i = 0; i < dlen - 4; i++){
+                for(int i = 0; i + 4 < dlen; i++){
                     if(der[i] == 0x03){
                         int bl = 0;
                         int off = i + 1;
+                        if(off >= dlen)
+                            continue;
                         if(der[off] & 0x80){
                             int nb = der[off] & 0x7F;
                             off++;
-                            for(int j = 0; j < nb; j++) bl = (bl << 8) | der[off++];
+                            if(nb <= 0 || nb > 4 || off + nb > dlen)
+                                continue;
+                            for(int j = 0; j < nb; j++)
+                                bl = (bl << 8) | der[off++];
                         } else {
                             bl = der[off++];
                         }
                         if(off < dlen && der[off] == 0x00){
                             off++; bl--;
-                            if(off + bl <= dlen){
+                            if(bl > 0 && off + bl <= dlen){
                                 pub = asn1toRSApub(der + off, bl);
                                 if(pub != nil) break;
                             }
@@ -563,88 +1580,401 @@ function DkimVerifyCore(string rfc822, string bodyPath) string {
             goto dkim_ver_finish;
         }
 
-        /* 5. Reconstruct canonicalized headers listed in h= */
-        char to_verify[8192];
+        /* 5. Reconstruct canonicalized headers listed in h=.
+         *
+         * RFC 6376 section 5.4.2: when a header name appears more than once
+         * in h=, the instances are consumed from the bottom of the message
+         * header block upward.  Index the fields once and select backwards
+         * so duplicate names hash distinct instances instead of the same one
+         * repeatedly.
+         */
+        long to_verify_cap = (long)strlen(c_msg) + 4096;
+        to_verify = malloc(to_verify_cap);
+        if(to_verify == nil) goto dkim_ver_finish;
         to_verify[0] = 0;
-        char *h_tok = strdup(h_list);
-        char *h_p = h_tok;
-        while(h_p != nil && *h_p != 0){
-            char *next = strchr(h_p, ':');
-            if(next != nil) *next = 0;
-            int nlen = strlen(h_p);
-            char *chp = c_msg;
-            while(chp != nil && *chp != 0){
-                if(cistrncmp(chp, h_p, nlen) == 0 && (chp[nlen] == ':' || chp[nlen] == ' ')){
-                    char *colon = strchr(chp, ':');
-                    if(colon != nil){
-                        char *eol = strstr(colon, "\r\n");
-                        if(eol == nil) eol = strchr(colon, '\n');
-                        char *val = colon + 1;
-                        while(*val == ' ' || *val == '\t') val++;
-                        int vlen = (eol != nil) ? (eol - val) : strlen(val);
 
-                        char *cleanval = malloc(vlen + 1);
-                        int cj = 0, in_sp = 0;
-                        for(int k = 0; k < vlen; k++){
-                            char c = val[k];
-                            if(c == '\r' || c == '\n') continue;
-                            if(c == ' ' || c == '\t'){
-                                if(!in_sp){ cleanval[cj++] = ' '; in_sp = 1; }
-                            } else {
-                                cleanval[cj++] = c; in_sp = 0;
-                            }
-                        }
-                        while(cj > 0 && cleanval[cj-1] == ' ') cj--;
-                        cleanval[cj] = 0;
+        long hb_len = hdr_end - c_msg;
+        char *hblock = malloc(hb_len + 3);
+        if(hblock == nil) goto dkim_ver_finish;
+        memmove(hblock, c_msg, hb_len);
+        if(hdr_end > c_msg && hdr_end[0] == '\r'){
+            hblock[hb_len++] = '\r';
+            hblock[hb_len++] = '\n';
+        } else if(hdr_end > c_msg && hdr_end[0] == '\n'){
+            hblock[hb_len++] = '\n';
+        }
+        hblock[hb_len] = 0;
 
-                        char *chdr = smprint("%s:%s\r\n", h_p, cleanval);
-                        strcat(to_verify, chdr);
-                        free(chdr);
-                        free(cleanval);
-                        break;
-                    }
-                }
-                char *next_line = strstr(chp, "\r\n");
-                if(next_line != nil) chp = next_line + 2;
-                else {
-                    next_line = strchr(chp, '\n');
-                    if(next_line != nil) chp = next_line + 1;
-                    else break;
+        int nfields = 0, fcap = 64;
+        long *fstart = malloc(sizeof(long) * fcap);
+        int *fname = malloc(sizeof(int) * fcap);
+        int *fcolon = malloc(sizeof(int) * fcap);
+        long *fend = malloc(sizeof(long) * fcap);
+        if(fstart == nil || fname == nil || fcolon == nil || fend == nil){
+            if(fstart != nil) free(fstart);
+            if(fname != nil) free(fname);
+            if(fcolon != nil) free(fcolon);
+            if(fend != nil) free(fend);
+            free(hblock);
+            goto dkim_ver_finish;
+        }
+        long ppos = 0;
+        while(ppos < hb_len){
+            if(hblock[ppos] == '\r' || hblock[ppos] == '\n'){
+                ppos++;
+                continue;
+            }
+            long fs = ppos;
+            long le = fs;
+            while(le < hb_len && hblock[le] != '\n') le++;
+            int colon = -1;
+            for(long q = fs; q < le; q++){
+                if(hblock[q] == ':'){ colon = q - fs; break; }
+            }
+            if(colon <= 0){
+                ppos = (le < hb_len) ? le + 1 : le;
+                continue;
+            }
+            long fe = (le < hb_len) ? le + 1 : le;
+            while(fe < hb_len && (hblock[fe] == ' ' || hblock[fe] == '\t')){
+                long cl = fe;
+                while(cl < hb_len && hblock[cl] != '\n') cl++;
+                fe = (cl < hb_len) ? cl + 1 : cl;
+            }
+            if(nfields == fcap){
+                int ncap = fcap * 2;
+                long *ns = malloc(sizeof(long) * ncap);
+                int *nn = malloc(sizeof(int) * ncap);
+                int *nc = malloc(sizeof(int) * ncap);
+                long *ne = malloc(sizeof(long) * ncap);
+                if(ns != nil && nn != nil && nc != nil && ne != nil){
+                    memmove(ns, fstart, sizeof(long) * nfields);
+                    memmove(nn, fname, sizeof(int) * nfields);
+                    memmove(nc, fcolon, sizeof(int) * nfields);
+                    memmove(ne, fend, sizeof(long) * nfields);
+                    free(fstart);
+                    free(fname);
+                    free(fcolon);
+                    free(fend);
+                    fstart = ns;
+                    fname = nn;
+                    fcolon = nc;
+                    fend = ne;
+                    fcap = ncap;
+                } else {
+                    if(ns != nil) free(ns);
+                    if(nn != nil) free(nn);
+                    if(nc != nil) free(nc);
+                    if(ne != nil) free(ne);
+                    free(fstart);
+                    free(fname);
+                    free(fcolon);
+                    free(fend);
+                    free(hblock);
+                    goto dkim_ver_finish;
                 }
             }
-            if(next == nil) break;
-            h_p = next + 1;
+            int nl = colon;
+            while(nl > 0 && (hblock[fs + nl - 1] == ' ' || hblock[fs + nl - 1] == '\t'))
+                nl--;
+            fstart[nfields] = fs;
+            fname[nfields] = nl;
+            fcolon[nfields] = colon;
+            fend[nfields] = fe;
+            nfields++;
+            ppos = fe;
         }
-        free(h_tok);
 
-        /* Reconstruct dkim-signature header up to b= */
-        char dkim_canon_hdr[1024];
-        snprint(dkim_canon_hdr, sizeof dkim_canon_hdr,
-            "dkim-signature:v=1; a=rsa-sha256; c=relaxed/relaxed; d=%s; s=%s; h=%s; bh=%s; b=",
-            domain, selector, h_list, bh_val);
-        strcat(to_verify, dkim_canon_hdr);
+        char *used = calloc(nfields > 0 ? nfields : 1, 1);
+        char *names = strdup(h_list);
+        if(used != nil && names != nil){
+            char *tokp = names;
+            while(tokp != nil && *tokp != 0){
+                char *te = strchr(tokp, ':');
+                if(te != nil) *te = 0;
+                while(*tokp == ' ' || *tokp == '\t') tokp++;
+                int tl = strlen(tokp);
+                while(tl > 0 && (tokp[tl-1] == ' ' || tokp[tl-1] == '\t'))
+                    tokp[--tl] = 0;
+                int idx = -1;
+                if(tl > 0){
+                    for(int q = nfields - 1; q >= 0; q--){
+                        if(used[q]) continue;
+                        if(fname[q] == tl && cistrncmp(hblock + fstart[q], tokp, tl) == 0){
+                            idx = q;
+                            break;
+                        }
+                    }
+                }
+                if(idx >= 0){
+                    used[idx] = 1;
+                    if(hdr_simple){
+                        long rawlen = fend[idx] - fstart[idx];
+                        long al = strlen(to_verify);
+                        if(al + rawlen + 3 < to_verify_cap){
+                            memmove(to_verify + al, hblock + fstart[idx], rawlen);
+                            al += rawlen;
+                            if(rawlen == 0 || hblock[fend[idx]-1] != '\n'){
+                                to_verify[al++] = '\r';
+                                to_verify[al++] = '\n';
+                            }
+                            to_verify[al] = 0;
+                        }
+                    } else {
+                        char lname[256];
+                        int lnn = fname[idx];
+                        if(lnn > (int)sizeof(lname)-1) lnn = sizeof(lname)-1;
+                        for(int q = 0; q < lnn; q++){
+                            char ch = hblock[fstart[idx] + q];
+                            if(ch >= 'A' && ch <= 'Z') ch = ch - 'A' + 'a';
+                            lname[q] = ch;
+                        }
+                        lname[lnn] = 0;
+                        long vs = fstart[idx] + fcolon[idx] + 1;
+                        while(vs < fend[idx] && (hblock[vs] == ' ' || hblock[vs] == '\t'))
+                            vs++;
+                        long ve = fend[idx];
+                        while(ve > vs && (hblock[ve-1] == '\n' || hblock[ve-1] == '\r'))
+                            ve--;
+                        char *cleanval = malloc(ve - vs + 1);
+                        if(cleanval != nil){
+                            int cj = 0, in_sp = 0;
+                            for(long q = vs; q < ve; q++){
+                                char ch = hblock[q];
+                                if(ch == '\r' || ch == '\n') continue;
+                                if(ch == ' ' || ch == '\t'){
+                                    if(!in_sp){ cleanval[cj++] = ' '; in_sp = 1; }
+                                } else {
+                                    cleanval[cj++] = ch; in_sp = 0;
+                                }
+                            }
+                            while(cj > 0 && cleanval[cj-1] == ' ') cj--;
+                            cleanval[cj] = 0;
+                            long al = strlen(to_verify);
+                            if(al + lnn + cj + 4 < to_verify_cap){
+                                memmove(to_verify + al, lname, lnn);
+                                al += lnn;
+                                to_verify[al++] = ':';
+                                memmove(to_verify + al, cleanval, cj);
+                                al += cj;
+                                to_verify[al++] = '\r';
+                                to_verify[al++] = '\n';
+                                to_verify[al] = 0;
+                            }
+                            free(cleanval);
+                        }
+                    }
+                } else if(tl > 0){
+                    /* Oversigned or absent header: hash an empty field. */
+                    char lname[256];
+                    int lnn = tl < (int)sizeof(lname)-1 ? tl : (int)sizeof(lname)-1;
+                    for(int q = 0; q < lnn; q++){
+                        char ch = tokp[q];
+                        if(ch >= 'A' && ch <= 'Z') ch = ch - 'A' + 'a';
+                        lname[q] = ch;
+                    }
+                    lname[lnn] = 0;
+                    long al = strlen(to_verify);
+                    if(al + lnn + 4 < to_verify_cap){
+                        memmove(to_verify + al, lname, lnn);
+                        al += lnn;
+                        to_verify[al++] = ':';
+                        to_verify[al++] = '\r';
+                        to_verify[al++] = '\n';
+                        to_verify[al] = 0;
+                    }
+                }
+                if(te == nil) break;
+                tokp = te + 1;
+            }
+        }
+        if(used != nil) free(used);
+        if(names != nil) free(names);
+        free(fstart);
+        free(fname);
+        free(fcolon);
+        free(fend);
+        free(hblock);
+
+        /* Append the DKIM-Signature header with the b= value treated as an
+         * empty string.  Relaxed canonicalization unfolds and lowercases;
+         * simple preserves the field verbatim apart from the b= value. */
+        {
+            char *sig_end = sig_hdr;
+            for(;;){
+                char *nl = strchr(sig_end, '\n');
+                if(nl == nil){
+                    sig_end = sig_end + strlen(sig_end);
+                    break;
+                }
+                char *next = nl + 1;
+                if(*next != ' ' && *next != '\t'){
+                    sig_end = next;
+                    break;
+                }
+                sig_end = next;
+            }
+            if(hdr_simple){
+                char *bp = nil;
+                for(char *q = sig_hdr; q + 1 < sig_end; q++){
+                    if(q[0] == 'b' && q[1] == '='){
+                        char *pp = q;
+                        while(pp > sig_hdr && (pp[-1] == ' ' || pp[-1] == '\t' ||
+                              pp[-1] == '\r' || pp[-1] == '\n'))
+                            pp--;
+                        if(pp > sig_hdr && pp[-1] == ';'){
+                            bp = q;
+                            break;
+                        }
+                    }
+                }
+                long pre, postlen, total;
+                char *vend;
+                if(bp != nil){
+                    char *vstart = bp + 2;
+                    vend = vstart;
+                    while(vend < sig_end && *vend != ';') vend++;
+                    if(vend >= sig_end){
+                        vend = sig_end;
+                        while(vend > vstart && (vend[-1] == '\n' || vend[-1] == '\r')) vend--;
+                    }
+                    pre = vstart - sig_hdr;
+                    postlen = sig_end - vend;
+                } else {
+                    pre = sig_end - sig_hdr;
+                    vend = sig_end;
+                    postlen = 0;
+                }
+                total = pre + postlen;
+                char *raw = malloc(total + 3);
+                if(raw != nil){
+                    memmove(raw, sig_hdr, pre);
+                    memmove(raw + pre, vend, postlen);
+                    long rl = total;
+                    if(rl == 0 || raw[rl-1] != '\n'){
+                        raw[rl++] = '\r';
+                        raw[rl++] = '\n';
+                    }
+                    raw[rl] = 0;
+                    long al = strlen(to_verify);
+                    if(al + rl + 1 < to_verify_cap){
+                        memmove(to_verify + al, raw, rl);
+                        to_verify[al + rl] = 0;
+                    }
+                    free(raw);
+                }
+            } else {
+                char *vend = sig_end;
+                while(vend > sig_hdr && (vend[-1] == '\n' || vend[-1] == '\r')) vend--;
+                char *colon = memchr(sig_hdr, ':', vend - sig_hdr);
+                if(colon != nil){
+                    char *val = colon + 1;
+                    long vlen = vend - val;
+                    char *can = malloc(vlen * 2 + 64);
+                    if(can != nil){
+                        long cl = 0;
+                        int insp = 0;
+                        long startv = 0;
+                        while(startv < vlen && (val[startv] == ' ' || val[startv] == '\t')) startv++;
+                        for(long k = startv; k < vlen; k++){
+                            char ch = val[k];
+                            if(ch == '\r')
+                                continue;
+                            if(ch == '\n'){
+                                while(k + 1 < vlen && (val[k+1] == ' ' || val[k+1] == '\t')) k++;
+                                if(!insp){ can[cl++] = ' '; insp = 1; }
+                                continue;
+                            }
+                            if(ch == ' ' || ch == '\t'){
+                                if(!insp){ can[cl++] = ' '; insp = 1; }
+                            } else {
+                                can[cl++] = ch; insp = 0;
+                            }
+                        }
+                        while(cl > 0 && can[cl-1] == ' ') cl--;
+                        can[cl] = 0;
+
+                        char *b = can;
+                        for(;;){
+                            while(*b == ' ' || *b == '\t') b++;
+                            if(strncmp(b, "b=", 2) == 0){ b += 2; break; }
+                            char *semi = strchr(b, ';');
+                            if(semi == nil){ b = nil; break; }
+                            b = semi + 1;
+                        }
+                        if(b != nil){
+                            char *bsemi = strchr(b, ';');
+                            if(bsemi != nil)
+                                memmove(b, bsemi, strlen(bsemi) + 1);
+                            else
+                                *b = 0;
+                        }
+
+                        long need = 15 + strlen(can) + 2 + 1;
+                        if(strlen(to_verify) + need < to_verify_cap){
+                            strcat(to_verify, "dkim-signature:");
+                            strcat(to_verify, can);
+                            strcat(to_verify, "\r\n");
+                        }
+                        free(can);
+                    }
+                }
+            }
+        }
 
         uchar v_digest[SHA2_256dlen];
         sha2_256((uchar*)to_verify, strlen(to_verify), v_digest, nil);
 
         /* 6. Verify RSA PKCS #1 v1.5 Signature */
-        uchar sigbytes[1024];
         int k = (mpsignif(pub->n) + 7) / 8;
-        int slen = dec64(sigbytes, sizeof sigbytes, b64sig, strlen(b64sig));
-        if(slen <= 0){
+        if(k < 128 || k > 512){
+            report = smprint("fail\n%s\n%s\nunsupported RSA key size", domain, selector);
+            goto dkim_ver_finish;
+        }
+        int sigcap = k * 2 + 16;
+        uchar *sigbytes = malloc(sigcap);
+        uchar *plainbytes = calloc(1, k);
+        uchar *want = calloc(1, k);
+        if(sigbytes == nil || plainbytes == nil || want == nil){
+            if(sigbytes != nil) free(sigbytes);
+            if(plainbytes != nil) free(plainbytes);
+            if(want != nil) free(want);
+            report = smprint("fail\n%s\n%s\nout of memory", domain, selector);
+            goto dkim_ver_finish;
+        }
+        int slen = dec64(sigbytes, sigcap, b64sig, strlen(b64sig));
+        if(slen <= 0 || slen > k){
+            free(sigbytes);
+            free(plainbytes);
+            free(want);
             report = smprint("fail\n%s\n%s\nbad base64 signature", domain, selector);
             goto dkim_ver_finish;
         }
 
         mpint *sig_in = betomp(sigbytes, slen, nil);
-        mpint *plain = rsaencrypt(pub, sig_in, nil);
-        uchar plainbytes[512] = {0};
+        mpint *plain = (sig_in != nil) ? rsaencrypt(pub, sig_in, nil) : nil;
+        if(plain == nil){
+            if(sig_in != nil) mpfree(sig_in);
+            free(sigbytes);
+            free(plainbytes);
+            free(want);
+            report = smprint("fail\n%s\n%s\nRSA verification failed", domain, selector);
+            goto dkim_ver_finish;
+        }
         int plen = (mpsignif(plain) + 7) / 8;
+        int padlen = k - 3 - sizeof(sha256_prefix) - sizeof(v_digest);
+        if(plen > k || padlen <= 0){
+            mpfree(sig_in);
+            mpfree(plain);
+            free(sigbytes);
+            free(plainbytes);
+            free(want);
+            report = smprint("fail\n%s\n%s\nbad signature length", domain, selector);
+            goto dkim_ver_finish;
+        }
         mptobe(plain, plainbytes + k - plen, plen, nil);
 
-        uchar want[512] = {0};
         want[0] = 0x00; want[1] = 0x01;
-        int padlen = k - 3 - sizeof(sha256_prefix) - sizeof(v_digest);
         memset(want + 2, 0xFF, padlen);
         want[2 + padlen] = 0x00;
         memmove(want + 2 + padlen + 1, sha256_prefix, sizeof(sha256_prefix));
@@ -653,6 +1983,9 @@ function DkimVerifyCore(string rfc822, string bodyPath) string {
         int ok = (memcmp(want, plainbytes, k) == 0);
         mpfree(sig_in);
         mpfree(plain);
+        free(sigbytes);
+        free(plainbytes);
+        free(want);
 
         if(ok){
             report = smprint("pass\n%s\n%s\nsignature verified", domain, selector);
@@ -664,6 +1997,8 @@ function DkimVerifyCore(string rfc822, string bodyPath) string {
         if(pub != nil) rsapubfree(pub);
         if(c_msg != nil) free(c_msg);
         if(c_bodypath != nil) free(c_bodypath);
+        if(c_keydir != nil) free(c_keydir);
+        if(to_verify != nil) free(to_verify);
         if(report != nil){
             out = o9_string_from_c(report);
             free(report);
@@ -672,160 +2007,893 @@ function DkimVerifyCore(string rfc822, string bodyPath) string {
     return out;
 }
 
-function DkimVerifyMessage(string rfc822) string {
-    Task<string> t = spawn DkimVerifyCore(rfc822, "");
+function DkimVerifyMessage(string rfc822, string keyDir) string {
+    // Verify through a spool file so a large message is hashed in chunks
+    // instead of being copied wholesale into the verification task.  The
+    // header head stays bounded; the body is read from the file.
+    string path = cat("/tmp/o9dkim-verify-", salt());
+    Task<int64> w = spawn DkimSpoolRaw(path, rfc822);
+    int64 ok = w.await();
+    if(ok != 0) {
+        Task<string> t = spawn DkimVerifyCore(rfc822, "", keyDir);
+        return t.await();
+    }
+    String s = new String(rfc822);
+    int64 n = s.length();
+    if(n > 65536) {
+        n = 65536;
+    }
+    string head = s.slice(0, n);
+    Task<string> t = spawn DkimVerifyCore(head, path, keyDir);
+    string out = t.await();
+    Task<int64> rm = spawn DkimSpoolRemoveRaw(path);
+    rm.await();
+    return out;
+}
+
+function DkimVerifyFile(string rfc822, string bodyPath, string keyDir) string {
+    Task<string> t = spawn DkimVerifyCore(rfc822, bodyPath, keyDir);
     return t.await();
 }
 
-function DkimVerifyFile(string rfc822, string bodyPath) string {
-    Task<string> t = spawn DkimVerifyCore(rfc822, bodyPath);
-    return t.await();
-}
-
-function SpfVerifyClient(string clientIp, string senderDomain) string {
+function SpfFetchRecordRaw(string domain) string {
     string out;
     c {
-        char *cip = o9_string_cstr(clientIp);
-        char *dom = o9_string_cstr(senderDomain);
-        char *res = "none";
-
+        char *d = o9_string_cstr(domain);
         out = nil;
-        if(cip == nil || dom == nil || cip[0] == 0 || dom[0] == 0)
-            goto spf_finish;
-
-        /* Always pass local loopback ONLY for local domain */
-        if(strcmp(cip, "127.0.0.1") == 0 || strcmp(cip, "::1") == 0){
-            char locbuf[256];
-            locbuf[0] = 0;
-            int sfd = open("/dev/sysname", OREAD);
-            if(sfd >= 0){
-                int sn = read(sfd, locbuf, sizeof(locbuf)-1);
-                close(sfd);
-                if(sn > 0){
-                    while(sn > 0 && (locbuf[sn-1] == '\n' || locbuf[sn-1] == ' ' || locbuf[sn-1] == '\r'))
-                        sn--;
-                    locbuf[sn] = 0;
+        if(d != nil && d[0] != 0){
+            char qname[300], marker[300];
+            snprint(qname, sizeof qname, "%s txt", d);
+            int fd = open("/net/dns", ORDWR);
+            char buf[8192];
+            int n = 0;
+            if(fd >= 0){
+                seek(fd, 0, 0);
+                write(fd, qname, strlen(qname));
+                seek(fd, 0, 0);
+                for(;;){
+                    int r = read(fd, buf + n, sizeof(buf) - 1 - n);
+                    if(r <= 0) break;
+                    n += r;
+                    if(n >= (int)sizeof(buf) - 1) break;
+                }
+                close(fd);
+            }
+            buf[n] = 0;
+            char *spf = strstr(buf, "v=spf1");
+            if(spf != nil){
+                snprint(marker, sizeof marker, "%s txt", d);
+                char *rec_end = strstr(spf, marker);
+                if(rec_end == nil)
+                    rec_end = buf + n;
+                while(rec_end > spf && (rec_end[-1] == ' ' || rec_end[-1] == '\t' ||
+                      rec_end[-1] == '\r' || rec_end[-1] == '\n' || rec_end[-1] == '"'))
+                    rec_end--;
+                int len = rec_end - spf;
+                char *rec = malloc(len + 1);
+                if(rec != nil){
+                    memmove(rec, spf, len);
+                    rec[len] = 0;
+                    out = o9_string_from_c(rec);
+                    free(rec);
                 }
             }
-            if(locbuf[0] == 0){
-                sfd = open("/net/ndb", OREAD);
-                if(sfd >= 0){
-                    char ndb_data[4096];
-                    int sn = read(sfd, ndb_data, sizeof(ndb_data)-1);
-                    close(sfd);
-                    if(sn > 0){
-                        ndb_data[sn] = 0;
-                        char *dp = strstr(ndb_data, "dom=");
-                        if(dp != nil){
-                            dp += 4;
-                            char *dend = dp;
-                            while(*dend && *dend != ' ' && *dend != '\t' && *dend != '\n' && *dend != '\r')
-                                dend++;
-                            int dlen = dend - dp;
-                            if(dlen > 0 && dlen < sizeof(locbuf)){
-                                memmove(locbuf, dp, dlen);
-                                locbuf[dlen] = 0;
-                            }
-                        }
+            free(d);
+        }
+    }
+    return out;
+}
+
+/* Return the first value for <name> <type> from the DNS resolver, or nil.
+ * Types are the 9front resolver names: ip (A), ipv6 (AAAA), mx, txt, ptr.
+ * Used by the live SPF tests to discover an address to test against. */
+function SpfDnsFirstRaw(string name, string type) string {
+    string out;
+    c {
+        char *n = o9_string_cstr(name);
+        char *t = o9_string_cstr(type);
+        char q[400], marker[400], buf[8192];
+        int fd, tot = 0, nn;
+        out = nil;
+        if(n != nil && t != nil && n[0] != 0 && t[0] != 0){
+            snprint(q, sizeof q, "%s %s", n, t);
+            buf[0] = 0;
+            fd = open("/net/dns", ORDWR);
+            if(fd >= 0){
+                seek(fd, 0, 0);
+                if(write(fd, q, strlen(q)) >= 0){
+                    seek(fd, 0, 0);
+                    while(tot < (int)sizeof(buf) - 1){
+                        nn = read(fd, buf + tot, sizeof(buf) - 1 - tot);
+                        if(nn <= 0) break;
+                        tot += nn;
                     }
                 }
+                close(fd);
             }
-            if(cistrcmp(dom, "localhost") == 0 || (locbuf[0] != 0 && (cistrcmp(dom, locbuf) == 0 || (strlen(dom) > strlen(locbuf) && cistrcmp(dom + strlen(dom) - strlen(locbuf), locbuf) == 0)))){
-                res = "pass";
-                goto spf_finish;
+            buf[tot] = 0;
+            snprint(marker, sizeof marker, "%s %s\t", n, t);
+            char *p = strstr(buf, marker);
+            if(p != nil){
+                p += strlen(marker);
+                char *e = strstr(p, marker);
+                int l = e ? (int)(e - p) : (int)strlen(p);
+                char *v = malloc(l + 1);
+                if(v != nil){
+                    memmove(v, p, l);
+                    v[l] = 0;
+                    out = o9_string_from_c(v);
+                    free(v);
+                }
             }
         }
+        if(n != nil) free(n);
+        if(t != nil) free(t);
+    }
+    return out;
+}
 
-        /* Query /net/dns for <senderDomain> txt */
-        char qname[256];
-        snprint(qname, sizeof qname, "%s txt", dom);
-        int dfd = open("/net/dns", ORDWR);
-        char dnsbuf[8192];
-        int dtot = 0;
-        if(dfd >= 0){
-            seek(dfd, 0, 0);
-            write(dfd, qname, strlen(qname));
-            seek(dfd, 0, 0);
-            int dn;
-            while(dtot < sizeof(dnsbuf) - 1){
-                dn = read(dfd, dnsbuf + dtot, sizeof(dnsbuf) - 1 - dtot);
-                if(dn <= 0) break;
-                dtot += dn;
+function SpfEvalRecordRaw(string clientIp, string domain, string record) string {
+    string out;
+    c {
+        /* Parse an IPv6 literal (with :: compression and an optional
+         * dotted-quad tail) into 16 bytes.  okvar is set to 1/0. */
+        #define O9_SPF_PARSE6(src, dst, okvar) do { \
+            char *sp_s_ = (src); \
+            uchar *sp_d_ = (dst); \
+            int sp_i_ = 0, sp_dbl_ = -1, sp_ok_ = 1; \
+            memset(sp_d_, 0, 16); \
+            if(sp_s_[0] == ':'){ \
+                if(sp_s_[1] != ':') sp_ok_ = 0; \
+                else { sp_dbl_ = 0; sp_s_ += 2; } \
+            } \
+            while(sp_ok_ && *sp_s_ != 0){ \
+                char *sp_e_ = sp_s_; \
+                int sp_glen_, sp_q_, sp_v_; \
+                while(*sp_e_ != 0 && *sp_e_ != ':') sp_e_++; \
+                sp_glen_ = sp_e_ - sp_s_; \
+                if(sp_glen_ <= 0){ sp_ok_ = 0; break; } \
+                if(memchr(sp_s_, '.', sp_glen_) != nil){ \
+                    int sp_oc_ = 0; \
+                    char *sp_p_ = sp_s_; \
+                    while(sp_oc_ < 4){ \
+                        int sp_val_ = 0, sp_nd_ = 0; \
+                        while(sp_p_ < sp_e_ && *sp_p_ >= '0' && *sp_p_ <= '9'){ \
+                            sp_val_ = sp_val_ * 10 + (*sp_p_ - '0'); sp_p_++; sp_nd_++; \
+                        } \
+                        if(sp_nd_ == 0 || sp_nd_ > 3 || sp_val_ > 255){ sp_ok_ = 0; break; } \
+                        if(sp_i_ + 4 > 16){ sp_ok_ = 0; break; } \
+                        sp_d_[sp_i_++] = sp_val_; \
+                        sp_oc_++; \
+                        if(sp_oc_ < 4){ \
+                            if(sp_p_ >= sp_e_ || *sp_p_ != '.'){ sp_ok_ = 0; break; } \
+                            sp_p_++; \
+                        } \
+                    } \
+                    if(!sp_ok_) break; \
+                    if(sp_p_ != sp_e_ || *sp_e_ != 0){ sp_ok_ = 0; break; } \
+                    sp_s_ = sp_e_; \
+                    break; \
+                } \
+                sp_v_ = 0; \
+                for(sp_q_ = 0; sp_q_ < sp_glen_; sp_q_++){ \
+                    int sp_h_ = -1; \
+                    char sp_c_ = sp_s_[sp_q_]; \
+                    if(sp_c_ >= '0' && sp_c_ <= '9') sp_h_ = sp_c_ - '0'; \
+                    else if(sp_c_ >= 'a' && sp_c_ <= 'f') sp_h_ = sp_c_ - 'a' + 10; \
+                    else if(sp_c_ >= 'A' && sp_c_ <= 'F') sp_h_ = sp_c_ - 'A' + 10; \
+                    if(sp_h_ < 0 || sp_glen_ > 4){ sp_ok_ = 0; break; } \
+                    sp_v_ = (sp_v_ << 4) | sp_h_; \
+                } \
+                if(!sp_ok_) break; \
+                if(sp_i_ + 2 > 16){ sp_ok_ = 0; break; } \
+                sp_d_[sp_i_++] = (sp_v_ >> 8) & 0xff; \
+                sp_d_[sp_i_++] = sp_v_ & 0xff; \
+                sp_s_ = sp_e_; \
+                if(*sp_s_ == 0) break; \
+                sp_s_++; \
+                if(*sp_s_ == 0){ sp_ok_ = 0; break; } \
+                if(*sp_s_ == ':'){ \
+                    if(sp_dbl_ >= 0){ sp_ok_ = 0; break; } \
+                    sp_dbl_ = sp_i_; \
+                    sp_s_++; \
+                    if(*sp_s_ == 0) break; \
+                } \
+            } \
+            if(sp_ok_ && sp_dbl_ >= 0){ \
+                int sp_tail_ = 16 - sp_i_; \
+                if(sp_tail_ < 0) sp_ok_ = 0; \
+                else { \
+                    memmove(sp_d_ + sp_dbl_ + sp_tail_, sp_d_ + sp_dbl_, sp_i_ - sp_dbl_); \
+                    memset(sp_d_ + sp_dbl_, 0, sp_tail_); \
+                    sp_i_ = 16; \
+                } \
+            } \
+            (okvar) = (sp_ok_ && sp_i_ == 16); \
+        } while(0)
+
+        #define O9_SPF_DNS(name, type, buf, cap) do { \
+            char sp_q_[400]; \
+            int sp_fd_, sp_n_, sp_tot_ = 0; \
+            snprint(sp_q_, sizeof sp_q_, "%s %s", (name), (type)); \
+            (buf)[0] = 0; \
+            sp_fd_ = open("/net/dns", ORDWR); \
+            if(sp_fd_ >= 0){ \
+                seek(sp_fd_, 0, 0); \
+                if(write(sp_fd_, sp_q_, strlen(sp_q_)) >= 0){ \
+                    seek(sp_fd_, 0, 0); \
+                    while(sp_tot_ < (int)(cap) - 1){ \
+                        sp_n_ = read(sp_fd_, (buf) + sp_tot_, (cap) - 1 - sp_tot_); \
+                        if(sp_n_ <= 0) break; \
+                        sp_tot_ += sp_n_; \
+                    } \
+                } \
+                close(sp_fd_); \
+            } \
+            (buf)[sp_tot_] = 0; \
+        } while(0)
+
+        /* Compare a dotted-quad against the IPv4 client using prefix bits. */
+        #define O9_SPF_V4(valstr, prefix, outmatch) do { \
+            char *vp_ = (valstr); \
+            ulong nm_ = 0; \
+            int oc_ = 0, okv_ = 1; \
+            while(oc_ < 4){ \
+                int nv_ = 0, nd_ = 0; \
+                while(*vp_ >= '0' && *vp_ <= '9'){ nv_ = nv_ * 10 + (*vp_ - '0'); vp_++; nd_++; } \
+                if(nd_ == 0 || nd_ > 3 || nv_ > 255){ okv_ = 0; break; } \
+                nm_ = (nm_ << 8) | (ulong)nv_; \
+                oc_++; \
+                if(oc_ < 4){ if(*vp_ != '.'){ okv_ = 0; break; } vp_++; } \
+            } \
+            if(okv_ && *vp_ != 0) okv_ = 0; \
+            (outmatch) = 0; \
+            if(okv_){ \
+                ulong mk_ = ((prefix) == 0) ? 0 : (~0UL << (32 - (prefix))); \
+                if((c_num & mk_) == (nm_ & mk_)) (outmatch) = 1; \
+            } \
+        } while(0)
+
+        /* Compare an IPv6 literal against the client using prefix bits. */
+        #define O9_SPF_V6(valstr, prefix, outmatch) do { \
+            uchar r6_[16]; \
+            int ok6_; \
+            O9_SPF_PARSE6((valstr), r6_, ok6_); \
+            (outmatch) = 0; \
+            if(ok6_){ \
+                int mf_ = (prefix) / 8, mr_ = (prefix) % 8, mm_ = 1; \
+                if(memcmp(c6, r6_, mf_) != 0) mm_ = 0; \
+                if(mm_ && mr_){ \
+                    uchar mk_ = (uchar)(0xff << (8 - mr_)); \
+                    if(((c6[mf_] ^ r6_[mf_]) & mk_) != 0) mm_ = 0; \
+                } \
+                if(mm_) (outmatch) = 1; \
+            } \
+        } while(0)
+
+        /* Strict CIDR length parser: digits only.  A malformed length must
+         * not decay to /0 and match every address. */
+        #define O9_SPF_PREFIX(pvar, max, outpfx, okvar) do { \
+            char *pp_ = (pvar); \
+            int nd_ = 0; \
+            (outpfx) = 0; \
+            while(*pp_ >= '0' && *pp_ <= '9'){ \
+                (outpfx) = (outpfx) * 10 + (*pp_ - '0'); \
+                pp_++; nd_++; \
+            } \
+            if(nd_ == 0 || (*pp_ != 0 && *pp_ != '/' && *pp_ != ' ' && *pp_ != '\t')) \
+                (okvar) = 0; \
+            else { \
+                (okvar) = 1; \
+                if((outpfx) > (max)) (outpfx) = (max); \
+            } \
+            (pvar) = pp_; \
+        } while(0)
+
+        char *cip = o9_string_cstr(clientIp);
+        char *dom = o9_string_cstr(domain);
+        char *rec = o9_string_cstr(record);
+        char *redir = nil;
+        uchar c6[16];
+        ulong c_num = 0;
+        int fam6 = 0;
+        int lookups = 0;
+
+        out = nil;
+        if(cip == nil || rec == nil || cip[0] == 0 || rec[0] == 0)
+            goto spf_eval_finish;
+
+        /* Parse the client address once.  IPv4 clients are represented as
+         * ::ffff:a.b.c.d so both families share c6. */
+        memset(c6, 0, sizeof c6);
+        if(strchr(cip, ':') != nil){
+            char tmp[128];
+            int ok6;
+            snprint(tmp, sizeof tmp, "%s", cip);
+            char *zone = strchr(tmp, '%');
+            if(zone != nil) *zone = 0;
+            O9_SPF_PARSE6(tmp, c6, ok6);
+            if(!ok6) goto spf_badip;
+            fam6 = 1;
+            /* RFC 7208 section 5.6: an IPv4-mapped IPv6 client is
+             * evaluated as IPv4, so ip4: and A lookups still apply. */
+            {
+                int zi;
+                for(zi = 0; zi < 10; zi++)
+                    if(c6[zi] != 0) break;
+                if(zi == 10 && c6[10] == 0xff && c6[11] == 0xff){
+                    fam6 = 0;
+                    c_num = ((ulong)c6[12] << 24) | ((ulong)c6[13] << 16) |
+                            ((ulong)c6[14] << 8) | (ulong)c6[15];
+                }
             }
-            close(dfd);
+        } else {
+            char *p = cip;
+            int oc = 0;
+            ulong v = 0;
+            while(oc < 4){
+                int val = 0, nd = 0;
+                while(*p >= '0' && *p <= '9'){ val = val*10 + (*p-'0'); p++; nd++; }
+                if(nd == 0 || nd > 3 || val > 255) goto spf_badip;
+                v = (v << 8) | (ulong)val;
+                oc++;
+                if(oc < 4){ if(*p != '.') goto spf_badip; p++; }
+            }
+            if(*p != 0) goto spf_badip;
+            c_num = v;
+            c6[10] = 0xff;
+            c6[11] = 0xff;
+            c6[12] = (c_num >> 24) & 0xff;
+            c6[13] = (c_num >> 16) & 0xff;
+            c6[14] = (c_num >> 8) & 0xff;
+            c6[15] = c_num & 0xff;
         }
-        dnsbuf[dtot] = 0;
 
-        char *spf_p = strstr(dnsbuf, "v=spf1");
-        if(spf_p == nil){
-            res = "none";
-            goto spf_finish;
-        }
-
-        /* Parse IPv4 client */
-        char *p = cip;
-        int a = atoi(p); p = strchr(p, '.');
-        int b = p ? atoi(p+1) : 0; p = p ? strchr(p+1, '.') : nil;
-        int c = p ? atoi(p+1) : 0; p = p ? strchr(p+1, '.') : nil;
-        int d = p ? atoi(p+1) : 0;
-        ulong c_num = (((ulong)(a&0xFF))<<24) | (((ulong)(b&0xFF))<<16) | (((ulong)(c&0xFF))<<8) | ((ulong)(d&0xFF));
-
-        /* Scan SPF mechanisms */
-        char *tok = spf_p;
-        res = "neutral";
+        char *tok = rec;
         while(tok != nil && *tok != 0){
             while(*tok == ' ' || *tok == '\t') tok++;
-            if(strncmp(tok, "ip4:", 4) == 0){
+            if(*tok == 0) break;
+            char q = '+';
+            char qres[16] = "pass";
+            if(*tok == '+' || *tok == '-' || *tok == '~' || *tok == '?'){
+                q = *tok++;
+                if(q == '-') snprint(qres, sizeof qres, "fail");
+                else if(q == '~') snprint(qres, sizeof qres, "softfail");
+                else if(q == '?') snprint(qres, sizeof qres, "neutral");
+            }
+            if(cistrncmp(tok, "v=spf1", 6) == 0){
+                while(*tok && *tok != ' ' && *tok != '\t') tok++;
+                continue;
+            }
+            if(cistrncmp(tok, "ip4:", 4) == 0){
                 tok += 4;
                 char cidr[64];
                 int ci = 0;
-                while(*tok && *tok != ' ' && *tok != '\t' && *tok != '\r' && *tok != '\n' && ci < sizeof(cidr)-1)
+                while(*tok && *tok != ' ' && *tok != '\t' && *tok != '\r' &&
+                      *tok != '\n' && ci < (int)sizeof(cidr)-1)
                     cidr[ci++] = *tok++;
                 cidr[ci] = 0;
-
                 int prefix = 32;
+                int hit = 0;
                 char *slash = strchr(cidr, '/');
                 if(slash != nil){
+                    char *pp = slash + 1;
+                    int pok;
                     *slash = 0;
-                    prefix = atoi(slash + 1);
-                    if(prefix < 0) prefix = 0;
-                    if(prefix > 32) prefix = 32;
+                    O9_SPF_PREFIX(pp, 32, prefix, pok);
+                    if(!pok){
+                        char *res = smprint("result\npermerror");
+                        if(res != nil){ out = o9_string_from_c(res); free(res); }
+                        goto spf_eval_finish;
+                    }
                 }
-                char *np = cidr;
-                int na = atoi(np); np = strchr(np, '.');
-                int nb = np ? atoi(np+1) : 0; np = np ? strchr(np+1, '.') : nil;
-                int nc = np ? atoi(np+1) : 0; np = np ? strchr(np+1, '.') : nil;
-                int nd = np ? atoi(np+1) : 0;
-                ulong n_num = (((ulong)(na&0xFF))<<24) | (((ulong)(nb&0xFF))<<16) | (((ulong)(nc&0xFF))<<8) | ((ulong)(nd&0xFF));
-
-                ulong mask = (prefix == 0) ? 0 : (~0UL << (32 - prefix));
-                if((c_num & mask) == (n_num & mask)){
-                    res = "pass";
-                    goto spf_finish;
+                if(!fam6)
+                    O9_SPF_V4(cidr, prefix, hit);
+                if(hit){
+                    char *res = smprint("result\n%s", qres);
+                    if(res != nil){ out = o9_string_from_c(res); free(res); }
+                    goto spf_eval_finish;
                 }
-            } else if(strncmp(tok, "-all", 4) == 0){
-                res = "fail";
+                continue;
+            }
+            if(cistrncmp(tok, "ip6:", 4) == 0){
                 tok += 4;
-            } else if(strncmp(tok, "~all", 4) == 0){
-                res = "softfail";
-                tok += 4;
-            } else if(strncmp(tok, "+all", 4) == 0){
-                res = "pass";
-                tok += 4;
-            } else if(strncmp(tok, "?all", 4) == 0){
-                res = "neutral";
-                tok += 4;
-            } else {
-                while(*tok && *tok != ' ' && *tok != '\t' && *tok != '\r' && *tok != '\n') tok++;
+                char net[128];
+                int ni = 0;
+                int prefix = 128;
+                while(*tok && *tok != ' ' && *tok != '\t' && *tok != '/' &&
+                      ni < (int)sizeof(net)-1)
+                    net[ni++] = *tok++;
+                net[ni] = 0;
+                if(*tok == '/'){
+                    int pok;
+                    tok++;
+                    O9_SPF_PREFIX(tok, 128, prefix, pok);
+                    if(!pok){
+                        char *res = smprint("result\npermerror");
+                        if(res != nil){ out = o9_string_from_c(res); free(res); }
+                        goto spf_eval_finish;
+                    }
+                }
+                while(*tok && *tok != ' ' && *tok != '\t') tok++;
+                int hit = 0;
+                O9_SPF_V6(net, prefix, hit);
+                if(hit){
+                    char *res = smprint("result\n%s", qres);
+                    if(res != nil){ out = o9_string_from_c(res); free(res); }
+                    goto spf_eval_finish;
+                }
+                continue;
+            }
+            if(cistrncmp(tok, "a", 1) == 0 &&
+               (tok[1] == 0 || tok[1] == ':' || tok[1] == '/' ||
+                tok[1] == ' ' || tok[1] == '\t')){
+                tok++;
+                char qdom[256];
+                snprint(qdom, sizeof qdom, "%s", (dom != nil) ? dom : "");
+                int prefix = fam6 ? 128 : 32;
+                if(*tok == ':'){
+                    tok++;
+                    int di = 0;
+                    while(*tok && *tok != '/' && *tok != ' ' && *tok != '\t' &&
+                          di < (int)sizeof(qdom)-1)
+                        qdom[di++] = *tok++;
+                    qdom[di] = 0;
+                }
+                if(*tok == '/'){
+                    int pok;
+                    tok++;
+                    O9_SPF_PREFIX(tok, fam6 ? 128 : 32, prefix, pok);
+                    if(!pok){
+                        char *res = smprint("result\npermerror");
+                        if(res != nil){ out = o9_string_from_c(res); free(res); }
+                        goto spf_eval_finish;
+                    }
+                    while(*tok && *tok != ' ' && *tok != '\t') tok++;
+                }
+                char dnsbuf[8192], marker[300], val[128];
+                if(++lookups > 10){
+                    char *res = smprint("result\npermerror");
+                    if(res != nil){ out = o9_string_from_c(res); free(res); }
+                    goto spf_eval_finish;
+                }
+                O9_SPF_DNS(qdom, fam6 ? "ipv6" : "ip", dnsbuf, sizeof dnsbuf);
+                snprint(marker, sizeof marker, "%s %s\t", qdom, fam6 ? "ipv6" : "ip");
+                char *rp = strstr(dnsbuf, marker);
+                while(rp != nil){
+                    rp += strlen(marker);
+                    char *re = strstr(rp, marker);
+                    int vl = re ? (int)(re - rp) : (int)strlen(rp);
+                    if(vl > 0 && vl < (int)sizeof(val)){
+                        memmove(val, rp, vl);
+                        val[vl] = 0;
+                        int hit = 0;
+                        if(fam6)
+                            O9_SPF_V6(val, prefix, hit);
+                        else
+                            O9_SPF_V4(val, prefix, hit);
+                        if(hit){
+                            char *res = smprint("result\n%s", qres);
+                            if(res != nil){ out = o9_string_from_c(res); free(res); }
+                            goto spf_eval_finish;
+                        }
+                    }
+                    if(re == nil) break;
+                    rp = re;
+                }
+                continue;
+            }
+            if(cistrncmp(tok, "mx", 2) == 0 &&
+               (tok[2] == 0 || tok[2] == ':' || tok[2] == '/' ||
+                tok[2] == ' ' || tok[2] == '\t')){
+                tok += 2;
+                char qdom[256];
+                snprint(qdom, sizeof qdom, "%s", (dom != nil) ? dom : "");
+                int prefix = fam6 ? 128 : 32;
+                if(*tok == ':'){
+                    tok++;
+                    int di = 0;
+                    while(*tok && *tok != '/' && *tok != ' ' && *tok != '\t' &&
+                          di < (int)sizeof(qdom)-1)
+                        qdom[di++] = *tok++;
+                    qdom[di] = 0;
+                }
+                if(*tok == '/'){
+                    int pok;
+                    tok++;
+                    O9_SPF_PREFIX(tok, fam6 ? 128 : 32, prefix, pok);
+                    if(!pok){
+                        char *res = smprint("result\npermerror");
+                        if(res != nil){ out = o9_string_from_c(res); free(res); }
+                        goto spf_eval_finish;
+                    }
+                    while(*tok && *tok != ' ' && *tok != '\t') tok++;
+                }
+                char dns1[8192], dns2[8192], marker[300], val[512], av[128];
+                int mxhosts = 0;
+                if(++lookups > 10){
+                    char *res = smprint("result\npermerror");
+                    if(res != nil){ out = o9_string_from_c(res); free(res); }
+                    goto spf_eval_finish;
+                }
+                O9_SPF_DNS(qdom, "mx", dns1, sizeof dns1);
+                snprint(marker, sizeof marker, "%s mx\t", qdom);
+                char *rp = strstr(dns1, marker);
+                while(rp != nil){
+                    rp += strlen(marker);
+                    char *re = strstr(rp, marker);
+                    int vl = re ? (int)(re - rp) : (int)strlen(rp);
+                    if(vl > 0 && vl < (int)sizeof(val)){
+                        memmove(val, rp, vl);
+                        val[vl] = 0;
+                        char *host = val;
+                        while(*host == ' ' || *host == '\t') host++;
+                        while(*host && *host != ' ' && *host != '\t') host++;
+                        while(*host == ' ' || *host == '\t') host++;
+                        if(*host && mxhosts < 10){
+                            char m2[300];
+                            mxhosts++;
+                            if(++lookups > 10){
+                    char *res = smprint("result\npermerror");
+                    if(res != nil){ out = o9_string_from_c(res); free(res); }
+                    goto spf_eval_finish;
+                            }
+                            snprint(m2, sizeof m2, "%s %s\t", host, fam6 ? "ipv6" : "ip");
+                            O9_SPF_DNS(host, fam6 ? "ipv6" : "ip", dns2, sizeof dns2);
+                            char *ap = strstr(dns2, m2);
+                            while(ap != nil){
+                                ap += strlen(m2);
+                                char *ae = strstr(ap, m2);
+                                int al = ae ? (int)(ae - ap) : (int)strlen(ap);
+                                if(al > 0 && al < (int)sizeof(av)){
+                                    memmove(av, ap, al);
+                                    av[al] = 0;
+                                    int hit = 0;
+                                    if(fam6)
+                                        O9_SPF_V6(av, prefix, hit);
+                                    else
+                                        O9_SPF_V4(av, prefix, hit);
+                                    if(hit){
+                                        char *res = smprint("result\n%s", qres);
+                                        if(res != nil){ out = o9_string_from_c(res); free(res); }
+                                        goto spf_eval_finish;
+                                    }
+                                }
+                                if(ae == nil) break;
+                                ap = ae;
+                            }
+                        }
+                    }
+                    if(re == nil) break;
+                    rp = re;
+                }
+                continue;
+            }
+            if(cistrncmp(tok, "exists:", 7) == 0){
+                tok += 7;
+                char exdom[256];
+                int ei = 0;
+                while(*tok && *tok != ' ' && *tok != '\t' && ei < (int)sizeof(exdom)-1)
+                    exdom[ei++] = *tok++;
+                exdom[ei] = 0;
+                if(ei > 0){
+                    char dnsbuf[4096], marker[300];
+                    if(++lookups > 10){
+                    char *res = smprint("result\npermerror");
+                    if(res != nil){ out = o9_string_from_c(res); free(res); }
+                    goto spf_eval_finish;
+                    }
+                    O9_SPF_DNS(exdom, "ip", dnsbuf, sizeof dnsbuf);
+                    snprint(marker, sizeof marker, "%s ip\t", exdom);
+                    if(strstr(dnsbuf, marker) != nil){
+                        char *res = smprint("result\n%s", qres);
+                        if(res != nil){ out = o9_string_from_c(res); free(res); }
+                        goto spf_eval_finish;
+                    }
+                }
+                continue;
+            }
+            if(cistrncmp(tok, "all", 3) == 0 &&
+               (tok[3] == 0 || tok[3] == ' ' || tok[3] == '\t')){
+                char *res = smprint("result\n%s", qres);
+                if(res != nil){ out = o9_string_from_c(res); free(res); }
+                goto spf_eval_finish;
+            }
+            if(cistrncmp(tok, "include:", 8) == 0){
+                tok += 8;
+                char inc[256];
+                int il = 0;
+                while(*tok && *tok != ' ' && *tok != '\t' && il < (int)sizeof(inc)-1)
+                    inc[il++] = *tok++;
+                inc[il] = 0;
+                char *full = smprint("include\n%c\n%s\n%s", q, inc, tok);
+                if(full != nil){
+                    out = o9_string_from_c(full);
+                    free(full);
+                }
+                goto spf_eval_finish;
+            }
+            if(cistrncmp(tok, "redirect=", 9) == 0){
+                tok += 9;
+                char target[256];
+                int tl = 0;
+                while(*tok && *tok != ' ' && *tok != '\t' && tl < (int)sizeof(target)-1)
+                    target[tl++] = *tok++;
+                target[tl] = 0;
+                if(redir != nil) free(redir);
+                redir = strdup(target);
+                continue;
+            }
+            /* exp= and other modifiers carry '=' before any ':' and are
+             * ignored per RFC 7208 section 6.  The ptr mechanism is not
+             * evaluated (RFC 7208 section 5.5 discourages it); it is skipped
+             * so a later mechanism or all still decides the result. */
+            {
+                char *eq = strchr(tok, '=');
+                char *colon = strchr(tok, ':');
+                char *sp = strchr(tok, ' ');
+                int takes_param = (colon != nil && (sp == nil || colon < sp));
+                if(eq != nil && (sp == nil || eq < sp) && !takes_param){
+                    while(*tok && *tok != ' ' && *tok != '\t') tok++;
+                    continue;
+                }
+            }
+            if(cistrncmp(tok, "ptr", 3) == 0 &&
+               (tok[3] == 0 || tok[3] == ' ' || tok[3] == '\t' ||
+                tok[3] == ':')){
+                while(*tok && *tok != ' ' && *tok != '\t') tok++;
+                continue;
+            }
+            /* Unknown mechanism: RFC 7208 treats this as a syntax error. */
+            {
+                char *res = smprint("result\npermerror");
+                if(res != nil){ out = o9_string_from_c(res); free(res); }
+                goto spf_eval_finish;
             }
         }
+        if(redir != nil){
+            char *full = smprint("redirect\n%s", redir);
+            if(full != nil){
+                out = o9_string_from_c(full);
+                free(full);
+            }
+        } else {
+            out = o9_string_from_c("none");
+        }
+        goto spf_eval_finish;
 
-    spf_finish:
+    spf_badip:
+        out = o9_string_from_c("none");
+
+    spf_eval_finish:
+        #undef O9_SPF_PARSE6
+        #undef O9_SPF_DNS
+        #undef O9_SPF_V4
+        #undef O9_SPF_V6
+        #undef O9_SPF_PREFIX
+        if(redir != nil) free(redir);
         if(cip != nil) free(cip);
         if(dom != nil) free(dom);
-        out = o9_string_from_c(res);
+        if(rec != nil) free(rec);
     }
     return out;
+}
+
+class SpfEvaluator {
+    method string verify(string clientIp, string senderDomain, int64 depth) {
+        if(depth > 10) {
+            return "permerror";
+        }
+        Task<string> fetchTask = spawn SpfFetchRecordRaw(senderDomain);
+        string record = fetchTask.await();
+        if(record == nil || len(record) == 0) {
+            return "none";
+        }
+        string rest = record;
+        int64 hops = 0;
+        while(hops < 16) {
+            Task<string> evalTask = spawn SpfEvalRecordRaw(clientIp, senderDomain, rest);
+            string ev = evalTask.await();
+            if(ev == nil || len(ev) == 0) {
+                return "permerror";
+            }
+            String s = new String(ev);
+            string kind = s.line(0);
+            if(cmp(kind, "result") == 0) {
+                return s.line(1);
+            } else if(cmp(kind, "include") == 0) {
+                string q = s.line(1);
+                string inc = s.line(2);
+                rest = s.line(3);
+                string incRes = verify(clientIp, inc, depth + 1);
+                if(cmp(incRes, "pass") == 0) {
+                    if(cmp(q, "-") == 0) {
+                        return "fail";
+                    }
+                    if(cmp(q, "~") == 0) {
+                        return "softfail";
+                    }
+                    if(cmp(q, "?") == 0) {
+                        return "neutral";
+                    }
+                    return "pass";
+                }
+                hops = hops + 1;
+            } else if(cmp(kind, "redirect") == 0) {
+                return verify(clientIp, s.line(1), depth + 1);
+            } else if(cmp(kind, "none") == 0) {
+                return "neutral";
+            } else {
+                return "permerror";
+            }
+        }
+        return "permerror";
+    }
+}
+
+function SpfVerifyClient(string clientIp, string senderDomain) string {
+    SpfEvaluator ev = new SpfEvaluator();
+    return ev.verify(clientIp, senderDomain, 0);
+}
+
+function FromHeaderDomainRaw(string rfc822) string {
+    string out;
+    c {
+        char *m = o9_string_cstr(rfc822);
+        out = nil;
+        if(m != nil){
+            char *hdr_end = strstr(m, "\r\n\r\n");
+            if(hdr_end == nil) hdr_end = strstr(m, "\n\n");
+            if(hdr_end == nil) hdr_end = m + strlen(m);
+            char *p = m;
+            int found = 0, bad = 0;
+            while(p < hdr_end && !bad){
+                char *nl = strchr(p, '\n');
+                char *line_end = (nl != nil && nl < hdr_end) ? nl : hdr_end;
+                if(cistrncmp(p, "From", 4) == 0){
+                    char *c = p + 4;
+                    while(c < line_end && (*c == ' ' || *c == '\t')) c++;
+                    if(c < line_end && *c == ':'){
+                        if(found){ bad = 1; break; }
+                        found = 1;
+                        long cap = (hdr_end - c) + 64;
+                        char *val = malloc(cap);
+                        if(val == nil){ bad = 1; break; }
+                        long vl = 0;
+                        char *lp = c + 1;
+                        char *le = line_end;
+                        for(;;){
+                            while(le > lp && le[-1] == '\r') le--;
+                            for(char *r = lp; r < le && vl < cap - 2; r++)
+                                val[vl++] = *r;
+                            if(nl == nil || nl >= hdr_end) break;
+                            char *next = nl + 1;
+                            if(next >= hdr_end) break;
+                            if(*next != ' ' && *next != '\t') break;
+                            if(vl < cap - 2) val[vl++] = ' ';
+                            char *ns = next;
+                            while(ns < hdr_end && (*ns == ' ' || *ns == '\t')) ns++;
+                            lp = ns;
+                            char *nnl = strchr(ns, '\n');
+                            if(nnl != nil && nnl < hdr_end){
+                                nl = nnl;
+                                le = nnl;
+                            } else {
+                                nl = nil;
+                                le = hdr_end;
+                            }
+                        }
+                        val[vl] = 0;
+                        char *v = val;
+                        while(*v == ' ' || *v == '\t') v++;
+                        char *ve = v + strlen(v);
+                        while(ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+                        *ve = 0;
+
+                        int angle = 0, quote = 0, commas = 0, ats = 0;
+                        char *lt = nil, *gt = nil;
+                        for(char *r = v; *r != 0; r++){
+                            if(*r == '"') quote = !quote;
+                            else if(!quote && *r == '<'){
+                                if(angle) bad = 1;
+                                angle = 1;
+                                lt = r;
+                            } else if(!quote && *r == '>'){
+                                if(!angle) bad = 1;
+                                angle = 0;
+                                gt = r;
+                            } else if(!quote && !angle && *r == ','){
+                                commas++;
+                            } else if(!quote && *r == '@'){
+                                ats++;
+                            }
+                        }
+                        if(angle || quote || commas > 0 || ats > 1)
+                            bad = 1;
+
+                        char *addr = v;
+                        int alen = strlen(v);
+                        if(!bad && lt != nil && gt != nil && gt > lt){
+                            for(char *r = v; r < lt; r++){
+                                if(*r == '@' || *r == ','){
+                                    bad = 1;
+                                    break;
+                                }
+                            }
+                            for(char *r = gt + 1; *r != 0; r++){
+                                if(*r != ' ' && *r != '\t'){
+                                    bad = 1;
+                                    break;
+                                }
+                            }
+                            if(!bad){
+                                addr = lt + 1;
+                                alen = gt - addr;
+                            }
+                        } else if(!bad && (lt != nil || gt != nil)){
+                            bad = 1;
+                        }
+
+                        if(!bad){
+                            char *at = nil;
+                            int aat = 0;
+                            for(int k = 0; k < alen; k++){
+                                unsigned char ch = addr[k];
+                                if(ch == ' ' || ch == '\t' || ch == ',' ||
+                                   ch == '<' || ch == '>' || ch == '\r' || ch == '\n'){
+                                    bad = 1;
+                                    break;
+                                }
+                                if(ch == '@'){
+                                    at = addr + k;
+                                    aat++;
+                                }
+                            }
+                            if(!bad && at != nil && aat == 1 && at + 1 < addr + alen){
+                                int dlen = (addr + alen) - (at + 1);
+                                char save = at[1 + dlen];
+                                at[1 + dlen] = 0;
+                                out = o9_string_from_c(at + 1);
+                                at[1 + dlen] = save;
+                            } else {
+                                bad = 1;
+                            }
+                        }
+                        free(val);
+                        if(bad) break;
+                    }
+                }
+                if(nl == nil || nl >= hdr_end) break;
+                p = nl + 1;
+            }
+            if(bad){
+                out = nil;
+            }
+            free(m);
+        }
+    }
+    return out;
+}
+
+function DmarcAlignedRaw(string a, string b) int64 {
+    int64 ok;
+    c {
+        char *x = o9_string_cstr(a);
+        char *y = o9_string_cstr(b);
+        ok = 0;
+        if(x != nil && y != nil && x[0] != 0 && y[0] != 0){
+            int xl = strlen(x), yl = strlen(y);
+            if(cistrcmp(x, y) == 0)
+                ok = 1;
+            else if(xl > yl && x[xl - yl - 1] == '.' && cistrcmp(x + xl - yl, y) == 0)
+                ok = 1;
+            else if(yl > xl && y[yl - xl - 1] == '.' && cistrcmp(y + yl - xl, x) == 0)
+                ok = 1;
+        }
+        if(x != nil) free(x);
+        if(y != nil) free(y);
+    }
+    return ok;
 }
 
 function DmarcEvaluatePolicy(string fromDomain, string spfDomain, string spfResult, string dkimDomain, string dkimResult) string {
@@ -875,24 +2943,43 @@ function DmarcEvaluatePolicy(string fromDomain, string spfDomain, string spfResu
             goto dmarc_finish;
         }
 
-        char *p_tag = strstr(dmarc_p, "p=");
+        char *p_tag = nil;
+        for(char *q = dmarc_p; q != nil && *q != 0; ){
+            while(*q == ' ' || *q == '\t') q++;
+            if(strncmp(q, "p=", 2) == 0){
+                p_tag = q + 2;
+                break;
+            }
+            char *semi = strchr(q, ';');
+            if(semi == nil) break;
+            q = semi + 1;
+        }
         if(p_tag != nil){
-            p_tag += 2;
             if(strncmp(p_tag, "reject", 6) == 0) policy = "reject";
             else if(strncmp(p_tag, "quarantine", 10) == 0) policy = "quarantine";
             else policy = "none";
         }
 
-        /* 2. Check Identifier Alignment */
+        /* 2. Check Identifier Alignment (exact or dot-boundary either way) */
         int spf_aligned = 0;
-        if(sres != nil && strcmp(sres, "pass") == 0 && sdom != nil){
-            if(cistrcmp(fdom, sdom) == 0 || (strlen(fdom) > strlen(sdom) && cistrcmp(fdom + strlen(fdom) - strlen(sdom), sdom) == 0))
+        if(sres != nil && strcmp(sres, "pass") == 0 && sdom != nil && sdom[0] != 0){
+            int fl = strlen(fdom), sl = strlen(sdom);
+            if(cistrcmp(fdom, sdom) == 0)
+                spf_aligned = 1;
+            else if(fl > sl && fdom[fl - sl - 1] == '.' && cistrcmp(fdom + fl - sl, sdom) == 0)
+                spf_aligned = 1;
+            else if(sl > fl && sdom[sl - fl - 1] == '.' && cistrcmp(sdom + sl - fl, fdom) == 0)
                 spf_aligned = 1;
         }
 
         int dkim_aligned = 0;
-        if(dres != nil && strcmp(dres, "pass") == 0 && ddom != nil){
-            if(cistrcmp(fdom, ddom) == 0 || (strlen(fdom) > strlen(ddom) && cistrcmp(fdom + strlen(fdom) - strlen(ddom), ddom) == 0))
+        if(dres != nil && strcmp(dres, "pass") == 0 && ddom != nil && ddom[0] != 0){
+            int fl = strlen(fdom), dl = strlen(ddom);
+            if(cistrcmp(fdom, ddom) == 0)
+                dkim_aligned = 1;
+            else if(fl > dl && fdom[fl - dl - 1] == '.' && cistrcmp(fdom + fl - dl, ddom) == 0)
+                dkim_aligned = 1;
+            else if(dl > fl && ddom[dl - fl - 1] == '.' && cistrcmp(ddom + dl - fl, fdom) == 0)
                 dkim_aligned = 1;
         }
 

@@ -2,9 +2,21 @@
 
 The service is an application server mounted through 9P. AppUser's verified
 principal chooses the mailbox; client path names, Plan 9 usernames, display
-names, and email addresses never choose one. The private key stays in the
-user's factotum. The service's local enrollment table is the authorization
-source until an operator adds a managed enrollment flow.
+names, and email addresses never choose one. The service's local enrollment
+table holds only public keys and is the authorization source until an operator
+adds a managed enrollment flow. The private key stays in the user's factotum.
+`mailfs` unseals with the factotum of the process running it; run it in the
+user's session so that is the user's own factotum. A shared multi-user process
+would need each user's private key in its factotum (escrow) and should be
+avoided; client-side unsealing is future work.
+
+Key custody is explicit: `trusted_keys.tab` holds only per-user public
+modulus/exponent values for authentication; the user private key remains in the
+factotum. The DKIM file `<mailRoot>/dkim_<domain>.key` is a domain service
+private key used for outbound signing (and its public modulus is read for
+inbound verification); it is not a user key. The vault key exists only in
+memory while a session is unlocked, and the per-message keys exist only sealed
+inside the `.enc` files.
 
 ```text
 9front factotum ──sign challenge──> AppUser gate
@@ -43,10 +55,17 @@ and paging are future work. A digest collision or two identical deliveries
 in the same account can coalesce, so a later version should use IMAP UID and
 UIDVALIDITY as the primary source key.
 
-Inbound `smtpd` can own its listener (one session at a time, released by the
-five-minute idle timeout) or run in `-session` mode under `aux/listen1`, which
-gives each connection a separate process with the connection on fd 0. Session
-mode sends logs to the listener's stderr so they never enter the SMTP stream.
+Inbound `smtpd` owns its listener by default and forks one `-session` process
+per accepted connection, so a stalled client cannot block new mail; the
+five-minute idle timeout releases stuck sessions. Each listener caps concurrent
+session processes (default 64, configurable) and returns `421 4.7.0` when full.
+DATA framing is strict:
+only CRLF line endings are accepted, and a bare LF or CR is rejected with
+`550 5.6.0` and the connection is closed, so buffered commands after the bad
+line cannot be interpreted as a second transaction. This prevents SMTP
+smuggling through a relay that would otherwise accept `\n.\n`. An external `aux/listen1` with `-session` remains supported and
+gives the connection on fd 0. Session mode sends logs to the listener's stderr
+so they never enter the SMTP stream.
 
 For SMTP delivery, `smtpout` talks RFC 5321 directly and `mailq` owns the
 outbound retry queue. The two directories are deliberately separate:
@@ -67,8 +86,32 @@ storage as the vault.
 
 Outgoing mail should use UPAS `marshal`/`send` and factotum-managed server
 credentials where the deployment already runs UPAS. Mail submission and mail
-reading remain distinct rights. A scheduled IMAPS worker still needs per-user
-polling, backoff, and a way to handle locked mailboxes.
+reading remain distinct rights. `smtpout` computes the DKIM body hash while
+reading the message file incrementally and writes the signed message to a
+temporary file; delivery streams that file. `mailq` finds the payload offset
+from the queue envelope and streams the rest of the file, so neither path holds
+a large message in memory or truncates it.
+
+DKIM verification follows RFC 6376 rather than only this implementation's own
+output: simple and relaxed canonicalization are accepted in all four
+combinations, an absent `c=` tag means `simple/simple`, duplicate signed
+headers are consumed bottom-up (section 5.4.2), and a signature whose `h=`
+does not cover `From` fails even when the RSA check would pass. The signer
+selects duplicates the same way and verifies its own signature against the
+public key before releasing it, so a key file whose CRT parameters use a
+foreign convention fails closed instead of producing mail every verifier
+rejects.
+
+Inbound mail must carry exactly one parseable `From:` header in the header
+block; missing, duplicate, multi-address, folded-unparseable, or body-only
+`From:` lines are rejected with `550 5.6.0`, and DMARC never falls back to the
+envelope domain. Outbound submission is bound to the authenticated AppUser: the outbox rejects a
+raw message whose `From:` is not `<principal>@<domain>` (and adds one when it is
+missing), rejects CR/LF in the subject and recipient fields, and validates every
+envelope address before it reaches an SMTP command. The DKIM key and selector
+come from `<mailRoot>/dkim_<domain>.key`; `/tmp` is never consulted. A scheduled
+IMAPS worker still needs per-user polling, backoff, and a way to handle locked
+mailboxes.
 
 The GUI will follow the Evolution pattern: account list, folder tree, message
 list, message view, composer, and a setup dialog. It will consume only the
@@ -88,10 +131,14 @@ does not authenticate the peer.
 
 Inbound mail is stored as `O9SEAL3`: a header with the plaintext length and
 RSA-sealed message key, followed by 1 MiB plaintext blocks, each a
-length-prefixed hex AEAD record. Mailfs reads one block at a time into a
+length-prefixed binary AEAD record. Mailfs reads one block at a time into a
 preallocated buffer and re-seals the message as `O9VAULT3` under the user's
-vault key using the same chunk shape. The vault reseal writes `path.tmp` and
-renames it with `dirwstat`, so a crash cannot truncate the readable copy. The
+vault key using the same chunk shape. Because `dirwstat` will not replace an
+existing name, the reseal first moves the readable copy to `path.old`, renames
+the completed `path.tmp` into place, and then removes `path.old`; a crash
+leaves either the old copy or the completed temporary copy recoverable rather
+than truncating the message.
+
 The SMTP cap defaults to 250 MiB and can be raised to 4 GiB per daemon. It is
 bounded by the spool and the 9P read path, not by DKIM: verification
 canonicalizes and hashes the body incrementally from the spool file, and

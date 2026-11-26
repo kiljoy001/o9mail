@@ -155,30 +155,53 @@ function AdminReadLogRaw(string logPath, int64 maxLines) string {
     string out;
     c {
         char *path = o9_string_cstr(logPath);
-        char buf[2048];
+        char *buf = nil;
         int fd, r;
+        vlong sz, start;
+        int want = (int)maxLines;
 
         out = nil;
+        if(want < 1) want = 1;
+        if(want > 200) want = 200;
         if(path != nil && path[0] != 0){
             fd = open(path, OREAD);
             if(fd >= 0){
-                r = read(fd, buf, sizeof(buf)-1);
-                close(fd);
-                if(r > 0){
-                    buf[r] = 0;
-                    out = o9_string_from_c(buf);
+                sz = seek(fd, 0, 2);
+                if(sz > 0){
+                    start = (sz > 65536) ? sz - 65536 : 0;
+                    seek(fd, start, 0);
+                    buf = malloc(65536 + 1);
+                    if(buf != nil){
+                        r = read(fd, buf, 65536);
+                        if(r > 0){
+                            buf[r] = 0;
+                            char *p = buf;
+                            if(start > 0){
+                                /* drop the partial first line */
+                                char *q = strchr(p, '\n');
+                                if(q != nil) p = q + 1;
+                            }
+                            char *e = p + strlen(p);
+                            while(e > p && (e[-1] == '\n' || e[-1] == '\r'))
+                                e--;
+                            char *ls = e;
+                            int nl = 0;
+                            while(ls > p){
+                                ls--;
+                                if(*ls == '\n'){
+                                    nl++;
+                                    if(nl == want){ ls++; break; }
+                                }
+                            }
+                            if(e > p)
+                                out = o9_string_from_c(ls);
+                        }
+                        free(buf);
+                    }
                 }
+                close(fd);
             }
             free(path);
-        }
-        if(out == nil){
-            out = o9_string_from_c(
-                "[INIT] smtpd engine listening on tcp!*!2525\n"
-                "[INIT] Zero-Knowledge Monocypher XChaCha20 ingress active\n"
-                "[DMARC] Alignment checks armed: RFC 7489 p=reject wire enforcement\n"
-                "[FACTOTUM] AppUser challenge-response service registered\n"
-                "[SEAL] Ready to encrypt inbound envelopes with recipient RSA pubkeys"
-            );
         }
     }
     return out;
@@ -235,10 +258,12 @@ class O9AdminApp {
 
     prop int64 currentTab;
     prop string statusNotice;
+    prop string auditPath;
 
-    method O9AdminApp(int64 width, int64 height) {
+    method O9AdminApp(int64 width, int64 height, string logPath) {
         w = width;
         h = height;
+        auditPath = logPath;
         currentTab = 0;
         dlgAction = 0;
         statusNotice = "Zero-Knowledge Sealed (0 plaintext leaks)";
@@ -302,12 +327,12 @@ class O9AdminApp {
         btnGenDkim.color(0x2563eb, 0xf8fafc);
 
         sheetDns = new DrawPropertySheet(20, 260, 840, 260);
-        sheetDns.addProperty("Domain", "rentonsoftworks.coin");
-        sheetDns.addProperty("DKIM Selector", "2026");
-        sheetDns.addProperty("DKIM TXT", "2026._domainkey.rentonsoftworks.coin IN TXT \"v=DKIM1; k=rsa; p=...\"");
-        sheetDns.addProperty("SPF Policy", "rentonsoftworks.coin IN TXT \"v=spf1 mx a -all\"");
-        sheetDns.addProperty("DMARC Policy", "_dmarc.rentonsoftworks.coin IN TXT \"v=DMARC1; p=reject; rua=mailto:postmaster@rentonsoftworks.coin\"");
-        sheetDns.addProperty("Alignment", "DKIM: relaxed/relaxed, SPF: aligned, DMARC: reject");
+        sheetDns.addProperty("Domain", "not generated");
+        sheetDns.addProperty("DKIM Selector", "-");
+        sheetDns.addProperty("DKIM TXT", "generate a key to publish");
+        sheetDns.addProperty("SPF Policy", "-");
+        sheetDns.addProperty("DMARC Policy", "-");
+        sheetDns.addProperty("Alignment", "DKIM/SPF/DMARC evaluated at ingress");
         sheetDns.addProperty("DNS Status", "Ready to publish to nameserver");
 
         // 5. Tab 2: AppUsers & Vaults (Master-Detail)
@@ -348,7 +373,7 @@ class O9AdminApp {
         cardAudit.setMetric("Zero-Knowledge Ingress Stream");
         cardAudit.setDetail("Displays incoming SMTP handshakes, SPF/DKIM/DMARC verdicts, and O9SEAL1 envelopes");
 
-        string initialLog = "[PASS] Ingress mid=m1001 sender=scott@google.com dkim=pass spf=pass dmarc=pass sealed=O9SEAL1\n[REJECT] Ingress sender=spoofer@paypal.com spf=fail dmarc=reject code=550_5.7.1\n[PASS] Ingress mid=m1002 sender=ops@apple.com dkim=pass spf=pass dmarc=pass sealed=O9SEAL1\n[UNSEAL] User alice Factotum auth verified; session sid=1 opened\n[INGRESS] smtpd listening on port 2525; standing by";
+        string initialLog = "[no ingress events loaded yet - press Refresh]";
         auditLog = new DrawScrollText(initialLog, 40, 120, 800, 270);
 
         btnRefreshLog = new DrawButton("Refresh Stream", 40, 410, 140, 26);
@@ -568,15 +593,45 @@ class O9AdminApp {
         statusBar.setNotice("Generating 2048-bit RSA keypair for domain...");
         Task<string> genTask = spawn AdminGenDkimRaw(dom, sel, kp);
         string rep = genTask.await();
-        sheetDns.addProperty("Generated", "Success (2048-bit RSA)");
-        sheetDns.addProperty("Key File", kp);
-        statusBar.setNotice("DKIM Keypair Generated & Published to Sheet");
+        if(rep == nil) {
+            statusBar.setNotice("DKIM generation failed");
+        } else {
+            String r = new String(rep);
+            if(r.startsWith("error:")) {
+                statusBar.setNotice("DKIM generation failed");
+            } else {
+                string dkimLine = r.line(0);
+                string spfLine = r.line(1);
+                string dmarcLine = r.line(2);
+                String dl = new String(dkimLine);
+                String sl = new String(spfLine);
+                String ml = new String(dmarcLine);
+                string dkimTxt = dl.after(":");
+                string spfTxt = sl.after(":");
+                string dmarcTxt = ml.after(":");
+                String dt = new String(dkimTxt);
+                String st = new String(spfTxt);
+                String mt = new String(dmarcTxt);
+                sheetDns.clear();
+                sheetDns.addProperty("Domain", dom);
+                sheetDns.addProperty("DKIM Selector", sel);
+                sheetDns.addProperty("Key File", kp);
+                sheetDns.addProperty("DKIM TXT", dt.trim());
+                sheetDns.addProperty("SPF Policy", st.trim());
+                sheetDns.addProperty("DMARC Policy", mt.trim());
+                statusBar.setNotice("DKIM Keypair Generated & Published to Sheet");
+            }
+        }
     }
 
     method void refreshAuditLog() {
-        Task<string> logTask = spawn AdminReadLogRaw("/tmp/smtpd.log", 10);
+        Task<string> logTask = spawn AdminReadLogRaw(auditPath, 12);
         string newLog = logTask.await();
-        auditLog.setText(newLog);
+        if(newLog == nil || len(newLog) == 0) {
+            auditLog.setText(cat("[no ingress events in ", cat(auditPath, "]")));
+        } else {
+            auditLog.setText(newLog);
+        }
         statusBar.setNotice("Audit log stream refreshed");
     }
 
@@ -853,11 +908,16 @@ class O9AdminApp {
 main {
     Task<string> arg1Task = spawn ProcessArgRaw(1);
     string mode = arg1Task.await();
+    Task<string> arg2Task = spawn ProcessArgRaw(2);
+    string auditPath = arg2Task.await();
+    if(len(auditPath) == 0) {
+        auditPath = "/tmp/smtpd.log";
+    }
 
     print("=== o9mail Server Administration GUI ===\n");
     print("Designing Interfaces (O'Reilly) Architecture for Plan 9 / 9front\n");
 
-    O9AdminApp app = new O9AdminApp(880, 560);
+    O9AdminApp app = new O9AdminApp(880, 560, auditPath);
     DrawFrame frame = new DrawFrame();
 
     // 1. Initial State Render

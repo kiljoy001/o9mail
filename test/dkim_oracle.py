@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Independent RFC 6376 DKIM signer/verifier used to test o9mail.
+
+This does not share code with o9mail: it implements simple/relaxed header and
+body canonicalization, bottom-up selection of duplicate signed headers, and
+PKCS#1 v1.5 RSA-SHA256 signing with the `cryptography` package.
+"""
+
+import base64
+import hashlib
+import re
+import sys
+from pathlib import Path
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+DOMAIN = "test.local"
+SELECTOR = "sel1"
+H = "received:received:received:from:to:subject:date:message-id"
+
+MESSAGE = (
+    b"Received: from mx1.test.local ([10.0.0.1]) by mx2.test.local; Wed, 25 Nov 2026 10:00:00 +0000\r\n"
+    b"Received: from mx0.test.local ([10.0.0.2]) by mx1.test.local; Wed, 25 Nov 2026 09:59:00 +0000\r\n"
+    b"Received: from origin.test.local ([10.0.0.3]) by mx0.test.local; Wed, 25 Nov 2026 09:58:00 +0000\r\n"
+    b"From: Alice <alice@Test.LOCAL>\r\n"
+    b"To: bob@test.local\r\n"
+    b"Subject: Simple\r\n"
+    b"\tcanonicalization probe\r\n"
+    b"Date: Wed, 25 Nov 2026 10:00:00 +0000\r\n"
+    b"Message-ID: <dup-1@test.local>\r\n"
+    b"\r\n"
+    b"body line one\r\n"
+    b"body  line  two\r\n"
+    b"\r\n"
+    b"body after empty line\r\n"
+    b"\r\n"
+    b"\r\n"
+)
+
+
+def split_message(msg):
+    i = msg.index(b"\r\n\r\n")
+    return msg[:i], msg[i + 4:]
+
+
+def fields(head):
+    out = []
+    pos = 0
+    n = len(head)
+    while pos < n:
+        if head[pos:pos + 2] == b"\r\n":
+            pos += 2
+            continue
+        start = pos
+        while pos < n and head[pos:pos + 2] != b"\r\n":
+            pos += 1
+        end = pos
+        # continuation lines start with SP or HTAB
+        while pos + 2 < n and head[pos:pos + 2] == b"\r\n" and head[pos + 2:pos + 3] in (b" ", b"\t"):
+            pos += 2
+            while pos < n and head[pos:pos + 2] != b"\r\n":
+                pos += 1
+            end = pos
+        out.append(head[start:end])
+    return out
+
+
+def canon_header_simple(field):
+    return field + b"\r\n"
+
+
+def canon_header_relaxed(field):
+    name, _, value = field.partition(b":")
+    name = name.strip().lower()
+    value = value.replace(b"\r\n", b"")
+    value = re.sub(rb"[ \t]+", b" ", value).strip()
+    return name + b":" + value + b"\r\n"
+
+
+def select(head, names, reverse=True):
+    fs = fields(head)
+    used = [False] * len(fs)
+    picked = []
+    order = range(len(fs) - 1, -1, -1) if reverse else range(len(fs))
+    for name in names.split(":"):
+        nb = name.strip().lower().encode()
+        hit = None
+        for i in order:
+            if used[i]:
+                continue
+            fn = fs[i].split(b":", 1)[0].strip().lower()
+            if fn == nb:
+                hit = i
+                break
+        if hit is None:
+            picked.append(None)
+        else:
+            used[hit] = True
+            picked.append(fs[hit])
+    return picked
+
+
+def canon_body(body, style):
+    if style == "simple":
+        stripped = body.rstrip(b"\r\n")
+        return stripped + b"\r\n" if stripped else b""
+    lines = body.split(b"\r\n")
+    canon = []
+    for line in lines:
+        line = re.sub(rb"[ \t]+", b" ", line).strip()
+        canon.append(line)
+    while canon and canon[-1] == b"":
+        canon.pop()
+    return b"\r\n".join(canon) + (b"\r\n" if canon else b"")
+
+
+def header_block(head, names, style, reverse=True):
+    picked = select(head, names, reverse)
+    out = b""
+    for name, field in zip(names.split(":"), picked):
+        if field is None:
+            out += name.strip().lower().encode() + b":\r\n"
+        elif style == "simple":
+            out += canon_header_simple(field)
+        else:
+            out += canon_header_relaxed(field)
+    return out
+
+
+def sign(msg, canon, key, hnames=H, d=DOMAIN, s=SELECTOR, omit_c=False, reverse=True, c_value=None, fold_b=False):
+    head, body = split_message(msg)
+    hstyle, bstyle = canon.split("/")
+    bh = base64.b64encode(hashlib.sha256(canon_body(body, bstyle)).digest()).decode()
+    ctag = "" if omit_c else f" c={c_value or canon};"
+
+    prefix = (
+        f"DKIM-Signature: v=1; a=rsa-sha256;{ctag} d={d}; s={s};\r\n"
+        f" h={hnames};\r\n"
+        f" bh={bh};\r\n"
+        f" b="
+    )
+    hb = header_block(head, hnames, hstyle, reverse)
+    if hstyle == "simple":
+        to_hash = hb + prefix.encode() + b"\r\n"
+    else:
+        relaxed_sig = (
+            f"dkim-signature:v=1; a=rsa-sha256;{ctag} d={d}; s={s}; "
+            f"h={hnames}; bh={bh}; b=\r\n"
+        )
+        to_hash = hb + relaxed_sig.encode()
+
+    # cryptography hashes the input itself, so pass the canonical bytes.
+    sig = key.sign(to_hash, padding.PKCS1v15(), hashes.SHA256())
+    b64 = base64.b64encode(sig).decode()
+    if fold_b:
+        b64 = b64[:40] + "\r\n\t" + b64[40:]
+    return (prefix + b64 + "\r\n").encode() + msg
+
+
+def verify(msg, pub, keydir_fallback=None):
+    head, body = split_message(msg)
+    fs = fields(head)
+    raw = fs[0]
+    if not raw.lower().startswith(b"dkim-signature:"):
+        return False, "first field is not DKIM-Signature"
+    text = raw.decode()
+    tags = {}
+    for part in text.replace("\r\n", "").split(":", 1)[1].split(";"):
+        part = part.strip()
+        if "=" in part:
+            k, v = part.split("=", 1)
+            tags[k.strip()] = v.strip()
+    hnames = tags.get("h", "")
+    canon = tags.get("c", "simple/simple")
+    if "/" not in canon:
+        canon = canon + "/" + canon
+    hstyle, bstyle = canon.split("/")
+    bh = base64.b64encode(hashlib.sha256(canon_body(body, bstyle)).digest()).decode()
+    if bh != tags.get("bh"):
+        return False, "body hash mismatch"
+
+    sig_field = raw
+    # blank the b= value exactly as the signer hashed it
+    m = re.search(rb"(?:^|;)\s*b=", sig_field)
+    if m is None:
+        return False, "no b= tag"
+    bpos = m.end() - 2
+    vstart = bpos + 2
+    vend = sig_field.find(b";", vstart)
+    if vend < 0:
+        vend = sig_field.rindex(b"\r\n") if sig_field.endswith(b"\r\n") else len(sig_field)
+    sig_blank = sig_field[:vstart] + sig_field[vend:]
+
+    hb = header_block(head[raw.__len__():] if False else head, hnames, hstyle)
+    # Exclude the DKIM-Signature field itself from the indexed headers used
+    # for h= selection. Rebuild fields without it.
+    rest = b"\r\n".join(fs[1:])
+    hb = header_block(rest, hnames, hstyle)
+    if hstyle == "simple":
+        to_hash = hb + sig_blank + b"\r\n"
+    else:
+        v = sig_blank.split(b":", 1)[1].replace(b"\r\n", b"")
+        v = re.sub(rb"[ \t]+", b" ", v).strip()
+        to_hash = hb + b"dkim-signature:" + v + b"\r\n"
+
+    sig = base64.b64decode(tags["b"])
+    try:
+        pub.verify(sig, to_hash, padding.PKCS1v15(), hashes.SHA256())
+        return True, "ok"
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    out = Path(args[0] if args else "/home/scott/Repo/o9mail-build/oracle")
+    out.mkdir(parents=True, exist_ok=True)
+    if "--verify-only" in sys.argv:
+        key = serialization.load_pem_private_key((out / "testkey.pem").read_bytes(), password=None)
+        for name in ("out-simple.eml", "out-relaxed.eml"):
+            p = out / name
+            if p.exists():
+                ok, why = verify(p.read_bytes(), key.public_key())
+                print(f"{name}: oracle-verify={'PASS' if ok else 'FAIL'} {why}")
+            else:
+                print(f"{name}: missing")
+        return
+
+    pem = out / "testkey.pem"
+    if pem.exists():
+        key = serialization.load_pem_private_key(pem.read_bytes(), password=None)
+    else:
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pem.write_bytes(key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ))
+    pn = key.private_numbers()
+    pub = pn.public_numbers
+    Path(out / f"dkim_{DOMAIN}.key").write_text(
+        f"ek={pub.e:x} !dk={pn.d:x} n={pub.n:x} "
+        f"!p={pn.p:x} !q={pn.q:x} !kp={pn.dmp1:x} !kq={pn.dmq1:x} "
+        f"!c2={pow(pn.p, -1, pn.q):x}\n"
+    )
+    # OpenSSL/iqmp convention for !c2: a signer must refuse this rather than
+    # emit a signature that does not verify.
+    Path(out / "dkim_badc2.local.key").write_text(
+        f"ek={pub.e:x} !dk={pn.d:x} n={pub.n:x} "
+        f"!p={pn.p:x} !q={pn.q:x} !kp={pn.dmp1:x} !kq={pn.dmq1:x} "
+        f"!c2={pn.iqmp:x}\n"
+    )
+
+    for canon in ("simple/simple", "relaxed/relaxed", "simple/relaxed", "relaxed/simple"):
+        name = canon.replace("/", "_") + ".eml"
+        signed = sign(MESSAGE, canon, key)
+        (out / name).write_bytes(signed)
+        ok, why = verify(signed, key.public_key())
+        print(f"{name}: oracle-verify={'PASS' if ok else 'FAIL'} {why}")
+
+    # Folded tag values are legal FWS; b= is the common real-world case.
+    (out / "folded_b_relaxed.eml").write_bytes(
+        sign(MESSAGE, "relaxed/relaxed", key, fold_b=True))
+    (out / "folded_b_simple.eml").write_bytes(
+        sign(MESSAGE, "simple/simple", key, fold_b=True))
+
+    # Default canonicalization when c= is absent is simple/simple.
+    (out / "notag.eml").write_bytes(sign(MESSAGE, "simple/simple", key, omit_c=True))
+
+    # A single c= value applies to both header and body.
+    (out / "single_c.eml").write_bytes(sign(MESSAGE, "simple/simple", key, c_value="simple"))
+
+    # Non-standard top-down duplicate selection: a compliant verifier must not
+    # accept this, because RFC 6376 selects duplicate headers bottom-up.
+    top = sign(MESSAGE, "simple/simple", key, reverse=False)
+    (out / "topdown.eml").write_bytes(top)
+
+    # Tamper with a signed header: must fail.
+    bad = bytearray(sign(MESSAGE, "simple/simple", key))
+    bad[bad.index(b"body line one")] = ord("B")
+    (out / "tampered.eml").write_bytes(bytes(bad))
+    ok, _ = verify(bytes(bad), key.public_key())
+    print(f"tampered.eml: oracle-verify={'PASS' if ok else 'FAIL'} (expected FAIL)")
+
+    for name in ("folded_b_relaxed.eml", "folded_b_simple.eml", "notag.eml", "single_c.eml"):
+        ok, why = verify((out / name).read_bytes(), key.public_key())
+        print(f"{name}: oracle-verify={'PASS' if ok else 'FAIL'} {why}")
+
+    ok, _ = verify((out / "topdown.eml").read_bytes(), key.public_key())
+    print(f"topdown.eml: oracle-verify={'PASS' if ok else 'FAIL'} (expected FAIL)")
+
+    # Verify o9mail-generated messages if present.
+    for name in ("out-simple.eml", "out-relaxed.eml"):
+        p = out / name
+        if p.exists():
+            ok, why = verify(p.read_bytes(), key.public_key())
+            print(f"{name}: oracle-verify={'PASS' if ok else 'FAIL'} {why}")
+
+
+if __name__ == "__main__":
+    main()

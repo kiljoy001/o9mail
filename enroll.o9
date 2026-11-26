@@ -1,3 +1,5 @@
+// Enroll an AppUser PUBLIC key (modulus/exponent) into trusted_keys.tab.
+// Private keys stay in the user's factotum and are never written here.
 import "stdlib/process.o9";
 
 // Create the trusted, public enrollment table on the serving machine.

@@ -6,6 +6,19 @@ It enables standalone 9front nodes to participate directly in the modern federat
 
 ---
 
+## Status
+
+The SMTP MTA, DKIM/SPF/DMARC evaluation, zero-knowledge ingress, and the 9P
+mailbox service are implemented and tested on 9front. The two native GUIs are
+layout prototypes: `o9mail` uses a sample inbox and its send, unlock, and
+verdict displays are not wired to the service, while `o9admin`'s service and
+revoke controls update the screen only. `mailfs` remains an encrypted mailbox
+prototype: reading sealed mail requires the recipient's private key in the
+factotum that `mailfs` runs under (normally the user's own), and quotas,
+session expiry, multiuser isolation, and restart recovery are future work. See `docs/DESIGN.md`.
+
+---
+
 ## Architectural Highlights
 
 ```text
@@ -20,9 +33,10 @@ It enables standalone 9front nodes to participate directly in the modern federat
   ▼                     ▼                     ▼
 [ SPF RFC 7208 ]   [ DKIM RFC 6376 ]   [ DMARC RFC 7489 ]
   via /net/dns       RSA-SHA256          Identifier Alignment
-  mechanisms:        relaxed/relaxed     Enforcement:
-  ip4, ip6, mx,      body canonical.     p=reject (550 5.7.1)
-  include, ~all      b=, bh= tags        p=quarantine, none
+  mechanisms:        simple or relaxed   Enforcement:
+  ip4, ip6, a, mx,   header + body       p=reject (550 5.7.1)
+  exists, include,   b=, bh= tags        p=quarantine, none
+  redirect, all
   └─────────────────────┬─────────────────────┘
                         │
                         ▼
@@ -78,17 +92,38 @@ It enables standalone 9front nodes to participate directly in the modern federat
 
 ### 2. `security.o9` (Cryptographic Security Suite)
 * **DKIM (RFC 6376)**:
-  * Relaxed/relaxed header and body canonicalization with whitespace reduction and CRLF normalization.
+  * Simple and relaxed header and body canonicalization in every combination
+    (`simple/simple`, `relaxed/relaxed`, and both mixed modes). An absent
+    `c=` tag defaults to `simple/simple` as the RFC requires.
   * Computes body hash `bh=` with SHA-256.
-  * Signs headers with RSA-2048 (`rsasign` using `sha256_prefix` digest info).
-  * Inbound signature verification parsing `v=`, `a=`, `d=`, `s=`, `c=`, `h=`, `bh=`, `b=` tags against `/net/dns` public keys.
+  * Signs with RSA-2048 (`rsasign` using `sha256_prefix` digest info).
+    `DkimSignEx` and `DkimSignFileExRaw` accept an explicit header list and
+    select duplicate header instances bottom-up (RFC 6376 section 5.4.2).
+    The signer verifies its own signature before returning it and refuses a
+    key whose CRT parameters are inconsistent (for example an OpenSSL `iqmp`
+    stored in `!c2`).
+  * Inbound signature verification parses `v=`, `a=`, `d=`, `s=`, `c=`,
+    `h=`, `bh=`, `b=` against `/net/dns` public keys. Verification preserves
+    the original signature header (so `t=`, `x=`, and arbitrary tag order are
+    accepted), blanks `b=` for both canonicalizations, takes duplicate signed
+    headers bottom-up, and rejects a signature whose `h=` does not cover
+    `From`. Folded header values are unfolded for relaxed hashing and kept
+    verbatim for simple hashing; folding inside `h=`, `bh=`, and `b=` values
+    is accepted.
 * **SPF (RFC 7208)**:
   * Queries `/net/dns` for `<domain> txt` records.
-  * Parses IPv4 client addresses and tests CIDR masks against `ip4:`, `ip6:`, `a`, `mx`, `include:`, and `~all`/`-all` mechanisms.
-  * Loopback IP bypass strictly applies only to local domains (`localhost` / `/dev/sysname` / `/net/ndb` `dom=`).
+  * Evaluates `ip4:`, `ip6:`, `a`, `mx`, `exists:`, `all`, `include:`, and
+    `redirect=`. IPv6 clients are evaluated (AAAA for `a`/`mx`), and an
+    IPv4-mapped IPv6 client is evaluated as IPv4 as RFC 7208 requires.
+  * `ptr` is not evaluated (RFC 7208 discourages it) and SPF macros are not
+    expanded; an unknown mechanism is a `permerror`. Each record is limited
+    to 10 address lookups and 10 MX hosts, and include/redirect depth and hop
+    count are bounded.
+  * No loopback bypass: local submission must authenticate or carry a valid DKIM signature.
 * **DMARC (RFC 7489)**:
   * Queries `/net/dns` for `_dmarc.<fromDomain> txt` records.
-  * Checks identifier alignment for both SPF and DKIM against the RFC 5322 `From:` domain.
+  * Checks identifier alignment with exact or dot-boundary subdomain matching (not a loose string suffix).
+  * Reads the `p=` tag at a tag boundary (never `sp=`).
   * Enforces `p=reject`, `p=quarantine`, or `p=none`.
 * **Authentication-Results (RFC 8601)**:
   * Produces standardized authentication headers recording all provenance verdicts.
@@ -97,7 +132,8 @@ It enables standalone 9front nodes to participate directly in the modern federat
 
 ### 3. `mailfs.o9` (9P Mailbox Filesystem)
 * **AppUser RSA Authentication**: Validates sessions via challenge-response using Plan 9's native `factotum` (`proto=rsa service=appuser app=o9mail role=client`).
-* **Zero-Knowledge Decryption**: Unseals chunked `O9SEAL3` containers on-the-fly (and legacy `O9SEAL1` files) using the user's Factotum private key via `/mnt/factotum/rpc` and auto-reseals them into the user's unlocked symmetric Vault for instantaneous future access.
+* **Sealing Ingress**: `smtpd` seals each message with the recipient's public key and cannot read it after writing.
+* **Unsealing (user factotum)**: `trusted_keys.tab` stores only the public modulus/exponent used to authenticate AppUsers; `mailfs` never stores private keys. Unsealing uses the factotum of the process running `mailfs`; run it in the user's session (the quickstart does) so the key stays in the user's factotum. A `user=<principal>` tag selects the right key when several are loaded; a single-key factotum works untagged. A shared multi-user `mailfs` process would need the users' private keys in its factotum (escrow), which the per-user deployment avoids.
 * **Synthetic 9P Tree**:
   ```text
   /<session>/view/inbox/index.tab    opaque message identifiers
@@ -121,12 +157,19 @@ It enables standalone 9front nodes to participate directly in the modern federat
 * **Opportunistic STARTTLS**: upgrades to TLS when the remote server advertises it (including a fresh `EHLO` after the handshake).
 * **Certificate pinning**: `-pin <file>` requires the peer certificate to match an `x509 sha256=…` entry; a mismatch returns `451` and the message stays queued.
 * **Outbound DKIM Signing**: Signs outbound mail using specified `-k <keyfile>` or auto-discovered domain keys with `-sel <selector>`.
+* **Streaming sign and delivery**: `smtpout` computes the DKIM body hash and
+  writes the signed message to a temporary file in bounded chunks, then sends
+  that file over SMTP line by line. The whole message is never held in memory;
+  a failed delivery queues the signed file directly.
 
 ### 5. `mailq.o9` (Durable Outbound Queue)
 * **Retry with backoff**: scans a queue directory, retries transient failures (4xx or connection errors) at 60s, 2m, 4m, ... capped at 24h.
 * **Durable state**: each message has a `<id>.state` file with attempt count, next attempt time, and last error, so a restart resumes the schedule.
 * **Bounce**: after a permanent 5xx error or the attempt limit, a bounce is queued to the envelope sender with the original message attached.
 * **One queue, many senders**: `smtpout -q <dir>` writes failed deliveries to the queue in the same envelope format `smtpd` uses for its local spool.
+* **Streaming delivery**: `mailq` reads only the bounded envelope prelude to
+  find the payload offset, then sends the rest directly from the queue file.
+  A queued message larger than memory is neither truncated nor loaded whole.
 * **Per-recipient failure isolation**: after a permanent multi-recipient rejection, `mailq` retries each recipient separately, keeps only the transient failures queued, and bounces only the rejected addresses.
 * **Run it**: `mailq mailq -s smarthost -p 25 -o /tmp/o9queue` runs forever; add `-1` to make one pass (useful from `cron` or a test).
 
@@ -145,17 +188,26 @@ It enables standalone 9front nodes to participate directly in the modern federat
 * Performs encrypted deduplication using message digests, packaging imported mail directly into the user's zero-knowledge vault.
 
 ### 9. `o9admin.o9` (Native GUI Server Administration Console)
+> **Prototype notice:** the service start/stop/mount buttons and the revoke
+> dialog update the on-screen state only; they do not yet start daemons or
+> rewrite `trusted_keys.tab`. Key generation writes a real key file and the
+> audit tab reads a real log; the remaining controls are UI-only.
 * **Zero Command-Line Dependency**: Full graphical administration panel built natively in `o9` using Plan 9 `/dev/draw` and `libdraw`. No web servers, Python, or REST sidecars.
 * **Designing Interfaces (O'Reilly) Architecture**:
   * **Card Stack Navigation (`DrawTabBar`)**: 4 primary workspaces (`Services & Engine`, `DKIM & DNS Setup`, `AppUsers & Vaults`, `Ingress Audit Log`).
   * **Status Annunciators (`DrawBadge` & `DrawCard`)**: Color-coded real-time service indicators (`RUNNING`, `STOPPED`, `MOUNTED`, `ENFORCING`).
   * **Master-Detail View (`DrawSplitPane` & `DrawTable`)**: Dual-pane directory inspector for enrolled recipients and vault properties.
-  * **Property Sheet Inspector (`DrawPropertySheet`)**: Formatted DNS TXT directive display (DKIM, SPF, DMARC) ready to copy to nameservers.
+  * **Property Sheet Inspector (`DrawPropertySheet`)**: After generating a key, displays the actual DKIM public-key record and SPF/DMARC directives returned by the generator, ready to copy to nameservers.
+  * **Ingress Audit Stream**: Shows the tail of the configured `smtpd` log (default `/tmp/smtpd.log`, overridden by the second argument after the app name) and an explicit empty state when no events exist; it never fabricates verdicts.
   * **Direct Action Controls (`DrawButton`, `DrawTextInput`)**: One-click keypair generation, service start/stop, and recipient enrollment.
   * **Modal Safety Gate (`DrawDialog`)**: Confirms dangerous operations (e.g. stopping `smtpd`, revoking keys) before execution.
   * **Global Status Anchor (`DrawStatusBar`)**: Bottom status footer displaying active host node, port state, and zero-knowledge integrity notices.
 
 ### 10. `o9mail.o9` (Native Graphical Email Client Frontend)
+> **Prototype notice:** the inbox is four built-in sample messages,
+> `MailSendOutboxRaw` does not dispatch, the unlock field is not checked, and
+> the DKIM/SPF/DMARC verdicts shown are fixed. The window and layout code is
+> real; the backend wiring is not.
 * **Sovereign Desktop Email Experience**: Full-featured graphical email client built natively in `o9` using Plan 9 `/dev/draw` and `libdraw`. Completely eliminates command-line mail reading while preserving zero-knowledge cryptographic guarantees.
 * **Designing Interfaces (O'Reilly) Architecture**:
   * **Three-Pane Email Reader**:
@@ -223,14 +275,47 @@ Upon successful verification, the session's private view tree is unlocked.
 * **Transport Layer**: AppUser authenticates the client principal to the server; it does not encrypt the 9P wire transport. Only mount `/srv/mailfs` locally or over a secured network channel (such as TLS or a trusted grid network).
 * **Zero-Knowledge Ingress**: `smtpd` uses public-key hybrid encryption (`O9SEAL3`, 1 MiB binary chunks). When an inbound email arrives, it is sealed using the recipient's RSA public key. The daemon has no access to recipient private keys and **cannot read** stored messages after writing them to disk.
 * **At-Rest Vault Encryption**: Mailboxes and account records on disk are encrypted using Monocypher XChaCha20-Poly1305 and Argon2id key derivation. Each user directory (`0700`) contains random opaque `.enc` files (`0600`).
-* **Daemon Restart State**: After a daemon restart, all mailboxes remain locked. Unsealing requires the authenticated client presenting their Factotum credentials. There is no server escrow of user private keys.
+* **Daemon Restart State**: After a daemon restart, all mailboxes remain locked. Unsealing uses the factotum in `mailfs`'s namespace; in the per-user deployment that is the user's own factotum, so `mailfs` stores no private key. A shared multi-user process would require the users' keys in its factotum (escrow).
 * **Enrollment Gate**: The operator controls `trusted_keys.tab`. Arbitrary self-enrollment is rejected to prevent mailbox impersonation.
+* **Outbox Sender Binding**: `outbox/send` requires the message's `From:` address to be the authenticated principal's `<principal>@<domain>`. It adds `From:` when absent, recognizes `From :`, rejects multiple `From:` headers, rejects CR/LF in the subject and recipient fields, and validates every envelope address before signing. A user cannot send DKIM-signed mail as another mailbox.
+* **Inbound From Validation**: `smtpd` requires exactly one real `From:` header in the header block. Missing, duplicate, multi-address, folded-unparseable, or body-only `From:` lines are rejected with `550 5.6.0`; there is no envelope-domain fallback for DMARC.
+* **DKIM Key Custody**: Signing and inbound verification read `<mailRoot>/dkim_<domain>.key` (mode `0600`) and the selector from that file. `/tmp` is never consulted, so a shared temporary directory cannot choose the signing key.
+* **Session Isolation**: The built-in listener forks one process per connection; a stalled client cannot block inbound delivery.
+
+### Key inventory
+
+| Key | Location | Held by the service? | Purpose |
+|---|---|---|---|
+| AppUser public key (per user) | `trusted_keys.tab` (`modulus`, `exponent`) | **Yes — public only (`mailfs` and `smtpd`)** | Verifies the client's challenge signature and selects the mailbox |
+| AppUser private key (per user) | User's factotum (`/mnt/factotum`) | **No** | Unseals `O9SEAL3` message keys; used only through the factotum `mailfs` runs under |
+| DKIM domain private key | `<mailRoot>/dkim_<domain>.key` (mode `0600`) | **Yes — private service key (`mailfs`/`smtpout` sign; `smtpd` reads its modulus)** | Signs outbound mail; `smtpd` reads its public modulus for verification |
+| Vault symmetric key | RAM only, derived from the passphrase and `<user>/salt` | **In memory while unlocked** | Re-seals and opens `O9VAULT3` mail |
+| Sealed message key | Inside each `.enc` file, RSA-sealed | **No — ciphertext only** | Per-message symmetric key |
+| STARTTLS private key | User's factotum (`service=tls`) | **No** | TLS server certificate |
+
+`trusted_keys.tab` is a public enrollment table; no user private key is written
+there. The DKIM key is a domain service key, not a user key: losing it lets an
+attacker sign as the domain, but does not let them read user mail. In the
+per-user deployment `mailfs` uses the user's own factotum; a shared multi-user
+`mailfs` would need each user's private key in its factotum (escrow), which the
+design avoids.
 
 ---
 
 ## Building and Compiling
 
 Requires `o9c` (Objective-9c compiler) on Linux or Plan 9.
+
+> **Toolchain note:** the AppUser facade (`serveAppUsers`) and the
+> `Task.take` / `intstr` builtins must both be present. Use the
+> `feature/latest-appuser` branch of `objective-9c`; older or
+> non-AppUser branches reject one or the other. The `stdlib` symlink in
+> this repository must point at the matching `o9-appuser-rsa/stdlib`.
+>
+> Every generated binary takes the 9P attach name as its **first**
+> argument (`smtpd smtpd …`, `mailfs mailfs …`, `test_sec test_sec`).
+> The runtime shifts argv so user code still sees its first option at
+> `arg(1)`.
 
 ### Step 1: Compile `.o9` to C
 ```bash
@@ -243,7 +328,8 @@ Requires `o9c` (Objective-9c compiler) on Linux or Plan 9.
 ```
 
 ### Step 2: Build on 9front
-On 9front (with native Plan 9 libraries):
+On 9front (with native Plan 9 libraries), using a `libo9.a` built from the
+same `feature/latest-appuser` tree:
 ```rc
 6c -FV -I/usr/scott/include -o smtpd.6 smtpd.c
 6l -o smtpd smtpd.6 /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
@@ -279,23 +365,37 @@ Or run the built-in self-verification test suite headlessly:
 ```rc
 o9mail o9mail
 ```
-The administration panel provides complete control over:
-1. Starting and stopping `smtpd` (inbound engine) and `mailfs` (9P mailbox service).
-2. Generating 2048-bit RSA DKIM keys and inspecting formatted DNS TXT directives.
-3. Managing AppUser recipients and inspecting enrolled public modulus keys.
-4. Monitoring live incoming SMTP handshakes, DMARC wire rejections, and zero-knowledge encryption events.
+The administration panel provides:
+1. Real service status for `smtpd` and `mailfs`; the start/stop controls are
+   still UI-only (see the prototype notice above).
+2. Real 2048-bit RSA DKIM key generation and the actual DNS TXT directives
+   returned by the generator.
+3. An in-memory AppUser recipient inspector; revoke does not yet rewrite
+   `trusted_keys.tab`.
+4. The tail of a real `smtpd` log. Redirect the daemon's stderr to the file
+   the console should read, then pass it as the second argument:
+
+```rc
+smtpd smtpd tcp!*!25 example.org /mail/o9mail/trusted_keys.tab /mail/o9mail /mail/o9mail/spool >[2] /tmp/smtpd.log &
+o9admin o9admin -i /tmp/smtpd.log
+```
 
 ### 1. Generate DKIM Keypair and DNS Records
 ```rc
-o9dkim o9dkim genkey mydomain.org 2026 /mail/o9mail/dkim_mydomain.org.key
+o9dkim o9dkim genkey mydomain.org 2026 /usr/scott/mail/o9mail/dkim_mydomain.org.key
 ```
+The key must live in the mail root as `<mailRoot>/dkim_<domain>.key` with
+mode `0600`. `smtpd` uses it for inbound verification and `mailfs` uses it for
+outbox signing. The selector is read from the key file's `selector=` field;
+`-sel` overrides it when given. `/tmp` is never consulted for a DKIM key.
 This generates the private key and displays the exact DNS records to publish:
 * **DKIM**: `2026._domainkey.mydomain.org IN TXT "v=DKIM1; k=rsa; p=..."`
 * **SPF**: `mydomain.org IN TXT "v=spf1 mx a -all"`
 * **DMARC**: `_dmarc.mydomain.org IN TXT "v=DMARC1; p=reject; rua=mailto:postmaster@mydomain.org"`
 
 ### 2. Enroll Recipients
-Create the trusted keys table and enroll authorized mailbox recipients:
+Create the public enrollment table and enroll authorized mailbox recipients
+(only the public modulus and exponent are stored):
 ```rc
 cat <<! > /mail/o9mail/trusted_keys.tab
 schema=o9mail_keys_v1
@@ -319,6 +419,13 @@ second is the SMTP listen address. `smtpd` accepts multiple `RCPT TO`
 recipients per transaction, rejects recipient domains other than its configured
 domain, and adds `Received:`, `Date:`, and `Message-ID:` headers when the
 sender omitted them. Unenrolled recipients get one durable spool file each.
+
+> **Dual-stack note:** on 9front, `tcp!*!port` resolves to the IPv6
+> wildcard. `smtpd` now also forks a child listener bound to the host's
+> IPv4 address (`ip=` in `/net/ndb`), using the app name `<app>-v4`, so
+> both stacks are served. Passing a specific address
+> (`tcp!192.0.2.10!25`) starts only that one listener.
+
 The DATA payload is streamed to a temporary spool file (250 MiB default, the
 limit advertised in `EHLO`), so large messages are not copied line by line;
 connections idle for five minutes are dropped. Deployments that advertise a
@@ -364,9 +471,13 @@ cat /tmp/tlskey > /mnt/factotum/ctl
 Without the certificate argument, `smtpd` does not advertise or accept
 STARTTLS. Client certificates are not requested.
 
-The built-in listener handles one session at a time, relying on the five-minute
-idle timeout to release a stuck client. For concurrent sessions, run one
-process per connection with `aux/listen1` and the `-session` mode:
+The built-in listener forks a `smtpd -session` process for each accepted
+connection, so an idle client cannot block new mail. The five-minute idle
+timeout still releases stuck sessions. Each listener caps concurrent session processes at 64 by default and rejects
+further connections with `421 4.7.0 too many concurrent sessions`; set the
+cap with the optional final argument (9th word including the app name).
+Dual-stack service has one cap per listener.
+An external listener remains supported with `aux/listen1` and `-session`:
 
 ```rc
 aux/listen1 -t tcp!*!25 /usr/scott/bin/amd64/smtpd smtpd -session \
@@ -377,7 +488,9 @@ aux/listen1 -t tcp!*!25 /usr/scott/bin/amd64/smtpd smtpd -session \
 `-t` keeps the listener running as the invoking user so it can read the
 factotum key and write the spool; start it as a dedicated mail user. In this
 mode `aux/listen1` supplies the connection on fd 0, logs go to the listener's
-stderr, and each connection gets its own `smtpd` process.
+stderr, and each connection gets its own `smtpd` process. Session mode does not
+fork the IPv4 child; `tcp!*!25` there binds the IPv6 wildcard only, so start a
+second `aux/listen1` with the IPv4 address for dual-stack service.
 
 ### 4. Start the 9P Mailbox Service
 ```rc
@@ -428,6 +541,10 @@ Mount the mailbox filesystem inside your authenticated session:
 # Load private key into factotum
 cat /usr/scott/keyring/alice.key > /mnt/factotum/ctl
 
+# A single-key factotum works untagged. If it holds keys for several users,
+# tag this key with user=alice (and service=appuser app=o9mail) so mailfs
+# selects the right one.
+
 # Mount synthetic filesystem
 mount /srv/mailfs /mail
 
@@ -473,9 +590,59 @@ o9admin o9admin
 
 ## Verification & Testing
 
-A complete automated unit and integration suite is included:
-* **`test_sec.o9`**: Verifies DKIM RSA signing, verification, relaxed canonicalization, SPF resolution, and DMARC alignment.
-* **`test_mailfs_dkim.rc`**: Full end-to-end integration test validating Factotum challenge-response authentication, 9P outbox staging, DKIM auto-signing, SMTP receipt, DMARC policy check, and zero-knowledge vault sealing.
+The core suites are standalone binaries (run them with the app name as the
+first argument):
+
+* **`test_sec.o9`**: DKIM RSA signing and verification (RFC 6376), relaxed
+  canonicalization, streaming verification from a spool file, SPF, and DMARC
+  alignment. It also includes a large-body regression: a body with bare LF line
+  endings and a 12 KiB header must verify, printing `BIG_DKIM_PASS`.
+* **`test_vault_chunk.o9`**: seals and reopens a multi-megabyte plaintext with
+  the chunked `O9VAULT3` format and prints `MATCH`.
+* **`test_seal2.o9`**: unseals an O9SEAL3 file through factotum and checks
+  ranged reads across a 1 MiB chunk boundary.
+* **`test_from.o9`**: checks outbox sender binding (`From:` must be the
+  principal), mixed-address rejection, `X-Foo-From:` handling, and CR/LF
+  validation for subjects and recipients.
+* **`test_dkim_canon.o9`**: interop check against an independent RFC 6376
+  implementation. It verifies all four canonicalization combinations, an
+  absent `c=` tag, a single `c=` value, duplicate `Received:` headers, a
+  tampered body, and a non-standard top-down duplicate signature, then signs
+  with both the in-memory and streaming signers.
+
+```rc
+# after building the tests beside the daemons
+./test_sec test_sec
+./test_vault_chunk test_vault_chunk
+./test_seal2 test_seal2 alice /path/to/<mid>.enc
+./test_from test_from
+./test_dkim_canon test_dkim_canon
+```
+
+**`test_spf.o9`** is the live SPF check. It covers `ip4`, `ip6` (including
+IPv4-mapped clients), `a`, `mx`, `exists:`, `include:`, `redirect=`, an
+unknown mechanism, and real `gmail.com`/`google.com` records over IPv4 and
+IPv6. It needs working DNS and is not part of the offline self-tests.
+
+**`test_dkim_canon.o9`** needs fixtures from `test/dkim_oracle.py`, an
+independent Python implementation that shares no code with o9mail:
+
+```rc
+# on the host, in the build tree
+python3 test/dkim_oracle.py /home/scott/Repo/o9mail-build/oracle
+# on 9front, with that tree mounted at /n/repo
+./test_dkim_canon test_dkim_canon
+# back on the host, verify o9mail's own signatures
+python3 test/dkim_oracle.py /home/scott/Repo/o9mail-build/oracle --verify-only
+```
+
+The oracle produces a Plan 9 factotum key, the signed fixtures, and a second
+key with an OpenSSL-style `!c2` that the signer must refuse.
+
+Live integration helpers live in `test/`: `live_imaps.py`,
+`live_starttls.py`, `live_smtp_queue.rc`, and `test_mailfs_qemu.py`. They need
+an external IMAPS/SMTP peer or a disposable 9front VM; they are not part of the
+offline self-tests.
 
 ---
 

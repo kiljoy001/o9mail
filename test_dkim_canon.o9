@@ -1,0 +1,128 @@
+// DKIM canonicalization and duplicate-header interop tests.
+//
+// The oracle/ directory is written by an independent Python RFC 6376
+// implementation (test/dkim_oracle.py) and holds messages signed with
+// simple/simple, relaxed/relaxed, both mixed modes, an absent c= tag, a
+// single c= value, a tampered body, and a non-standard top-down duplicate
+// selection.  o9mail must accept the valid ones and reject the last two.
+import "stdlib/file.o9";
+import "security.o9";
+
+function readFile(string p) string {
+    File f = new File(p);
+    return f.read();
+}
+
+function verdictFile(string p, string kd) string {
+    Task<string> rf = spawn readFile(p);
+    string message = rf.await();
+    if(message == nil) {
+        return "READFAIL";
+    }
+    Task<string> t = spawn DkimVerifyMessage(message, kd);
+    string r = t.await();
+    if(r == nil) {
+        return "NIL";
+    }
+    String s = new String(r);
+    return s.line(0);
+}
+
+main {
+    string kd = "/n/repo/o9mail-build/oracle";
+
+    Task<string> v1 = spawn verdictFile(cat(kd, "/simple_simple.eml"), kd);
+    print("oracle simple_simple=", v1.await(), "\n");
+    Task<string> v2 = spawn verdictFile(cat(kd, "/relaxed_relaxed.eml"), kd);
+    print("oracle relaxed_relaxed=", v2.await(), "\n");
+    Task<string> v3 = spawn verdictFile(cat(kd, "/simple_relaxed.eml"), kd);
+    print("oracle simple_relaxed=", v3.await(), "\n");
+    Task<string> v4 = spawn verdictFile(cat(kd, "/relaxed_simple.eml"), kd);
+    print("oracle relaxed_simple=", v4.await(), "\n");
+    Task<string> f1 = spawn verdictFile(cat(kd, "/folded_b_relaxed.eml"), kd);
+    print("oracle folded_b_relaxed=", f1.await(), "\n");
+    Task<string> f2 = spawn verdictFile(cat(kd, "/folded_b_simple.eml"), kd);
+    print("oracle folded_b_simple=", f2.await(), "\n");
+    Task<string> v5 = spawn verdictFile(cat(kd, "/notag.eml"), kd);
+    print("oracle notag=", v5.await(), "\n");
+    Task<string> v6 = spawn verdictFile(cat(kd, "/single_c.eml"), kd);
+    print("oracle single_c=", v6.await(), "\n");
+    Task<string> v7 = spawn verdictFile(cat(kd, "/tampered.eml"), kd);
+    print("oracle tampered=", v7.await(), "\n");
+    Task<string> v8 = spawn verdictFile(cat(kd, "/topdown.eml"), kd);
+    print("oracle topdown=", v8.await(), "\n");
+
+    string raw = "Received: from one.test.local by two.test.local; Wed, 25 Nov 2026 10:00:00 +0000\r\nReceived: from zero.test.local by one.test.local; Wed, 25 Nov 2026 09:59:00 +0000\r\nFrom: Alice <alice@Test.LOCAL>\r\nTo: bob@test.local\r\nSubject: Signer\r\n\tduplicate probe\r\nDate: Wed, 25 Nov 2026 10:00:00 +0000\r\nMessage-ID: <dup-2@test.local>\r\n\r\nbody line one\r\nbody  line  two\r\n\r\nbody after empty line\r\n";
+    string names = "received:received:from:to:subject:date:message-id";
+    string key = cat(kd, "/dkim_test.local.key");
+
+    Task<string> sold = spawn DkimSignEx("dev9p.rentonsoftworks.coin", "2026", "/tmp/dkim_dev9p.rentonsoftworks.coin.key", raw, names, 1);
+    string oldSigned = sold.await();
+    if(oldSigned != nil) {
+        Task<string> ovr = spawn DkimVerifyMessage(oldSigned, "/tmp");
+        string orep = ovr.await();
+        String ors = new String(orep);
+        print("oldsign-verify=", ors.line(0), "\n");
+    } else {
+        print("oldsign=nil\n");
+    }
+
+    Task<string> s1 = spawn DkimSignEx("test.local", "sel1", key, raw, names, 1);
+    string signedSimple = s1.await();
+    if(signedSimple != nil) {
+        print("sign-simple=ok\n");
+        File o1 = new File(cat(kd, "/out-simple.eml"));
+        o1.write(signedSimple);
+        Task<string> vr = spawn DkimVerifyMessage(signedSimple, kd);
+        string rep = vr.await();
+        String rs = new String(rep);
+        print("sign-simple-verify=", rs.line(0), "\n");
+    } else {
+        print("sign-simple=nil\n");
+    }
+
+    string badkey = cat(kd, "/dkim_badc2.local.key");
+    Task<string> sb = spawn DkimSignEx("test.local", "sel1", badkey, raw, names, 1);
+    string badSigned = sb.await();
+    if(badSigned == nil) {
+        print("badc2-refused=ok\n");
+    } else {
+        print("badc2-refused=FAIL\n");
+    }
+
+    File rf = new File(cat(kd, "/in-raw.eml"));
+    rf.write(raw);
+    Task<int64> fs1 = spawn DkimSignFileExRaw("test.local", "sel1", key,
+        cat(kd, "/in-raw.eml"), cat(kd, "/out-file-simple.eml"), names, 1);
+    int64 fs1ok = fs1.await();
+    if(fs1ok == 0) {
+        Task<string> fv1 = spawn verdictFile(cat(kd, "/out-file-simple.eml"), kd);
+        print("file-sign-simple-verify=", fv1.await(), "\n");
+    } else {
+        print("file-sign-simple-verify=FAIL\n");
+    }
+
+    Task<int64> fs2 = spawn DkimSignFileExRaw("test.local", "sel1", key,
+        cat(kd, "/in-raw.eml"), cat(kd, "/out-file-relaxed.eml"), names, 0);
+    int64 fs2ok = fs2.await();
+    if(fs2ok == 0) {
+        Task<string> fv2 = spawn verdictFile(cat(kd, "/out-file-relaxed.eml"), kd);
+        print("file-sign-relaxed-verify=", fv2.await(), "\n");
+    } else {
+        print("file-sign-relaxed-verify=FAIL\n");
+    }
+
+    Task<string> s2 = spawn DkimSignEx("test.local", "sel1", key, raw, names, 0);
+    string signedRelaxed = s2.await();
+    if(signedRelaxed != nil) {
+        print("sign-relaxed=ok\n");
+        File o2 = new File(cat(kd, "/out-relaxed.eml"));
+        o2.write(signedRelaxed);
+        Task<string> vr = spawn DkimVerifyMessage(signedRelaxed, kd);
+        string rep = vr.await();
+        String rs = new String(rep);
+        print("sign-relaxed-verify=", rs.line(0), "\n");
+    } else {
+        print("sign-relaxed=nil\n");
+    }
+}

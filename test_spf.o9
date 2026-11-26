@@ -1,0 +1,78 @@
+// Live SPF mechanism tests; requires working DNS for the A/MX/exists checks.
+// The ip4/ip6/unknown-mechanism cases are deterministic.
+
+import "security.o9";
+
+function evalLine(string ip, string dom, string rec) string {
+    Task<string> t = spawn SpfEvalRecordRaw(ip, dom, rec);
+    string r = t.await();
+    if(r == nil) {
+        return "nil";
+    }
+    String s = new String(r);
+    string kind = s.line(0);
+    if(cmp(kind, "result") == 0) {
+        return s.line(1);
+    }
+    return kind;
+}
+
+function verifyLine(string ip, string dom) string {
+    Task<string> t = spawn SpfVerifyClient(ip, dom);
+    return t.await();
+}
+
+main {
+    print("eval-ip4-pass=", spawn evalLine("74.125.1.2", "x", "v=spf1 ip4:74.125.0.0/16 ~all").await(), "\n");
+    print("eval-ip4-soft=", spawn evalLine("8.8.8.8", "x", "v=spf1 ip4:74.125.0.0/16 ~all").await(), "\n");
+    print("eval-ip6-pass=", spawn evalLine("2607:f8b0:400a:801::200e", "x", "v=spf1 ip6:2607:f8b0:400a:801::/64 -all").await(), "\n");
+    print("eval-ip6-fail=", spawn evalLine("2607:f8b0:400a:802::1", "x", "v=spf1 ip6:2607:f8b0:400a:801::/64 -all").await(), "\n");
+    print("eval-ip6-mapped=", spawn evalLine("::ffff:192.0.2.5", "x", "v=spf1 ip6:::ffff:192.0.2.0/120 -all").await(), "\n");
+    print("eval-v4-in-v6=", spawn evalLine("192.0.2.5", "x", "v=spf1 ip6:::ffff:192.0.2.0/120 -all").await(), "\n");
+    print("eval-mapped-ip4=", spawn evalLine("::ffff:192.0.2.5", "x", "v=spf1 ip4:192.0.2.0/24 -all").await(), "\n");
+    print("eval-badprefix4=", spawn evalLine("1.2.3.4", "x", "v=spf1 ip4:1.2.3.0/xx -all").await(), "\n");
+    print("eval-badprefix6=", spawn evalLine("2001:db8::1", "x", "v=spf1 ip6:2001:db8::/xx -all").await(), "\n");
+    print("eval-unknown=", spawn evalLine("192.0.2.5", "x", "v=spf1 foo:bar -all").await(), "\n");
+    print("eval-include=", spawn evalLine("1.2.3.4", "x", "v=spf1 include:example.com ~all").await(), "\n");
+    print("eval-redirect=", spawn evalLine("1.2.3.4", "x", "v=spf1 redirect=_spf.google.com").await(), "\n");
+
+    Task<string> a1 = spawn SpfDnsFirstRaw("one.one.one.one", "ip");
+    string ip1 = a1.await();
+    if(ip1 == nil) {
+        print("a-mech=SKIP no A record\n");
+    } else {
+        print("a-ip=", ip1, "\n");
+        print("eval-a-pass=", spawn evalLine(ip1, "one.one.one.one", "v=spf1 a -all").await(), "\n");
+        print("eval-a-prefix=", spawn evalLine(ip1, "x", "v=spf1 a:one.one.one.one/24 -all").await(), "\n");
+        print("eval-a-fail=", spawn evalLine("8.8.8.8", "one.one.one.one", "v=spf1 a -all").await(), "\n");
+        print("eval-a-badprefix=", spawn evalLine(ip1, "x", "v=spf1 a:one.one.one.one/xx -all").await(), "\n");
+    }
+
+    Task<string> mx = spawn SpfDnsFirstRaw("gmail.com", "mx");
+    string mxv = mx.await();
+    if(mxv == nil) {
+        print("mx-mech=SKIP no MX record\n");
+    } else {
+        String ms = new String(mxv);
+        string host = ms.after(" ");
+        Task<string> mxa = spawn SpfDnsFirstRaw(host, "ip");
+        string mxip = mxa.await();
+        if(mxip == nil) {
+            print("mx-mech=SKIP no address for ", host, "\n");
+        } else {
+            print("mx-host=", host, " ip=", mxip, "\n");
+            print("eval-mx-pass=", spawn evalLine(mxip, "gmail.com", "v=spf1 mx -all").await(), "\n");
+            print("eval-mx-fail=", spawn evalLine("8.8.8.8", "gmail.com", "v=spf1 mx -all").await(), "\n");
+        }
+    }
+
+    print("eval-exists-pass=", spawn evalLine("8.8.8.8", "one.one.one.one", "v=spf1 exists:one.one.one.one -all").await(), "\n");
+    print("eval-exists-fail=", spawn evalLine("8.8.8.8", "x", "v=spf1 exists:no-such-name.invalid -all").await(), "\n");
+
+    print("spf-gmail-pass=", spawn verifyLine("74.125.1.2", "gmail.com").await(), "\n");
+    print("spf-gmail-soft=", spawn verifyLine("8.8.8.8", "gmail.com").await(), "\n");
+    print("spf-google-include=", spawn verifyLine("209.85.128.1", "google.com").await(), "\n");
+    print("spf-google-v6-pass=", spawn verifyLine("2a00:1450:4864::1", "google.com").await(), "\n");
+    print("spf-google-v6-soft=", spawn verifyLine("2001:db8::1", "google.com").await(), "\n");
+    print("spf-loopback=", spawn verifyLine("127.0.0.1", "localhost").await(), "\n");
+}

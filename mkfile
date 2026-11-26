@@ -34,6 +34,28 @@ o9admin: o9admin.$O
 o9mail: o9mail.$O
 	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libdraw.a /amd64/lib/libmemdraw.a /amd64/lib/libmemlayer.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
 
+test_sec: test_sec.$O
+	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
+
+test_vault_chunk: test_vault_chunk.$O
+	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
+
+test_seal2: test_seal2.$O
+	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
+
+test_from: test_from.$O
+	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
+
+test_spf: test_spf.$O
+	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
+
+test_dkim_canon: test_dkim_canon.$O
+	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
+
+tests:V: test_sec test_vault_chunk test_seal2 test_from
+
+live-tests:V: test_spf test_dkim_canon
+
 install:V: all
 	cp $TARG $BIN/
 

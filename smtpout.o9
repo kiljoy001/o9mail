@@ -183,7 +183,12 @@ class SmtpOut {
     }
 
     method string deliver(string smarthost, int64 port, string localDomain, string sender, string to, string rfc822, string pinFile) {
-        Task<string> t = spawn SmtpDeliverRaw(smarthost, port, localDomain, sender, to, rfc822, pinFile);
+        Task<string> t = spawn SmtpDeliverRaw(smarthost, port, localDomain, sender, to, rfc822, "", 0, pinFile);
+        return t.await();
+    }
+
+    method string deliverFile(string smarthost, int64 port, string localDomain, string sender, string to, string path, string pinFile) {
+        Task<string> t = spawn SmtpDeliverRaw(smarthost, port, localDomain, sender, to, "", path, 0, pinFile);
         return t.await();
     }
 
@@ -215,7 +220,7 @@ main {
     string to = "";
     string msgPath = "-";
     string keyPath = "";
-    string selector = "2026";
+    string selector = "";
     string queueDir = "/tmp/o9queue";
     string pinFile = "";
 
@@ -269,83 +274,128 @@ main {
     if(len(sender) == 0 || len(to) == 0) {
         print("usage: smtpout [-s smarthost] [-p port] [-d domain] [-k keyfile] [-sel selector] [-q queuedir] [-pin pinfile] FROM TO [MESSAGE_FILE]\n");
     } else {
-        string body = client.readInput(msgPath);
-        if(body == nil || len(body) == 0) {
+        string inPath = msgPath;
+        bool tempIn = false;
+        if(cmp(msgPath, "-") == 0 || len(msgPath) == 0) {
+            Task<string> inTask = spawn SmtpInputPathRaw(msgPath);
+            inPath = inTask.await();
+            tempIn = true;
+        }
+        if(len(inPath) == 0) {
             print("smtpout: error: empty message body\n");
         } else {
-            Task<string> hdrTask = spawn SmtpEnsureHeadersRaw(body, domain);
-            body = hdrTask.take();
-            // Auto-discover DKIM key if not explicitly provided
-            if(len(keyPath) == 0) {
-                string cand1 = cat(cat("/mail/o9mail/dkim_", domain), ".key");
-                string cand2 = cat(cat("/tmp/dkim_", domain), ".key");
-                string cand3 = "/mail/o9mail/dkim.key";
-                if(client.keyExists(cand1)) {
-                    keyPath = cand1;
-                } else if(client.keyExists(cand2)) {
-                    keyPath = cand2;
-                } else if(client.keyExists(cand3)) {
-                    keyPath = cand3;
+            string hdrPath = cat("/tmp/o9send-hdr-", salt());
+            Task<string> dateTask = spawn SmtpDateRaw();
+            string date = dateTask.await();
+            string msgid = cat(cat("<", salt()), cat(".", cat(domain, ">")));
+            Task<int64> hdrTask = spawn SmtpEnsureHeadersFileRaw(inPath, hdrPath, date, msgid);
+            int64 hdrOk = hdrTask.await();
+            if(hdrOk != 0) {
+                print("smtpout: error: cannot prepare message headers\n");
+            } else {
+                // Auto-discover DKIM key if not explicitly provided
+                if(len(keyPath) == 0) {
+                    string cand1 = cat(cat("/mail/o9mail/dkim_", domain), ".key");
+                    string cand3 = "/mail/o9mail/dkim.key";
+                    if(client.keyExists(cand1)) {
+                        keyPath = cand1;
+                    } else if(client.keyExists(cand3)) {
+                        keyPath = cand3;
+                    }
                 }
-            }
 
-            if(len(keyPath) > 0) {
-                print("smtpout: signing message with DKIM (selector: ", selector, ", key: ", keyPath, ")\n");
-                Task<string> signTask = spawn DkimSignMessage(domain, selector, keyPath, body);
-                string signedMsg = signTask.await();
-                if(signedMsg != nil && len(signedMsg) > 0) {
-                    body = signedMsg;
-                }
-            }
-
-            if(len(smarthost) > 0) {
-                // One transaction through the smarthost with every RCPT.
-                string err = client.deliver(smarthost, port, domain, sender, to, body, pinFile);
-                if(err != nil && len(err) > 0) {
-                    print("smtpout: delivery failed: ", err, "\n");
-                    if(len(queueDir) > 0) {
-                        string qid = salt();
-                        Task<int64> q = spawn SmtpQueueWriteRaw(queueDir, qid, sender, to, body);
-                        if(q.take() >= 0) {
-                            print("smtpout: queued as ", qid, " in ", queueDir, "\n");
+                string sendPath = hdrPath;
+                bool signedTemp = false;
+                if(len(keyPath) > 0) {
+                    if(len(selector) == 0) {
+                        Task<string> selTask = spawn DkimSelectorRaw(keyPath);
+                        string s = selTask.await();
+                        if(s != nil && len(s) > 0) {
+                            selector = s;
+                        } else {
+                            selector = "2026";
                         }
+                    }
+                    print("smtpout: signing message with DKIM (selector: ", selector, ", key: ", keyPath, ")\n");
+                    string signedPath = cat("/tmp/o9send-signed-", salt());
+                    Task<int64> signTask = spawn DkimSignFileRaw(domain, selector, keyPath, hdrPath, signedPath);
+                    int64 signOk = signTask.await();
+                    if(signOk == 0) {
+                        sendPath = signedPath;
+                        signedTemp = true;
+                    } else {
+                        print("smtpout: error: DKIM signing failed; sending unsigned\n");
+                    }
+                }
+
+                if(len(smarthost) > 0) {
+                    // One transaction through the smarthost with every RCPT.
+                    string err = client.deliverFile(smarthost, port, domain, sender, to, sendPath, pinFile);
+                    if(err != nil && len(err) > 0) {
+                        print("smtpout: delivery failed: ", err, "\n");
+                        String errText = new String(err);
+                        bool permanent = errText.startsWith("5");
+                        if(permanent) {
+                            print("smtpout: permanent failure; not queued\n");
+                        } else if(len(queueDir) > 0) {
+                            string qid = salt();
+                            Task<int64> q = spawn SmtpQueueWriteFileRaw(queueDir, qid, sender, to, sendPath, 0);
+                            if(q.take() >= 0) {
+                                print("smtpout: queued as ", qid, " in ", queueDir, "\n");
+                            }
+                        }
+                    } else {
+                        print("smtpout: message delivered successfully to ", to, "\n");
                     }
                 } else {
-                    print("smtpout: message delivered successfully to ", to, "\n");
-                }
-            } else {
-                // Direct MX delivery: group by recipient so each domain gets
-                // its own MX transaction.
-                String recipientList = new String(to);
-                int64 recipientCount = recipientList.count(",") + 1;
-                int64 failed = 0;
-                int64 ri = 0;
-                while(ri < recipientCount) {
-                    string one = recipientList.field(",", ri);
-                    String trimmed = new String(one);
-                    one = trimmed.trim();
-                    if(len(one) > 0) {
-                        string err = client.deliver(smarthost, port, domain, sender, one, body, pinFile);
-                        if(err != nil && len(err) > 0) {
-                            print("smtpout: delivery to ", one, " failed: ", err, "\n");
-                            failed = failed + 1;
-                            if(len(queueDir) > 0) {
-                                string qid = salt();
-                                Task<int64> q = spawn SmtpQueueWriteRaw(queueDir, qid, sender, one, body);
-                                if(q.take() >= 0) {
-                                    print("smtpout: queued as ", qid, " in ", queueDir, "\n");
+                    // Direct MX delivery: group by recipient so each domain gets
+                    // its own MX transaction.
+                    String recipientList = new String(to);
+                    int64 recipientCount = recipientList.count(",") + 1;
+                    int64 failed = 0;
+                    int64 ri = 0;
+                    while(ri < recipientCount) {
+                        string one = recipientList.field(",", ri);
+                        String trimmed = new String(one);
+                        one = trimmed.trim();
+                        if(len(one) > 0) {
+                            string err = client.deliverFile(smarthost, port, domain, sender, one, sendPath, pinFile);
+                            if(err != nil && len(err) > 0) {
+                                print("smtpout: delivery to ", one, " failed: ", err, "\n");
+                                failed = failed + 1;
+                                String errText = new String(err);
+                                bool permanent = errText.startsWith("5");
+                                if(permanent) {
+                                    print("smtpout: permanent failure for ", one, "; not queued\n");
+                                } else if(len(queueDir) > 0) {
+                                    string qid = salt();
+                                    Task<int64> q = spawn SmtpQueueWriteFileRaw(queueDir, qid, sender, one, sendPath, 0);
+                                    if(q.take() >= 0) {
+                                        print("smtpout: queued as ", qid, " in ", queueDir, "\n");
+                                    }
                                 }
+                            } else {
+                                print("smtpout: message delivered successfully to ", one, "\n");
                             }
-                        } else {
-                            print("smtpout: message delivered successfully to ", one, "\n");
                         }
+                        ri = ri + 1;
                     }
-                    ri = ri + 1;
+                    if(failed > 0) {
+                        print("smtpout: ", failed, " recipient(s) failed\n");
+                    }
                 }
-                if(failed > 0) {
-                    print("smtpout: ", failed, " recipient(s) failed\n");
+
+                if(signedTemp) {
+                    Task<int64> rmSigned = spawn SmtpRemoveRaw(sendPath);
+                    rmSigned.await();
                 }
+                Task<int64> rmHdr = spawn SmtpRemoveRaw(hdrPath);
+                rmHdr.await();
             }
+        }
+        if(tempIn) {
+            Task<int64> rmIn = spawn SmtpRemoveRaw(inPath);
+            rmIn.await();
         }
     }
 }

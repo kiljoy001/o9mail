@@ -1,7 +1,7 @@
 // Round-trip check for the chunked O9SEAL2 inbox format.
 //
 // This is a live test: the matching AppUser RSA private key must be in
-// factotum, and FILE must be an O9SEAL2 .enc written by smtpd. Run it from the
+// factotum (tagged user=USER), and FILE must be an O9SEAL2 .enc written by smtpd. Run it from the
 // project root so `import "mailfs.o9"` resolves:
 //
 //   o9c test_seal2.o9 > test_seal2.c

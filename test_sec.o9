@@ -38,7 +38,7 @@ main {
     print("Signed message:\n", signedMsg, "\n");
 
     print("2. Verifying DKIM signature...\n");
-    Task<string> verTask = spawn DkimVerifyMessage(signedMsg);
+    Task<string> verTask = spawn DkimVerifyMessage(signedMsg, "/tmp");
     string report = verTask.await();
     print("Verification report:\n", report, "\n");
 
@@ -47,7 +47,7 @@ main {
     writeTask.await();
     String signedString = new String(signedMsg);
     string head = signedString.slice(0, 4096);
-    Task<string> fileVerTask = spawn DkimVerifyFile(head, "/tmp/o9dkim-test.eml");
+    Task<string> fileVerTask = spawn DkimVerifyFile(head, "/tmp/o9dkim-test.eml", "/tmp");
     string fileReport = fileVerTask.await();
     print("Streaming verification report:\n", fileReport, "\n");
 
@@ -60,4 +60,81 @@ main {
     Task<string> dmarcTask = spawn DmarcEvaluatePolicy(domain, domain, spfRes, domain, "pass");
     string dmarcReport = dmarcTask.await();
     print("DMARC report:\n", dmarcReport, "\n");
+
+    // Regression: a large body with bare LF line endings must not overflow
+    // the relaxed canonicalization buffer, and a long header must not
+    // overflow the header signing buffer.
+    print("5. Large DKIM message (LF body, long header)...\n");    string block = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+    int64 j = 0;
+    while(j < 12) {
+        block = cat(block, block);
+        j = j + 1;
+    }
+    string longsub = "Large body regression ";
+    j = 0;
+    while(j < 9) {
+        longsub = cat(longsub, longsub);
+        j = j + 1;
+    }
+    string big = "From: alice@";
+    big = cat(big, domain);
+    big = cat(big, "\nTo: alice@");
+    big = cat(big, domain);
+    big = cat(big, "\nSubject: ");
+    big = cat(big, longsub);
+    big = cat(big, "\nDate: Fri, 31 Oct 2026 10:24:12 -0700\nMessage-ID: <big-test@");
+    big = cat(big, domain);
+    big = cat(big, ">\n\n");
+    j = 0;
+    while(j < 8) {
+        big = cat(big, block);
+        j = j + 1;
+    }
+    print("big message len=", len(big), "\n");
+    Task<string> bigSignTask = spawn DkimSignMessage(domain, selector, keyPath, big);
+    string bigSigned = bigSignTask.await();
+    if(bigSigned == nil) {
+        print("BIG_DKIM_FAIL sign\n");
+    } else {
+        print("big signed len=", len(bigSigned), "\n");
+        Task<string> bigVerTask = spawn DkimVerifyMessage(bigSigned, "/tmp");
+        string bigReport = bigVerTask.await();
+        print("big verify report:\n", bigReport, "\n");
+        if(bigReport != nil) {
+            String bigReportString = new String(bigReport);
+            if(bigReportString.startsWith("pass")) {
+                print("BIG_DKIM_PASS\n");
+            } else {
+                print("BIG_DKIM_FAIL verify\n");
+            }
+        } else {
+            print("BIG_DKIM_FAIL verify\n");
+        }
+    }
+
+    print("6. Folded header and body decoy...\n");
+    string fold = "From: alice@";
+    fold = cat(fold, domain);
+    fold = cat(fold, "\nTo: alice@");
+    fold = cat(fold, domain);
+    fold = cat(fold, "\nSubject: Folded\n header value here\n\nbody line\nSubject: decoy in body\n");
+    Task<string> foldSignTask = spawn DkimSignMessage(domain, selector, keyPath, fold);
+    string foldSigned = foldSignTask.await();
+    if(foldSigned == nil) {
+        print("FOLD_DKIM_FAIL sign\n");
+    } else {
+        Task<string> foldVerTask = spawn DkimVerifyMessage(foldSigned, "/tmp");
+        string foldReport = foldVerTask.await();
+        print("fold verify report:\n", foldReport, "\n");
+        if(foldReport != nil) {
+            String foldString = new String(foldReport);
+            if(foldString.startsWith("pass")) {
+                print("FOLD_DKIM_PASS\n");
+            } else {
+                print("FOLD_DKIM_FAIL\n");
+            }
+        } else {
+            print("FOLD_DKIM_FAIL\n");
+        }
+    }
 }

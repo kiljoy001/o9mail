@@ -1,0 +1,108 @@
+import "smtpclient.o9";
+import "security.o9";
+
+main {
+    string expected = "alice@test.local";
+
+    string bad = "From: ceo@test.local\nTo: x@y\n\nbody\n";
+    Task<string> t1 = spawn SmtpEnforceFromRaw(bad, expected);
+    string r1 = t1.await();
+    if(r1 == nil) {
+        print("SPOOF_REJECTED\n");
+    } else {
+        print("SPOOF_ACCEPTED\n");
+    }
+
+    string good = "From: Alice <alice@test.local>\nTo: x@y\n\nbody\n";
+    Task<string> t2 = spawn SmtpEnforceFromRaw(good, expected);
+    string r2 = t2.await();
+    if(r2 != nil) {
+        print("GOOD_ACCEPTED\n");
+    } else {
+        print("GOOD_REJECTED\n");
+    }
+
+    string none = "Subject: hi\n\nbody\n";
+    Task<string> t3 = spawn SmtpEnforceFromRaw(none, expected);
+    string r3 = t3.await();
+    if(r3 != nil) {
+        print("FROM_ADDED ", r3, "\n");
+    } else {
+        print("ADD_FAILED\n");
+    }
+
+    string mixed = "From: ceo@test.local <alice@test.local>\nTo: x@y\n\nbody\n";
+    Task<string> t4 = spawn SmtpEnforceFromRaw(mixed, expected);
+    string r4 = t4.await();
+    if(r4 == nil) {
+        print("MIXED_REJECTED\n");
+    } else {
+        print("MIXED_ACCEPTED\n");
+    }
+
+    Task<int64> v1 = spawn SmtpValidListRaw("a@b,c@d");
+    print("list-ok=", v1.await(), "\n");
+    Task<int64> v2 = spawn SmtpValidListRaw("a@b\r\nRCPT TO:<x@y>");
+    print("list-bad=", v2.await(), "\n");
+    Task<int64> v3 = spawn SmtpSingleLineRaw("ok");
+    print("line-ok=", v3.await(), "\n");
+    Task<int64> v4 = spawn SmtpSingleLineRaw("bad\nline");
+    print("line-bad=", v4.await(), "\n");
+
+    string spoof = "X-Foo-From: a@attacker.com\nFrom: ceo@bank.com\nSubject: x\n\n";
+    Task<string> f1 = spawn FromHeaderDomainRaw(spoof);
+    print("from-spoof=", f1.await(), "\n");
+
+    string plain = "From: Alice <alice@Bank.COM>\n\n";
+    Task<string> f2 = spawn FromHeaderDomainRaw(plain);
+    print("from-plain=", f2.await(), "\n");
+
+    string multi = "From: ceo@bank.com, me@attacker.com\n\n";
+    Task<string> f3 = spawn FromHeaderDomainRaw(multi);
+    string mr3 = f3.await();
+    if(mr3 == nil) { print("from-multi=NIL\n"); } else { print("from-multi=", mr3, "\n"); }
+
+    string folded = "From:\n ceo@bank.com\n\n";
+    Task<string> f4 = spawn FromHeaderDomainRaw(folded);
+    string mr4 = f4.await();
+    if(mr4 == nil) { print("from-folded=NIL\n"); } else { print("from-folded=", mr4, "\n"); }
+
+    string bodyfrom = "Subject: x\n\nFrom: ceo@bank.com\n";
+    Task<string> f5 = spawn FromHeaderDomainRaw(bodyfrom);
+    string mr5 = f5.await();
+    if(mr5 == nil) { print("from-body=NIL\n"); } else { print("from-body=", mr5, "\n"); }
+
+    string two = "From: a@bank.com\nFrom: b@attack.com\n\n";
+    Task<string> f6 = spawn FromHeaderDomainRaw(two);
+    string mr6 = f6.await();
+    if(mr6 == nil) { print("from-two=NIL\n"); } else { print("from-two=", mr6, "\n"); }
+
+    string spaced = "From : ceo@bank.com\n\n";
+    Task<string> f7 = spawn FromHeaderDomainRaw(spaced);
+    string mr7 = f7.await();
+    if(mr7 == nil) { print("from-spaced=NIL\n"); } else { print("from-spaced=", mr7, "\n"); }
+
+    string spacedBad = "From : ceo@test.local\nTo: x@y\n\n";
+    Task<string> t5 = spawn SmtpEnforceFromRaw(spacedBad, expected);
+    string r5e = t5.await();
+    if(r5e == nil) { print("FROMSPACE_REJECTED\n"); } else { print("FROMSPACE_ACCEPTED\n"); }
+
+    string spacedGood = "From : alice@test.local\nTo: x@y\n\n";
+    Task<string> t6 = spawn SmtpEnforceFromRaw(spacedGood, expected);
+    string r6e = t6.await();
+    if(r6e == nil) { print("FROMSPACE_GOOD_REJECTED\n"); } else { print("FROMSPACE_GOOD\n"); }
+
+    Task<int64> a1 = spawn DmarcAlignedRaw("bank.com", "ank.com");
+    print("align-suffix=", a1.await(), "\n");
+    Task<int64> a2 = spawn DmarcAlignedRaw("bank.com", "bank.com");
+    print("align-exact=", a2.await(), "\n");
+    Task<int64> a3 = spawn DmarcAlignedRaw("bounce.bank.com", "bank.com");
+    print("align-sub=", a3.await(), "\n");
+    Task<int64> a4 = spawn DmarcAlignedRaw("bank.com", "bounce.bank.com");
+    print("align-parent=", a4.await(), "\n");
+    Task<int64> a5 = spawn DmarcAlignedRaw("evilbank.com", "bank.com");
+    print("align-evil=", a5.await(), "\n");
+
+    Task<string> spfLoop = spawn SpfVerifyClient("127.0.0.1", "localhost");
+    print("spf-loopback=", spfLoop.await(), "\n");
+}
