@@ -43,6 +43,8 @@ main {
     print("oracle folded_b_relaxed=", f1.await(), "\n");
     Task<string> f2 = spawn verdictFile(cat(kd, "/folded_b_simple.eml"), kd);
     print("oracle folded_b_simple=", f2.await(), "\n");
+    Task<string> ts = spawn verdictFile(cat(kd, "/two_sigs.eml"), kd);
+    print("oracle two_sigs=", ts.await(), "\n");
     Task<string> x1 = spawn verdictFile(cat(kd, "/expired.eml"), kd);
     print("oracle expired=", x1.await(), "\n");
     Task<string> x2 = spawn verdictFile(cat(kd, "/future.eml"), kd);

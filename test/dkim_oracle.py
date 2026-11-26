@@ -265,6 +265,16 @@ def main():
     (out / "folded_b_simple.eml").write_bytes(
         sign(MESSAGE, "simple/simple", key, fold_b=True))
 
+    # Two signatures: tamper the top b=; a verifier that tries all
+    # signatures must still pass on the intact lower one.
+    valid = sign(MESSAGE, "relaxed/relaxed", key)
+    two = bytearray(sign(valid, "relaxed/relaxed", key))
+    pos = two.index(b"b=") + 2
+    two[pos] = ord("A") if two[pos] != ord("A") else ord("B")
+    (out / "two_sigs.eml").write_bytes(bytes(two))
+    ok, why = verify(bytes(two), key.public_key())
+    print(f"two_sigs.eml: first-only-verify={'PASS' if ok else 'FAIL'} (expected FAIL)")
+
     # x= lifetime: expired must fail verification, future must pass.
     import time
     now = int(time.time())

@@ -1069,7 +1069,7 @@ function DkimSignFileRaw(string domain, string selector, string keyPath, string 
     return t.await();
 }
 
-function DkimVerifyCore(string rfc822, string bodyPath, string keyDir) string {
+function DkimVerifyCore(string rfc822, string bodyPath, string keyDir, int64 sigIndex) string {
     use { sec mp }
     string out;
     c {
@@ -1088,9 +1088,24 @@ function DkimVerifyCore(string rfc822, string bodyPath, string keyDir) string {
         out = nil;
         if(c_msg == nil) goto dkim_ver_finish;
 
-        /* 1. Find DKIM-Signature header */
-        char *sig_hdr = strstr(c_msg, "DKIM-Signature:");
-        if(sig_hdr == nil) sig_hdr = strstr(c_msg, "dkim-signature:");
+        /* 1. Find the requested DKIM-Signature header.  A message may carry
+         * several; the caller tries them in order and takes any pass. */
+        char *sig_hdr = nil;
+        {
+            char *scan = c_msg;
+            int seen = 0;
+            while(scan != nil && *scan != 0){
+                char *u = strstr(scan, "DKIM-Signature:");
+                char *l = strstr(scan, "dkim-signature:");
+                char *hit = nil;
+                if(u != nil && (l == nil || u < l)) hit = u;
+                else hit = l;
+                if(hit == nil) break;
+                if(seen == (int)sigIndex){ sig_hdr = hit; break; }
+                seen++;
+                scan = hit + 1;
+            }
+        }
         if(sig_hdr == nil){
             report = smprint("none\n\n\nno DKIM-Signature header found");
             goto dkim_ver_finish;
@@ -2037,6 +2052,38 @@ function DkimVerifyCore(string rfc822, string bodyPath, string keyDir) string {
     return out;
 }
 
+/* Try up to eight signatures; any pass wins, otherwise report the first
+ * failure.  This prevents a tampered top signature from hiding a valid
+ * second one. */
+function DkimVerifyAny(string rfc822, string bodyPath, string keyDir) string {
+    string firstFail = "";
+    int64 i = 0;
+    int64 done = 0;
+    while(i < 8 && done == 0) {
+        Task<string> t = spawn DkimVerifyCore(rfc822, bodyPath, keyDir, i);
+        string r = t.await();
+        if(r == nil) {
+            return nil;
+        }
+        String s = new String(r);
+        string kind = s.line(0);
+        if(cmp(kind, "pass") == 0) {
+            return r;
+        } else if(cmp(kind, "none") == 0) {
+            done = 1;
+        } else {
+            if(len(firstFail) == 0) {
+                firstFail = r;
+            }
+            i = i + 1;
+        }
+    }
+    if(len(firstFail) > 0) {
+        return firstFail;
+    }
+    return "none\n\n\nno DKIM-Signature header found";
+}
+
 function DkimVerifyMessage(string rfc822, string keyDir) string {
     // Verify through a spool file so a large message is hashed in chunks
     // instead of being copied wholesale into the verification task.  The
@@ -2045,7 +2092,7 @@ function DkimVerifyMessage(string rfc822, string keyDir) string {
     Task<int64> w = spawn DkimSpoolRaw(path, rfc822);
     int64 ok = w.await();
     if(ok != 0) {
-        Task<string> t = spawn DkimVerifyCore(rfc822, "", keyDir);
+        Task<string> t = spawn DkimVerifyAny(rfc822, "", keyDir);
         return t.await();
     }
     String s = new String(rfc822);
@@ -2054,7 +2101,7 @@ function DkimVerifyMessage(string rfc822, string keyDir) string {
         n = 65536;
     }
     string head = s.slice(0, n);
-    Task<string> t = spawn DkimVerifyCore(head, path, keyDir);
+    Task<string> t = spawn DkimVerifyAny(head, path, keyDir);
     string out = t.await();
     Task<int64> rm = spawn DkimSpoolRemoveRaw(path);
     rm.await();
@@ -2062,7 +2109,7 @@ function DkimVerifyMessage(string rfc822, string keyDir) string {
 }
 
 function DkimVerifyFile(string rfc822, string bodyPath, string keyDir) string {
-    Task<string> t = spawn DkimVerifyCore(rfc822, bodyPath, keyDir);
+    Task<string> t = spawn DkimVerifyAny(rfc822, bodyPath, keyDir);
     return t.await();
 }
 
