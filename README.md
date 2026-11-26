@@ -717,7 +717,9 @@ offline self-tests.
 and `upas-sync` with `O9_ROOT` (default `../o9c-build-latest`), boots a
 disposable amd64 image (the image must provide `9pc64`), and exercises the
 AppUser handshake, vault reads, view reads, and a UPAS import. It needs
-`mtools` and `qemu-system-x86_64`.
+`mtools` and `qemu-system-x86_64`. On an amd64 image it completes the
+AppUser handshake, the vault binary roundtrip, the encrypted account, the
+offline and live IMAPS imports, and digest dedup.
 
 ---
 
