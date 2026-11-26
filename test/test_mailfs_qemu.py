@@ -40,11 +40,10 @@ def main():
         fat = f"{disk}@@{builder.ninefat_offset(disk)}"
         (work / "plan9.ini").write_text(
             "bootfile=9pc64\n"
-            "bootargs=local!/dev/sdC0/fs -A\n"
-            "nobootprompt=local!/dev/sdC0/fs -A\n"
-            "user=glenda\n"
+            "bootargs=local!/dev/sdC0/fs\n"
+            "nobootprompt=local!/dev/sdC0/fs\n"
             "console=0 b115200\n"
-            "mouseport=ps2\n"
+            "user=glenda\n"
         )
         subprocess.run(["mcopy", "-o", "-i", fat, str(work / "plan9.ini"),
                         "::plan9.ini"], check=True)
@@ -69,7 +68,7 @@ def main():
         qemu = ["qemu-system-x86_64", "-m", "1024", "-display", "none",
                 "-monitor", "none", "-serial", "stdio", "-no-reboot",
                 "-netdev", f"user,id=n0,guestfwd=tcp:{IMAP_HOST}:993-tcp:127.0.0.1:{imaps.port}",
-                "-device", "ne2k_pci,netdev=n0",
+                "-device", "e1000,netdev=n0",
                 "-drive", f"file={disk},format=raw,if=ide,index=0"]
         if os.access("/dev/kvm", os.R_OK | os.W_OK):
             qemu.insert(1, "-enable-kvm")
@@ -92,8 +91,18 @@ def main():
                     raise RuntimeError(f"guest command timed out: {command}")
 
             try:
-                if console.expect(["term% "], 180) is None:
+                boot = console.expect(["term% ", "user[glenda]: ", "user% "], 180)
+                if boot is None:
                     raise RuntimeError("9front prompt unavailable")
+                if boot != "term% ":
+                    console.send("glenda")
+                    after = console.expect(["term% ", "Password: ", "password: "], 30)
+                    if after is None:
+                        raise RuntimeError("login did not reach a shell")
+                    if after != "term% ":
+                        console.send("")
+                        if console.expect(["term% "], 30) is None:
+                            raise RuntimeError("login did not reach a shell")
                 for command in (
                     "9fs 9fat", "ramfs", "mkdir /tmp/o9mail", "mkdir /tmp/o9mail/libtab",
                     "cp /n/9fat/o9mail/* /tmp/o9mail",
@@ -109,7 +118,7 @@ def main():
                     "6l -o /tmp/mail-respond /tmp/o9mail/respond.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/upas-sync /tmp/o9mail/upas-sync.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/vault-test /tmp/o9mail/vault-test.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
-                    "/tmp/vault-test",
+                    "/tmp/vault-test vault-test",
                     "mkdir /tmp/o9mail-private", "chmod 700 /tmp/o9mail-private",
                     "auth/rsagen -b 2048 -t 'service=appuser app=o9mail hash=sha256' >/tmp/o9mail-key",
                     "cat /tmp/o9mail-key >/mnt/factotum/ctl",
