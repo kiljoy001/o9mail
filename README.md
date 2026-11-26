@@ -329,6 +329,10 @@ Requires `o9c` (Objective-9c compiler) on Linux or Plan 9.
 /path/to/o9c -I/path/to/o9mail mailfs.o9 > mailfs.c
 /path/to/o9c -I/path/to/o9mail o9dkim.o9 > o9dkim.c
 /path/to/o9c -I/path/to/o9mail o9admin.o9 > o9admin.c
+/path/to/o9c -I/path/to/o9mail o9mail.o9 > o9mail.c
+/path/to/o9c -I/path/to/o9mail enroll.o9 > enroll.c
+/path/to/o9c -I/path/to/o9mail respond.o9 > respond.c
+/path/to/o9c -I/path/to/o9mail upas-sync.o9 > upas-sync.c
 ```
 
 ### Step 2: Build on 9front
@@ -351,8 +355,21 @@ same `feature/latest-appuser` tree:
 6l -o o9dkim o9dkim.6 /usr/scott/lib/o9/libo9.a /amd64/lib/libndb.a
 
 6c -FV -I/usr/scott/include -o o9admin.6 o9admin.c
-6l -o /usr/scott/bin/amd64/o9admin o9admin.6 /usr/scott/lib/o9/libo9.a /amd64/lib/libdraw.a /amd64/lib/libmemdraw.a /amd64/lib/libmemlayer.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
+6l -o o9admin o9admin.6 /usr/scott/lib/o9/libo9.a /amd64/lib/libdraw.a /amd64/lib/libmemdraw.a /amd64/lib/libmemlayer.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
+
+6c -FV -I/usr/scott/include -o o9mail.6 o9mail.c
+6l -o o9mail o9mail.6 /usr/scott/lib/o9/libo9.a /amd64/lib/libdraw.a /amd64/lib/libmemdraw.a /amd64/lib/libmemlayer.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
+
+6c -FV -I/usr/scott/include -o enroll.6 enroll.c
+6l -o enroll enroll.6 /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
+
+6c -FV -I/usr/scott/include -o respond.6 respond.c
+6l -o respond respond.6 /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
+
+6c -FV -I/usr/scott/include -o upas-sync.6 upas-sync.c
+6l -o upas-sync upas-sync.6 /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
 ```
+`mk all` builds the same set; `mk install` copies it to `$BIN`.
 
 ---
 

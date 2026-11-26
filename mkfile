@@ -10,6 +10,9 @@ TARG=\
 	o9dkim\
 	o9admin\
 	o9mail\
+	enroll\
+	respond\
+	upas-sync\
 
 all:V: $TARG
 
@@ -33,6 +36,15 @@ o9admin: o9admin.$O
 
 o9mail: o9mail.$O
 	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libdraw.a /amd64/lib/libmemdraw.a /amd64/lib/libmemlayer.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
+
+enroll: enroll.$O
+	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
+
+respond: respond.$O
+	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
+
+upas-sync: upas-sync.$O
+	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
 
 test_sec: test_sec.$O
 	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
