@@ -435,10 +435,13 @@ domain, and adds `Received:`, `Date:`, and `Message-ID:` headers when the
 sender omitted them. Unenrolled recipients get one durable spool file each.
 
 > **Dual-stack note:** on 9front, `tcp!*!port` resolves to the IPv6
-> wildcard. `smtpd` now also forks a child listener bound to the host's
-> IPv4 address (`ip=` in `/net/ndb`), using the app name `<app>-v4`, so
-> both stacks are served. Passing a specific address
-> (`tcp!192.0.2.10!25`) starts only that one listener.
+> wildcard. `smtpd` forks a child listener bound to the host's IPv4 address
+> (`ip=` in `/net/ndb`), using the app name `<app>-v4`, and waits until a
+> probe connect to that child succeeds before announcing the wildcard. The
+> child therefore owns IPv4 first, which removes the startup race; if the
+> child cannot start, the wildcard still serves IPv4 where the stack
+> supports it. Passing a specific address (`tcp!192.0.2.10!25`) starts only
+> that one listener.
 
 The DATA payload is streamed to a temporary spool file (250 MiB default, the
 limit advertised in `EHLO`), so large messages are not copied line by line;
@@ -657,6 +660,11 @@ Live integration helpers live in `test/`: `live_imaps.py`,
 `live_starttls.py`, `live_smtp_queue.rc`, and `test_mailfs_qemu.py`. They need
 an external IMAPS/SMTP peer or a disposable 9front VM; they are not part of the
 offline self-tests.
+
+`test/test_mailfs_qemu.py <9front.img>` builds `mailfs`, `enroll`, `respond`,
+and `upas-sync` with `O9_ROOT` (default `../o9c-build-latest`), boots a
+disposable 386 image, and exercises the AppUser handshake, vault reads, view
+reads, and a UPAS import. It needs `mtools` and `qemu-system-i386`.
 
 ---
 

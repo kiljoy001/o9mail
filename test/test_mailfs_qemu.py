@@ -12,7 +12,7 @@ from live_imaps import HOST as IMAP_HOST, LOGIN as IMAP_LOGIN, PASSWORD as IMAP_
 
 
 PROJECT = Path(__file__).resolve().parents[1]
-O9 = Path(os.environ.get("O9_ROOT", PROJECT.parent / "objective-9c")).resolve()
+O9 = Path(os.environ.get("O9_ROOT", PROJECT.parent / "o9c-build-latest")).resolve()
 HALATHA = Path(os.environ.get("HALATHA_ROOT", PROJECT.parent / "halatha")).resolve()
 BUILDER = HALATHA / "extras/9front/kernel/build-kernel.py"
 
