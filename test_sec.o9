@@ -60,6 +60,9 @@ main {
     Task<string> dmarcTask = spawn DmarcEvaluatePolicy(domain, domain, spfRes, domain, "pass");
     string dmarcReport = dmarcTask.await();
     print("DMARC report:\n", dmarcReport, "\n");
+    Task<int64> p0 = spawn DmarcPctSampleRaw(0);
+    Task<int64> p100 = spawn DmarcPctSampleRaw(100);
+    print("dmarc-pct0=", p0.await(), " dmarc-pct100=", p100.await(), "\n");
 
     // Regression: a large body with bare LF line endings must not overflow
     // the relaxed canonicalization buffer, and a long header must not

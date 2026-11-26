@@ -130,7 +130,13 @@ session expiry, multiuser isolation, and restart recovery are future work. See `
   * Queries `/net/dns` for `_dmarc.<fromDomain> txt` records.
   * Checks identifier alignment with exact or dot-boundary subdomain matching (not a loose string suffix).
   * Reads the `p=` tag at a tag boundary (never `sp=`).
-  * Enforces `p=reject`, `p=quarantine`, or `p=none`.
+  * Enforces `p=reject`, `p=quarantine`, or `p=none`, with `pct=` sampling:
+    `pct=0` does not enforce, `pct=100` (the default) always does, and an
+    intermediate value samples per message. A malformed `pct=` keeps the
+    strict 100 default.
+  * `sp=` and organizational-domain fallback are not implemented (they need
+    a public-suffix table); only the exact From domain's `_dmarc` record is
+    used.
 * **Authentication-Results (RFC 8601)**:
   * Produces standardized authentication headers recording all provenance verdicts.
 * **Dynamic Local Domain (`SmtpLocalDomainRaw`)**:
