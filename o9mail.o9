@@ -278,6 +278,7 @@ class O9MailApp {
     prop int64 dlgAction; // 1=discard compose, 2=delete msg, 3=lock vault
     prop bool vaultUnlocked;
     prop bool viewMode;
+    prop bool allowSend;
     prop string viewPath;
 
     // Navigation and Global Anchors
@@ -354,6 +355,7 @@ class O9MailApp {
         selectedMessage = -1;
         dlgAction = 0;
         vaultUnlocked = true;
+        allowSend = false;
         totalMessages = 0;
         visibleCount = 0;
 
@@ -911,6 +913,10 @@ class O9MailApp {
         viewMode = len(path) > 0;
     }
 
+    method void setAllowSend(bool on) {
+        allowSend = on;
+    }
+
     method void loadInboxFromView() {
         string idxPath = cat(viewPath, "/inbox/index.tab");
         string idxRaw = readfile(idxPath);
@@ -1009,7 +1015,9 @@ class O9MailApp {
             statusBar.setNotice("Error: Recipient (To:) address is required!");
         } else {
             if(viewMode) {
-                if(!vaultUnlocked) {
+                if(!allowSend) {
+                    statusBar.setNotice("Send disabled in headless mode; run with -i to dispatch");
+                } else if(!vaultUnlocked) {
                     statusBar.setNotice("Mailbox is locked; unlock the view before sending");
                 } else {
                     Task<int64> w1 = spawn MailWriteRaw(cat(viewPath, "/outbox/to"), to);
@@ -1426,6 +1434,9 @@ main {
     print("Designing Interfaces (O'Reilly) Architecture for Plan 9 / 9front\n");
 
     O9MailApp app = new O9MailApp(880, 560);
+    if(cmp(mode, "viewtest") == 0) {
+        app.setAllowSend(true);
+    }
     app.setView(viewArg);
     if(len(viewArg) > 0) {
         app.loadView();
@@ -1505,6 +1516,7 @@ main {
     // 9. Interactive Rio Window Event Loop
     if(cmp(mode, "--interactive") == 0 || cmp(mode, "-i") == 0) {
         print("Launching live interactive Rio window...\n");
+        app.setAllowSend(true);
         DrawWindow win = new DrawWindow("o9mail Native Client", 880, 560);
         if(win.open()) {
             int64 initW = win.width();

@@ -208,7 +208,9 @@ session expiry, multiuser isolation, and restart recovery are future work. See `
 > simulated send. With `O9MAIL_VIEW` (or the second argument) pointing at an
 > unlocked mailfs view, the inbox, reader, unlock/lock, and outbox send use
 > the real 9P files. Verdicts are read from the `Authentication-Results`
-> header that `smtpd` prepends; imported mail may not carry one.
+> header that `smtpd` prepends; imported mail may not carry one. Headless
+> verification never dispatches mail: real sending is enabled only by the
+> interactive `-i` window (or the explicit `viewtest` fixture mode).
 * **Sovereign Desktop Email Experience**: Full-featured graphical email client built natively in `o9` using Plan 9 `/dev/draw` and `libdraw`. Completely eliminates command-line mail reading while preserving zero-knowledge cryptographic guarantees.
 * **Designing Interfaces (O'Reilly) Architecture**:
   * **Three-Pane Email Reader**:
