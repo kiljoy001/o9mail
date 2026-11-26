@@ -229,8 +229,9 @@ and restart recovery are future work. See `docs/DESIGN.md`.
 > verification never dispatches mail: real sending is enabled only by the
 > interactive `-i` window (or the explicit `viewtest` fixture mode). Delete
 > is refused in view mode because mailfs exposes no delete file; the sealed
-> message is unchanged. The compose DKIM fields show that mailfs holds the
-> signing key.
+> message is unchanged. Sealed messages that cannot be opened with the
+> current key appear as "(unreadable message)" instead of being dropped.
+> The compose DKIM fields show that mailfs holds the signing key.
 * **Sovereign Desktop Email Experience**: Full-featured graphical email client built natively in `o9` using Plan 9 `/dev/draw` and `libdraw`. Completely eliminates command-line mail reading while preserving zero-knowledge cryptographic guarantees.
 * **Designing Interfaces (O'Reilly) Architecture**:
   * **Three-Pane Email Reader**:

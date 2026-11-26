@@ -986,6 +986,19 @@ class O9MailApp {
                         }
                         msgFolders[i] = folder;
                         i = i + 1;
+                    } else {
+                        msgMids[i] = id;
+                        msgFroms[i] = "?";
+                        msgTos[i] = "?";
+                        msgSubjects[i] = "(unreadable message)";
+                        msgDates[i] = "";
+                        msgBodies[i] = "The sealed message could not be opened with the current key.";
+                        msgDkims[i] = "none";
+                        msgSpfs[i] = "none";
+                        msgDmarcs[i] = "none";
+                        msgSeals[i] = "unreadable";
+                        msgFolders[i] = "Inbox";
+                        i = i + 1;
                     }
                 }
                 n = idx.next();
