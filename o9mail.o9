@@ -992,6 +992,8 @@ class O9MailApp {
                 } else {
                     vaultUnlocked = false;
                 }
+            } else {
+                vaultUnlocked = false;
             }
             if(vaultUnlocked) {
                 cardVault.setBadge("UNLOCKED", 0x064e3b, 0x34d399, 0x059669);
