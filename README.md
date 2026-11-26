@@ -204,10 +204,11 @@ session expiry, multiuser isolation, and restart recovery are future work. See `
   * **Global Status Anchor (`DrawStatusBar`)**: Bottom status footer displaying active host node, port state, and zero-knowledge integrity notices.
 
 ### 10. `o9mail.o9` (Native Graphical Email Client Frontend)
-> **Prototype notice:** the inbox is four built-in sample messages,
-> `MailSendOutboxRaw` does not dispatch, the unlock field is not checked, and
-> the DKIM/SPF/DMARC verdicts shown are fixed. The window and layout code is
-> real; the backend wiring is not.
+> Without a mounted view the client uses four built-in sample messages and a
+> simulated send. With `O9MAIL_VIEW` (or the second argument) pointing at an
+> unlocked mailfs view, the inbox, reader, unlock/lock, and outbox send use
+> the real 9P files. Verdicts are read from the `Authentication-Results`
+> header that `smtpd` prepends; imported mail may not carry one.
 * **Sovereign Desktop Email Experience**: Full-featured graphical email client built natively in `o9` using Plan 9 `/dev/draw` and `libdraw`. Completely eliminates command-line mail reading while preserving zero-knowledge cryptographic guarantees.
 * **Designing Interfaces (O'Reilly) Architecture**:
   * **Three-Pane Email Reader**:
@@ -219,7 +220,7 @@ session expiry, multiuser isolation, and restart recovery are future work. See `
       * Message Body: High-performance `DrawScrollText` displaying decrypted RFC 5322 email bodies.
   * **Card Stack Navigation (`DrawTabBar`)**: 3 dedicated workspaces:
     * `[ 1. Mailbox & Reader ]`: Complete 3-pane email browsing and reading experience.
-    * `[ 2. Compose New ]`: Rich email composition form with recipient, subject, selector, and body inputs, direct 2048-bit RSA DKIM auto-signing, and 9P outbox staging.
+    * `[ 2. Compose New ]`: Rich email composition form with recipient, subject, selector, and body inputs. In view mode it stages `outbox/to`, `outbox/subject`, `outbox/body`, and `outbox/send`; `mailfs` performs DKIM signing and dispatch and the client shows `outbox/status`. Without a view it simulates the send.
     * `[ 3. Vault & Factotum ]`: AppUser identity inspection, Factotum `/mnt/factotum/rpc` status, and symmetric vault unsealing/locking with `DrawPasswordInput`.
   * **Modal Safety Gate (`DrawDialog`)**: Confirms destructive actions (discarding composition, moving messages to Trash, locking vault).
   * **Global Status Anchor (`DrawStatusBar`)**: Real-time annunciator displaying host node (`dev9p`), AppUser principal, vault unsealed state, and message counts.
@@ -357,6 +358,9 @@ same `feature/latest-appuser` tree:
 ### 0. Graphical Administration (No Command-Line Required)
 Launch the graphical console inside Rio or drawterm:
 ```rc
+# optional: use a mounted, unlocked mailfs session view
+o9mail o9mail -i /mail/0/view
+# or without a view (sample data):
 o9mail o9mail -i
 # or:
 o9admin o9admin -i

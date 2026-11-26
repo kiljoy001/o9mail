@@ -85,6 +85,164 @@ function MailCheckMailfsRaw() int64 {
     return out;
 }
 
+/* Write to a live 9P view file.  create() fails for synthetic files, so
+ * fall back to open(); regular files are truncated normally. */
+function MailWriteRaw(string path, string data) int64 {
+    int64 ok;
+    c {
+        char *p = o9_string_cstr(path);
+        int fd;
+        vlong n;
+
+        ok = -1;
+        if(p != nil && p[0] != 0){
+            fd = create(p, OWRITE|OTRUNC, 0600);
+            if(fd < 0)
+                fd = open(p, OWRITE);
+            if(fd >= 0){
+                n = o9_string_len(data);
+                if(n > 0){
+                    if(write(fd, o9_string_data(data), n) == n)
+                        ok = 0;
+                } else {
+                    /* an empty write may not reach the server; a newline
+                     * still clears a synthetic string field */
+                    if(write(fd, "\n", 1) == 1)
+                        ok = 0;
+                }
+                close(fd);
+            }
+        }
+        if(p != nil) free(p);
+    }
+    return ok;
+}
+
+function MailHeaderRaw(string rfc822, string name) string {
+    string out;
+    c {
+        char *m = o9_string_cstr(rfc822);
+        char *nm = o9_string_cstr(name);
+        out = nil;
+        if(m != nil && nm != nil){
+            char *hend = strstr(m, "\r\n\r\n");
+            if(hend == nil) hend = strstr(m, "\n\n");
+            if(hend == nil) hend = m + strlen(m);
+            int nlen = strlen(nm);
+            char *p = m;
+            while(p < hend){
+                char *nl = strchr(p, '\n');
+                char *le = (nl != nil && nl < hend) ? nl : hend;
+                if(cistrncmp(p, nm, nlen) == 0 && p + nlen < le && p[nlen] == ':'){
+                    long cap = (hend - p) + 2;
+                    char *v = malloc(cap);
+                    if(v != nil){
+                        long vl = 0;
+                        int insp = 0;
+                        char *s = p + nlen + 1;
+                        for(;;){
+                            char *e = le;
+                            while(e > s && e[-1] == '\r') e--;
+                            for(char *q = s; q < e; q++){
+                                char ch = *q;
+                                if(ch == '\r' || ch == '\n') continue;
+                                if(ch == ' ' || ch == '\t'){
+                                    if(!insp && vl < cap - 2){ v[vl++] = ' '; insp = 1; }
+                                } else {
+                                    if(vl < cap - 2) v[vl++] = ch;
+                                    insp = 0;
+                                }
+                            }
+                            if(nl == nil || nl >= hend) break;
+                            char *nx = nl + 1;
+                            if(nx >= hend || (*nx != ' ' && *nx != '\t')) break;
+                            while(nx < hend && (*nx == ' ' || *nx == '\t')) nx++;
+                            s = nx;
+                            nl = strchr(s, '\n');
+                            le = (nl != nil && nl < hend) ? nl : hend;
+                        }
+                        v[vl] = 0;
+                        char *vs = v;
+                        while(*vs == ' ' || *vs == '\t') vs++;
+                        char *ve = vs + strlen(vs);
+                        while(ve > vs && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+                        *ve = 0;
+                        out = o9_string_from_c(vs);
+                        free(v);
+                    }
+                    break;
+                }
+                if(nl == nil || nl >= hend) break;
+                p = nl + 1;
+            }
+        }
+        if(m != nil) free(m);
+        if(nm != nil) free(nm);
+    }
+    return out;
+}
+
+function MailBodyRaw(string rfc822) string {
+    string out;
+    c {
+        char *m = o9_string_cstr(rfc822);
+        out = nil;
+        if(m != nil){
+            char *b = strstr(m, "\r\n\r\n");
+            if(b != nil) b += 4;
+            else {
+                b = strstr(m, "\n\n");
+                if(b != nil) b += 2;
+                else b = m + strlen(m);
+            }
+            out = o9_string_from_c(b);
+            free(m);
+        }
+    }
+    return out;
+}
+
+/* Extract "<mech>=result" from an Authentication-Results value. */
+function MailAuthTokenRaw(string value, string mech) string {
+    string out;
+    c {
+        char *t = o9_string_cstr(value);
+        char *m = o9_string_cstr(mech);
+        out = nil;
+        if(t != nil && m != nil){
+            int ml = strlen(m);
+            char *p = t;
+            while((p = strstr(p, m)) != nil){
+                char *e = p + ml;
+                if(*e == '=' && (p == t || p[-1] == ';' || p[-1] == ' ' ||
+                                 p[-1] == '\t' || p[-1] == '(')){
+                    e++;
+                    while(*e == ' ' || *e == '\t') e++;
+                    char *v = e;
+                    while(*v != 0 && *v != ';' && *v != ' ' && *v != '\t' &&
+                          *v != '\r' && *v != '\n' && *v != '(')
+                        v++;
+                    int l = v - e;
+                    char *s = malloc(l + 1);
+                    if(s != nil){
+                        memmove(s, e, l);
+                        s[l] = 0;
+                        out = o9_string_from_c(s);
+                        free(s);
+                    }
+                    break;
+                }
+                p = e;
+            }
+        }
+        if(t != nil) free(t);
+        if(m != nil) free(m);
+        if(out == nil)
+            out = o9_string_from_c("none");
+    }
+    return out;
+}
+
 function MailSendOutboxRaw(string to, string subject, string body, string domain, string selector) string {
     string out;
     c {
@@ -119,6 +277,8 @@ class O9MailApp {
     prop int64 selectedMessage;
     prop int64 dlgAction; // 1=discard compose, 2=delete msg, 3=lock vault
     prop bool vaultUnlocked;
+    prop bool viewMode;
+    prop string viewPath;
 
     // Navigation and Global Anchors
     prop DrawTabBar tabs;
@@ -746,6 +906,98 @@ class O9MailApp {
         inputBody.setText(body);
     }
 
+    method void setView(string path) {
+        viewPath = path;
+        viewMode = len(path) > 0;
+    }
+
+    method void loadInboxFromView() {
+        string idxPath = cat(viewPath, "/inbox/index.tab");
+        string idxRaw = readfile(idxPath);
+        if(idxRaw == nil) {
+            totalMessages = 0;
+            selectFolder(0);
+            statusBar.setNotice("No inbox index in the configured view");
+        } else {
+            tabula idx = new tabula(idxPath);
+            int64 n = idx.first();
+            int64 i = 0;
+            while(n != 0 && i < 30) {
+                string id = idx.get("id");
+                if(len(id) == 32) {
+                    Task<int64> sel = spawn MailWriteRaw(cat(viewPath, "/inbox/select"), id);
+                    sel.await();
+                    string raw = readfile(cat(viewPath, "/inbox/message"));
+                    if(raw != nil && len(raw) > 0) {
+                        Task<string> ft = spawn MailHeaderRaw(raw, "From");
+                        Task<string> tt = spawn MailHeaderRaw(raw, "To");
+                        Task<string> st = spawn MailHeaderRaw(raw, "Subject");
+                        Task<string> dt = spawn MailHeaderRaw(raw, "Date");
+                        Task<string> at = spawn MailHeaderRaw(raw, "Authentication-Results");
+                        Task<string> bt = spawn MailBodyRaw(raw);
+                        string ar = at.await();
+                        if(ar == nil) {
+                            ar = "";
+                        }
+                        Task<string> dk = spawn MailAuthTokenRaw(ar, "dkim");
+                        Task<string> sp = spawn MailAuthTokenRaw(ar, "spf");
+                        Task<string> dm = spawn MailAuthTokenRaw(ar, "dmarc");
+                        string fv = ft.await();
+                        string tv = tt.await();
+                        string sv = st.await();
+                        string dv = dt.await();
+                        string bv = bt.await();
+                        if(fv == nil) { fv = ""; }
+                        if(tv == nil) { tv = ""; }
+                        if(sv == nil) { sv = ""; }
+                        if(dv == nil) { dv = ""; }
+                        if(bv == nil) { bv = ""; }
+                        msgMids[i] = id;
+                        msgFroms[i] = fv;
+                        msgTos[i] = tv;
+                        msgSubjects[i] = sv;
+                        msgDates[i] = dv;
+                        msgBodies[i] = bv;
+                        msgDkims[i] = dk.await();
+                        msgSpfs[i] = sp.await();
+                        msgDmarcs[i] = dm.await();
+                        msgSeals[i] = "O9SEAL3 vault";
+                        msgFolders[i] = "Inbox";
+                        i = i + 1;
+                    }
+                }
+                n = idx.next();
+            }
+            idx.close();
+            totalMessages = i;
+            selectFolder(0);
+            statusBar.setNotice(cat("View loaded: ", cat(intstr(i), " message(s)")));
+        }
+    }
+
+    method void loadView() {
+        if(viewMode) {
+            string status = readfile(cat(viewPath, "/status"));
+            if(status != nil) {
+                String st = new String(status);
+                string first = st.line(0);
+                if(cmp(first, "unlocked") == 0) {
+                    vaultUnlocked = true;
+                } else {
+                    vaultUnlocked = false;
+                }
+            }
+            if(vaultUnlocked) {
+                cardVault.setBadge("UNLOCKED", 0x064e3b, 0x34d399, 0x059669);
+                statusBar.setStatus("Vault: Unlocked (9P view)");
+            } else {
+                cardVault.setBadge("LOCKED", 0x7f1d1d, 0xf87171, 0xb91c1c);
+                statusBar.setStatus("Vault: Locked");
+            }
+            loadInboxFromView();
+        }
+    }
+
     method void sendCurrentMessage() {
         string to = inputTo.text();
         string subj = inputSubject.text();
@@ -756,46 +1008,125 @@ class O9MailApp {
         if(len(to) == 0) {
             statusBar.setNotice("Error: Recipient (To:) address is required!");
         } else {
-            statusBar.setNotice(cat("Signing with DKIM (", cat(sel, cat("._domainkey.", cat(dom, ") and dispatching...")))));
-            Task<string> sendTask = spawn MailSendOutboxRaw(to, subj, b, dom, sel);
-            string rep = sendTask.await();
+            if(viewMode) {
+                if(!vaultUnlocked) {
+                    statusBar.setNotice("Mailbox is locked; unlock the view before sending");
+                } else {
+                    Task<int64> w1 = spawn MailWriteRaw(cat(viewPath, "/outbox/to"), to);
+                    w1.await();
+                    Task<int64> w2 = spawn MailWriteRaw(cat(viewPath, "/outbox/subject"), subj);
+                    w2.await();
+                    Task<int64> w3 = spawn MailWriteRaw(cat(viewPath, "/outbox/body"), b);
+                    w3.await();
+                    Task<int64> w4 = spawn MailWriteRaw(cat(viewPath, "/outbox/send"), "send");
+                    w4.await();
+                    string statusRaw = readfile(cat(viewPath, "/outbox/status"));
+                    string st = "";
+                    if(statusRaw != nil) {
+                        String ss = new String(statusRaw);
+                        st = ss.line(0);
+                    }
+                    String sts = new String(st);
+                    if(len(st) > 0 && sts.startsWith("sent")) {
+                        if(totalMessages < 30) {
+                            string principal = readfile(cat(viewPath, "/principal"));
+                            if(principal == nil || len(principal) == 0) {
+                                principal = "me";
+                            } else {
+                                String ps = new String(principal);
+                                principal = ps.trim();
+                            }
+                            msgMids[totalMessages] = cat("view-out-", countStr(totalMessages));
+                            msgFroms[totalMessages] = principal;
+                            msgTos[totalMessages] = to;
+                            msgDates[totalMessages] = "Just now";
+                            msgSubjects[totalMessages] = subj;
+                            msgBodies[totalMessages] = b;
+                            msgDkims[totalMessages] = "signed by mailfs";
+                            msgSpfs[totalMessages] = "local dispatch";
+                            msgDmarcs[totalMessages] = "aligned";
+                            msgSeals[totalMessages] = "Sent archive";
+                            msgFolders[totalMessages] = "Sent";
+                            totalMessages = totalMessages + 1;
+                        }
+                        inputTo.setText("");
+                        inputSubject.setText("");
+                        inputBody.setText("");
+                        selectFolder(1);
+                        switchTab(0);
+                        statusBar.setNotice(cat("Dispatched: ", st));
+                    } else {
+                        statusBar.setNotice(cat("Send failed: ", st));
+                    }
+                }
+            } else {
+                statusBar.setNotice(cat("Signing with DKIM (", cat(sel, cat("._domainkey.", cat(dom, ") and dispatching...")))));
+                Task<string> sendTask = spawn MailSendOutboxRaw(to, subj, b, dom, sel);
+                string rep = sendTask.await();
 
-            // Add newly sent message into message store under 'Sent' folder
-            if(totalMessages < 30) {
-                msgMids[totalMessages] = cat("20261031-out-", countStr(totalMessages));
-                msgFroms[totalMessages] = cat("scott@", dom);
-                msgTos[totalMessages] = to;
-                msgDates[totalMessages] = "Just now";
-                msgSubjects[totalMessages] = subj;
-                msgBodies[totalMessages] = b;
-                msgDkims[totalMessages] = cat("pass (", cat(sel, cat("._domainkey.", cat(dom, ")"))));
-                msgSpfs[totalMessages] = "pass (local dispatch)";
-                msgDmarcs[totalMessages] = "pass (p=reject aligned)";
-                msgSeals[totalMessages] = "O9SEAL1 Sent Archive (RSA-2048 Signed)";
-                msgFolders[totalMessages] = "Sent";
-                totalMessages = totalMessages + 1;
+                if(totalMessages < 30) {
+                    msgMids[totalMessages] = cat("20261031-out-", countStr(totalMessages));
+                    msgFroms[totalMessages] = cat("scott@", dom);
+                    msgTos[totalMessages] = to;
+                    msgDates[totalMessages] = "Just now";
+                    msgSubjects[totalMessages] = subj;
+                    msgBodies[totalMessages] = b;
+                    msgDkims[totalMessages] = cat("pass (", cat(sel, cat("._domainkey.", cat(dom, ")"))));
+                    msgSpfs[totalMessages] = "pass (local dispatch)";
+                    msgDmarcs[totalMessages] = "pass (p=reject aligned)";
+                    msgSeals[totalMessages] = "O9SEAL1 Sent Archive (RSA-2048 Signed)";
+                    msgFolders[totalMessages] = "Sent";
+                    totalMessages = totalMessages + 1;
+                }
+
+                inputTo.setText("");
+                inputSubject.setText("");
+                inputBody.setText("");
+
+                selectFolder(1);
+                switchTab(0);
+                statusBar.setNotice(cat("Dispatched & DKIM-signed: ", rep));
             }
-
-            // Clear composer inputs
-            inputTo.setText("");
-            inputSubject.setText("");
-            inputBody.setText("");
-
-            // Switch to Sent folder to view dispatched message
-            selectFolder(1);
-            switchTab(0);
-            statusBar.setNotice(cat("Dispatched & DKIM-signed: ", rep));
         }
     }
 
     method void unlockVault(string pass) {
-        vaultUnlocked = true;
-        cardVault.setBadge("UNLOCKED", 0x064e3b, 0x34d399, 0x059669);
-        statusBar.setStatus("Vault: Unlocked (O9SEAL1 Active)");
-        statusBar.setNotice("Symmetric vault unsealed successfully with Monocypher XChaCha20.");
+        if(!viewMode) {
+            vaultUnlocked = true;
+            cardVault.setBadge("UNLOCKED", 0x064e3b, 0x34d399, 0x059669);
+            statusBar.setStatus("Vault: Unlocked (O9SEAL1 Active)");
+            statusBar.setNotice("Symmetric vault unsealed successfully with Monocypher XChaCha20.");
+        } else {
+            Task<int64> w = spawn MailWriteRaw(cat(viewPath, "/unlock"), pass);
+            w.await();
+            string status = readfile(cat(viewPath, "/status"));
+            bool ok = false;
+            if(status != nil) {
+                String st = new String(status);
+                if(st.contains("unlocked")) {
+                    ok = true;
+                }
+            }
+            if(ok) {
+                vaultUnlocked = true;
+                cardVault.setBadge("UNLOCKED", 0x064e3b, 0x34d399, 0x059669);
+                statusBar.setStatus("Vault: Unlocked (9P view)");
+                loadInboxFromView();
+                statusBar.setNotice("View unlocked; inbox reloaded");
+            } else {
+                vaultUnlocked = false;
+                cardVault.setBadge("LOCKED", 0x7f1d1d, 0xf87171, 0xb91c1c);
+                statusBar.setStatus("Vault: Locked");
+                statusBar.setNotice("Unlock failed: the view rejected the passphrase");
+            }
+        }
     }
 
     method void lockVault() {
+        if(viewMode) {
+            Task<int64> w = spawn MailWriteRaw(cat(viewPath, "/lock"), "lock");
+            w.await();
+        }
         vaultUnlocked = false;
         cardVault.setBadge("LOCKED", 0x7f1d1d, 0xf87171, 0xb91c1c);
         statusBar.setStatus("Vault: Locked");
@@ -1084,11 +1415,22 @@ class O9MailApp {
 main {
     Task<string> arg1Task = spawn ProcessArgRaw(1);
     string mode = arg1Task.await();
+    Task<string> arg2Task = spawn ProcessArgRaw(2);
+    string viewArg = arg2Task.await();
+    if(len(viewArg) == 0) {
+        Task<string> envTask = spawn EnvGetRaw("O9MAIL_VIEW");
+        viewArg = envTask.await();
+    }
 
     print("=== o9mail Native Graphical Email Client ===\n");
     print("Designing Interfaces (O'Reilly) Architecture for Plan 9 / 9front\n");
 
     O9MailApp app = new O9MailApp(880, 560);
+    app.setView(viewArg);
+    if(len(viewArg) > 0) {
+        app.loadView();
+        print("View mode: ", viewArg, " messages=", app.messagesCount(), "\n");
+    }
     DrawFrame frame = new DrawFrame();
 
     // 1. Initial State Render (Tab 0: Three-Pane Mailbox & Reader)
