@@ -178,6 +178,98 @@ function AdminRemoveSrvRaw(string srvName) int64 {
     return ok;
 }
 
+function AdminAtoiRaw(string text) int64 {
+    int64 out;
+    c {
+        char *s = o9_string_cstr(text);
+        out = (s != nil) ? atoi(s) : 0;
+        if(s != nil) free(s);
+    }
+    return out;
+}
+
+/* users, message count, human size, percent of quota.  A message file is a
+ * 32-hex name ending in .enc; vault, account, salt, and check files are not
+ * counted. */
+function AdminVaultStatsRaw(string root, string quota) string {
+    string out;
+    c {
+        char *r = o9_string_cstr(root);
+        char *q = o9_string_cstr(quota);
+        char path[1200], sz[64];
+        Dir *ud = nil, *md = nil;
+        int fd, un, mn, i, j;
+        int users = 0, msgs = 0;
+        vlong bytes = 0, qv = 0;
+
+        out = nil;
+        if(q != nil && q[0] != 0)
+            qv = atol(q);
+        if(qv <= 0)
+            qv = 1073741824;
+        if(r != nil && r[0] != 0){
+            fd = open(r, OREAD);
+            if(fd >= 0){
+                while((un = dirread(fd, &ud)) > 0){
+                    for(i = 0; i < un; i++){
+                        if(!(ud[i].mode & DMDIR))
+                            continue;
+                        users++;
+                        snprint(path, sizeof path, "%s/%s", r, ud[i].name);
+                        int ufd = open(path, OREAD);
+                        if(ufd < 0)
+                            continue;
+                        while((mn = dirread(ufd, &md)) > 0){
+                            for(j = 0; j < mn; j++){
+                                char *nm = md[j].name;
+                                if(strlen(nm) != 36 || strcmp(nm + 32, ".enc") != 0)
+                                    continue;
+                                int hx = 1;
+                                for(int k = 0; k < 32; k++){
+                                    char ch = nm[k];
+                                    if(!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))){
+                                        hx = 0;
+                                        break;
+                                    }
+                                }
+                                if(!hx)
+                                    continue;
+                                msgs++;
+                                bytes += md[j].length;
+                            }
+                            free(md);
+                            md = nil;
+                        }
+                        close(ufd);
+                    }
+                    free(ud);
+                    ud = nil;
+                }
+                close(fd);
+            }
+        }
+        if(bytes >= ((vlong)1 << 30))
+            snprint(sz, sizeof sz, "%ldg", (long)(bytes >> 30));
+        else if(bytes >= ((vlong)1 << 20))
+            snprint(sz, sizeof sz, "%ldm", (long)(bytes >> 20));
+        else if(bytes >= ((vlong)1 << 10))
+            snprint(sz, sizeof sz, "%ldk", (long)(bytes >> 10));
+        else
+            snprint(sz, sizeof sz, "%ldb", (long)bytes);
+        long pct = (long)((bytes * 100) / qv);
+        if(pct > 100)
+            pct = 100;
+        char *s = smprint("%d\n%d\n%s\n%ld", users, msgs, sz, pct);
+        if(s != nil){
+            out = o9_string_from_c(s);
+            free(s);
+        }
+        if(r != nil) free(r);
+        if(q != nil) free(q);
+    }
+    return out;
+}
+
 function AdminIsDirRaw(string path) int64 {
     int64 out;
     c {
@@ -595,6 +687,7 @@ class O9AdminApp {
     prop string statusNotice;
     prop string auditPath;
     prop bool liveControl;
+    prop string vaultSummary;
 
     method O9AdminApp(int64 width, int64 height, string logPath) {
         w = width;
@@ -1300,6 +1393,37 @@ class O9AdminApp {
         }
     }
 
+    method void refreshVault() {
+        string root = serviceRoot();
+        string quota = envOr("O9MAIL_QUOTA", "1073741824");
+        Task<string> st = spawn AdminVaultStatsRaw(root, quota);
+        string s = st.await();
+        if(s == nil) {
+            vaultSummary = "unavailable";
+            cardVault.setMetric("storage unavailable");
+        } else {
+            String v = new String(s);
+            string users = v.line(0);
+            string msgs = v.line(1);
+            string size = v.line(2);
+            string pct = v.line(3);
+            vaultSummary = cat(msgs, cat(" msg / ", size));
+            cardVault.setMetric(vaultSummary);
+            cardVault.setDetail(cat(users, " user(s); XChaCha20-Poly1305; escrow disabled"));
+            if(cmp(msgs, "0") == 0) {
+                cardVault.setBadge("EMPTY", 0x334155, 0x94a3b8, 0x475569);
+            } else {
+                cardVault.setBadge("SEALED", 0x064e3b, 0x34d399, 0x059669);
+            }
+            Task<int64> pt = spawn AdminAtoiRaw(pct);
+            progressStorage.setValue(pt.await());
+        }
+    }
+
+    method string vaultSummaryText() {
+        return vaultSummary;
+    }
+
     method void refreshServices() {
         Task<int64> smtpdTask = spawn AdminCheckProcRaw("smtpd");
         Task<int64> mailfsTask = spawn AdminCheckProcRaw("mailfs");
@@ -1331,6 +1455,7 @@ class O9AdminApp {
         } else {
             cardMailfs.setBadge("STOPPED", 0x334155, 0x94a3b8, 0x475569);
         }
+        refreshVault();
     }
 
     method void drawFrame(DrawFrame frame) {
@@ -1584,6 +1709,7 @@ main {
     // 1. Initial State Render
     app.drawFrame(frame);
     print("Initial render pass complete: commands=", frame.count(), "\n");
+    print("Vault: ", app.vaultSummaryText(), "\n");
 
     // 2. Test Tab Switching
     app.switchTab(1);

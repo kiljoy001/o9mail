@@ -197,6 +197,7 @@ session expiry, multiuser isolation, and restart recovery are future work. See `
   * **Card Stack Navigation (`DrawTabBar`)**: 4 primary workspaces (`Services & Engine`, `DKIM & DNS Setup`, `AppUsers & Vaults`, `Ingress Audit Log`).
   * **Status Annunciators (`DrawBadge` & `DrawCard`)**: Color-coded real-time service indicators (`RUNNING`, `STOPPED`, `MOUNTED`, `ENFORCING`).
   * **Master-Detail View (`DrawSplitPane` & `DrawTable`)**: Dual-pane directory inspector for enrolled recipients and vault properties.
+  * **Vault Usage**: The storage card counts `<mailRoot>/<user>/*.enc` message files and their bytes, shows the real message count/size, and fills the progress bar against `O9MAIL_QUOTA`; `salt`, `check`, account, and vault files are not counted.
   * **Property Sheet Inspector (`DrawPropertySheet`)**: After generating a key, displays the actual DKIM public-key record and SPF/DMARC directives returned by the generator, ready to copy to nameservers.
   * **Ingress Audit Stream**: Prefers the newest event files in `<mailRoot>/audit/` written by `smtpd`; otherwise shows the tail of the configured log (default `/tmp/smtpd.log`, overridden by the second argument after the app name). It never fabricates verdicts.
   * **Direct Action Controls (`DrawButton`, `DrawTextInput`)**: One-click keypair generation, service start/stop, and recipient enrollment.
@@ -409,8 +410,9 @@ o9admin o9admin -i /tmp/smtpd.log
 The admin controls use these values (defaults in parentheses):
 `O9MAIL_ROOT` (`/mail/o9mail`), `O9MAIL_ADDRESS` (`tcp!*!25`),
 `O9MAIL_SMTP_PORT` (`25`), `O9MAIL_SMARTHOST` (empty, direct MX delivery),
-`O9MAIL_TLS_PIN` (empty), `O9MAIL_TLS_CERT` (empty, no STARTTLS), and the
-binaries `O9MAIL_SMTPD` (`smtpd`) and `O9MAIL_MAILFS` (`mailfs`). Binaries
+`O9MAIL_TLS_PIN` (empty), `O9MAIL_TLS_CERT` (empty, no STARTTLS),
+`O9MAIL_QUOTA` (`1073741824`, one GiB, used by the vault progress bar), and
+the binaries `O9MAIL_SMTPD` (`smtpd`) and `O9MAIL_MAILFS` (`mailfs`). Binaries
 must be on `$path` or given as absolute paths. Commands are built from
 validated tokens and quoted for `rc`.
 
