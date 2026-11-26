@@ -9,13 +9,17 @@ It enables standalone 9front nodes to participate directly in the modern federat
 ## Status
 
 The SMTP MTA, DKIM/SPF/DMARC evaluation, zero-knowledge ingress, and the 9P
-mailbox service are implemented and tested on 9front. The two native GUIs are
-layout prototypes: `o9mail` uses a sample inbox and its send, unlock, and
-verdict displays are not wired to the service, while `o9admin`'s service and
-revoke controls update the screen only. `mailfs` remains an encrypted mailbox
-prototype: reading sealed mail requires the recipient's private key in the
-factotum that `mailfs` runs under (normally the user's own), and quotas,
-session expiry, multiuser isolation, and restart recovery are future work. See `docs/DESIGN.md`.
+mailbox service are implemented and tested on 9front. The `o9mail` client
+reads the inbox, unlocks and locks the vault, shows the RFC 8601 verdicts, and
+sends through `mailfs` when `O9MAIL_VIEW` points at a mounted session view;
+without a view it uses sample data, and Trash/Drafts persistence and delete
+remain session-local or read-only. `o9admin` starts and stops services,
+manages `trusted_keys.tab`, generates DKIM keys and DNS records, and shows
+real audit and vault statistics; its remaining cards are display-only.
+`mailfs` remains an encrypted mailbox prototype: reading sealed mail requires
+the recipient's private key in the factotum that `mailfs` runs under
+(normally the user's own), and quotas, session expiry, multiuser isolation,
+and restart recovery are future work. See `docs/DESIGN.md`.
 
 ---
 
