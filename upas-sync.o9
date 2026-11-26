@@ -358,10 +358,10 @@ class SyncIO {
 }
 
 main {
-    Task<string> viewArg = spawn ProcessArgRaw(2);
-    Task<string> upasArg = spawn ProcessArgRaw(3);
-    Task<string> expectedArg = spawn ProcessArgRaw(4);
-    Task<string> openedArg = spawn ProcessArgRaw(5);
+    Task<string> viewArg = spawn ProcessArgRaw(1);
+    Task<string> upasArg = spawn ProcessArgRaw(2);
+    Task<string> expectedArg = spawn ProcessArgRaw(3);
+    Task<string> openedArg = spawn ProcessArgRaw(4);
     string view = viewArg.await();
     string upas = upasArg.await();
     string expectedHost = expectedArg.await();

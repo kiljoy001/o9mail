@@ -188,10 +188,9 @@ session expiry, multiuser isolation, and restart recovery are future work. See `
 * Performs encrypted deduplication using message digests, packaging imported mail directly into the user's zero-knowledge vault.
 
 ### 9. `o9admin.o9` (Native GUI Server Administration Console)
-> **Prototype notice:** the service start/stop/mount buttons and the revoke
-> dialog update the on-screen state only; they do not yet start daemons or
-> rewrite `trusted_keys.tab`. Key generation writes a real key file and the
-> audit tab reads a real log; the remaining controls are UI-only.
+> **Prototype notice:** the recipient table and revoke control are still
+> in-memory and do not rewrite `trusted_keys.tab`. Service start/stop, key
+> generation, and the audit stream act on the real system.
 * **Zero Command-Line Dependency**: Full graphical administration panel built natively in `o9` using Plan 9 `/dev/draw` and `libdraw`. No web servers, Python, or REST sidecars.
 * **Designing Interfaces (O'Reilly) Architecture**:
   * **Card Stack Navigation (`DrawTabBar`)**: 4 primary workspaces (`Services & Engine`, `DKIM & DNS Setup`, `AppUsers & Vaults`, `Ingress Audit Log`).
@@ -366,8 +365,8 @@ Or run the built-in self-verification test suite headlessly:
 o9mail o9mail
 ```
 The administration panel provides:
-1. Real service status for `smtpd` and `mailfs`; the start/stop controls are
-   still UI-only (see the prototype notice above).
+1. Real start/stop of `smtpd` and `mailfs`, with live status from `/proc`
+   and `/srv`; `mailfs` posts `/srv/mailfs` for clients to mount.
 2. Real 2048-bit RSA DKIM key generation and the actual DNS TXT directives
    returned by the generator.
 3. An in-memory AppUser recipient inspector; revoke does not yet rewrite
@@ -379,6 +378,12 @@ The administration panel provides:
 smtpd smtpd tcp!*!25 example.org /mail/o9mail/trusted_keys.tab /mail/o9mail /mail/o9mail/spool >[2] /tmp/smtpd.log &
 o9admin o9admin -i /tmp/smtpd.log
 ```
+
+The admin controls use these values (defaults in parentheses):
+`O9MAIL_ROOT` (`/mail/o9mail`), `O9MAIL_ADDRESS` (`tcp!*!25`),
+`O9MAIL_SMTP_PORT` (`25`), and the binaries `O9MAIL_SMTPD` (`smtpd`) and
+`O9MAIL_MAILFS` (`mailfs`). Binaries must be on `$path` or given as absolute
+paths. Commands are built from validated tokens and quoted for `rc`.
 
 ### 1. Generate DKIM Keypair and DNS Records
 ```rc

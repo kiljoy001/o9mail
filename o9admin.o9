@@ -1,6 +1,8 @@
 import "stdlib/process.o9";
 import "stdlib/string.o9";
 import "stdlib/draw.o9";
+import "security.o9";
+import "stdlib/time.o9";
 
 // ========================================================================
 // o9mail Server Administration Console
@@ -81,6 +83,99 @@ function AdminCheckProcRaw(string procName) int64 {
         }
     }
     return out;
+}
+
+function AdminKillProcRaw(string procName) int64 {
+    int64 killed;
+    c {
+        char *pname = o9_string_cstr(procName);
+        int fd, n, k = 0;
+        Dir *d;
+        char path[64], buf[256];
+
+        killed = 0;
+        if(pname != nil && pname[0] != 0){
+            fd = open("/proc", OREAD);
+            if(fd >= 0){
+                while((n = dirread(fd, &d)) > 0){
+                    for(int i = 0; i < n; i++){
+                        int ispid = 1;
+                        for(char *q = d[i].name; *q != 0; q++)
+                            if(*q < '0' || *q > '9') ispid = 0;
+                        if(!ispid) continue;
+                        snprint(path, sizeof path, "/proc/%s/status", d[i].name);
+                        int sfd = open(path, OREAD);
+                        if(sfd < 0) continue;
+                        int r = read(sfd, buf, sizeof(buf)-1);
+                        close(sfd);
+                        if(r <= 0) continue;
+                        buf[r] = 0;
+                        int j = 0;
+                        while(buf[j] != 0 && buf[j] != ' ' && buf[j] != '\t' && buf[j] != '\n')
+                            j++;
+                        if(j > 0 && j == strlen(pname) && strncmp(buf, pname, j) == 0){
+                            char np[64];
+                            snprint(np, sizeof np, "/proc/%s/note", d[i].name);
+                            int nfd = open(np, OWRITE);
+                            if(nfd >= 0){
+                                if(write(nfd, "kill", 4) == 4)
+                                    k++;
+                                close(nfd);
+                            }
+                        }
+                    }
+                    free(d);
+                }
+                close(fd);
+            }
+            free(pname);
+        }
+        killed = k;
+    }
+    return killed;
+}
+
+/* Reject characters that rc would interpret.  Callers wrap every token in
+ * single quotes anyway; this is a second line of defence against injecting
+ * a command through configuration values. */
+function AdminSafeTokenRaw(string token) int64 {
+    int64 ok;
+    c {
+        char *t = o9_string_cstr(token);
+        ok = 1;
+        if(t == nil)
+            ok = 0;
+        else {
+            for(char *p = t; *p != 0; p++){
+                char ch = *p;
+                if((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                   (ch >= '0' && ch <= '9') || ch == '/' || ch == '.' ||
+                   ch == '_' || ch == '-' || ch == ':' || ch == '@' ||
+                   ch == '!' || ch == '*' || ch == '+')
+                    continue;
+                ok = 0;
+                break;
+            }
+        }
+        if(t != nil) free(t);
+    }
+    return ok;
+}
+
+function AdminRemoveSrvRaw(string srvName) int64 {
+    int64 ok;
+    c {
+        char *s = o9_string_cstr(srvName);
+        char path[128];
+        ok = 0;
+        if(s != nil && s[0] != 0){
+            snprint(path, sizeof path, "/srv/%s", s);
+            if(remove(path) == 0)
+                ok = 1;
+            free(s);
+        }
+    }
+    return ok;
 }
 
 function AdminGenDkimRaw(string domain, string selector, string outKeyPath) string {
@@ -259,11 +354,13 @@ class O9AdminApp {
     prop int64 currentTab;
     prop string statusNotice;
     prop string auditPath;
+    prop bool liveControl;
 
     method O9AdminApp(int64 width, int64 height, string logPath) {
         w = width;
         h = height;
         auditPath = logPath;
+        liveControl = false;
         currentTab = 0;
         dlgAction = 0;
         statusNotice = "Zero-Knowledge Sealed (0 plaintext leaks)";
@@ -283,8 +380,8 @@ class O9AdminApp {
 
         // 3. Tab 0: Services & Engine Widgets
         cardSmtpd = new DrawCard("INBOUND SMTP ENGINE (smtpd)", 20, 56, 410, 180);
-        cardSmtpd.setBadge("RUNNING", 0x064e3b, 0x34d399, 0x059669);
-        cardSmtpd.setMetric("tcp!*!2525");
+        cardSmtpd.setBadge("STOPPED", 0x7f1d1d, 0xf87171, 0xb91c1c);
+        cardSmtpd.setMetric("tcp!*!25");
         cardSmtpd.setDetail("Zero-Knowledge Ingress Guarded");
         btnStartSmtpd = new DrawButton("Start", 30, 180, 80, 24);
         btnStartSmtpd.color(0x047857, 0xf8fafc);
@@ -292,12 +389,12 @@ class O9AdminApp {
         btnStopSmtpd.color(0x991b1b, 0xf8fafc);
 
         cardMailfs = new DrawCard("MAILBOX 9P SERVICE (mailfs)", 450, 56, 410, 180);
-        cardMailfs.setBadge("MOUNTED", 0x064e3b, 0x34d399, 0x059669);
+        cardMailfs.setBadge("STOPPED", 0x334155, 0x94a3b8, 0x475569);
         cardMailfs.setMetric("/srv/mailfs");
         cardMailfs.setDetail("Factotum AppUser Challenge-Response Auth");
-        btnMountMailfs = new DrawButton("Mount", 460, 180, 80, 24);
+        btnMountMailfs = new DrawButton("Start", 460, 180, 80, 24);
         btnMountMailfs.color(0x047857, 0xf8fafc);
-        btnUnmountMailfs = new DrawButton("Unmount", 550, 180, 80, 24);
+        btnUnmountMailfs = new DrawButton("Stop", 550, 180, 80, 24);
         btnUnmountMailfs.color(0x991b1b, 0xf8fafc);
 
         cardSec = new DrawCard("CRYPTOGRAPHIC SECURITY SUITE", 20, 250, 410, 180);
@@ -537,11 +634,13 @@ class O9AdminApp {
         if(confirmDlg.visible()) {
             confirmDlg.clickOk();
             if(dlgAction == 1) {
-                cardSmtpd.setBadge("STOPPED", 0x7f1d1d, 0xf87171, 0xb91c1c);
-                statusBar.setNotice("smtpd service stopped by administrator");
+                stopSmtpd();
             }
             if(dlgAction == 2) {
                 revokeSelectedUser();
+            }
+            if(dlgAction == 3) {
+                stopMailfs();
             }
             confirmDlg.hide();
         }
@@ -651,21 +750,202 @@ class O9AdminApp {
         return statusBar.getNotice();
     }
 
+    method void setLiveControl(bool on) {
+        liveControl = on;
+    }
+
+    method string envOr(string name, string def) {
+        Task<string> t = spawn EnvGetRaw(name);
+        string v = t.await();
+        if(v == nil || len(v) == 0) {
+            return def;
+        }
+        return v;
+    }
+
+    method string serviceRoot() {
+        return envOr("O9MAIL_ROOT", "/mail/o9mail");
+    }
+
+    method string serviceAddress() {
+        return envOr("O9MAIL_ADDRESS", "tcp!*!25");
+    }
+
+    method bool safeToken(string token) {
+        Task<int64> t = spawn AdminSafeTokenRaw(token);
+        return t.await() == 1;
+    }
+
+    method void startSmtpd() {
+        if(!liveControl) {
+            statusBar.setNotice("Starting smtpd on tcp!*!2525...");
+            cardSmtpd.setBadge("RUNNING", 0x064e3b, 0x34d399, 0x059669);
+        } else {
+            Task<int64> chk = spawn AdminCheckProcRaw("smtpd");
+            if(chk.await() > 0) {
+                statusBar.setNotice("smtpd is already running");
+                refreshServices();
+            } else {
+                string root = serviceRoot();
+                string addr = serviceAddress();
+                string smtpdBin = envOr("O9MAIL_SMTPD", "smtpd");
+                Task<string> dt = spawn SmtpLocalDomainRaw();
+                string dom = dt.await();
+                if(len(dom) == 0) {
+                    dom = "localhost";
+                }
+                string keys = cat(root, "/trusted_keys.tab");
+                string spool = cat(root, "/spool");
+                if(!safeToken(root) || !safeToken(addr) || !safeToken(dom) ||
+                   !safeToken(keys) || !safeToken(spool) || !safeToken(auditPath) ||
+                   !safeToken(smtpdBin) || len(auditPath) == 0) {
+                    statusBar.setNotice("smtpd start refused: unsafe configuration value");
+                } else {
+                    string cmd = smtpdBin;
+                    cmd = cat(cmd, " smtpd '");
+                    cmd = cat(cmd, addr);
+                    cmd = cat(cmd, "' '");
+                    cmd = cat(cmd, dom);
+                    cmd = cat(cmd, "' '");
+                    cmd = cat(cmd, keys);
+                    cmd = cat(cmd, "' '");
+                    cmd = cat(cmd, root);
+                    cmd = cat(cmd, "' '");
+                    cmd = cat(cmd, spool);
+                    cmd = cat(cmd, "' </dev/null >>[2] '");
+                    cmd = cat(cmd, auditPath);
+                    cmd = cat(cmd, "' >[1=2] &");
+                    Task<int64> run = spawn ProcessRunRaw(cmd);
+                    if(run.await() == 0) {
+                        statusBar.setNotice(cat("smtpd start requested on ", addr));
+                    } else {
+                        statusBar.setNotice("smtpd failed to start");
+                    }
+                    Task<int64> sl = spawn TimeSleepRaw(300);
+                    sl.await();
+                    refreshServices();
+                }
+            }
+        }
+    }
+
+    method void stopSmtpd() {
+        if(!liveControl) {
+            cardSmtpd.setBadge("STOPPED", 0x7f1d1d, 0xf87171, 0xb91c1c);
+            statusBar.setNotice("smtpd service stopped by administrator");
+        } else {
+            Task<int64> k = spawn AdminKillProcRaw("smtpd");
+            int64 n = k.await();
+            if(n > 0) {
+                statusBar.setNotice(cat("stopped ", cat(intstr(n), " smtpd process(es)")));
+            } else {
+                statusBar.setNotice("smtpd was not running");
+            }
+            Task<int64> sl = spawn TimeSleepRaw(150);
+            sl.await();
+            refreshServices();
+        }
+    }
+
+    method void startMailfs() {
+        if(!liveControl) {
+            statusBar.setNotice("Posting /srv/mailfs...");
+            cardMailfs.setBadge("SERVING", 0x064e3b, 0x34d399, 0x059669);
+        } else {
+            Task<int64> chk = spawn AdminCheckProcRaw("mailfs");
+            Task<int64> srv = spawn AdminCheckSrvRaw("mailfs");
+            if(chk.await() > 0 || srv.await() > 0) {
+                statusBar.setNotice("mailfs is already running");
+                refreshServices();
+            } else {
+                string root = serviceRoot();
+                string keys = cat(root, "/trusted_keys.tab");
+                string mailfsBin = envOr("O9MAIL_MAILFS", "mailfs");
+                string port = envOr("O9MAIL_SMTP_PORT", "25");
+                Task<string> dt = spawn SmtpLocalDomainRaw();
+                string dom = dt.await();
+                if(len(dom) == 0) {
+                    dom = "localhost";
+                }
+                if(!safeToken(root) || !safeToken(keys) || !safeToken(port) ||
+                   !safeToken(dom) || !safeToken(auditPath) ||
+                   !safeToken(mailfsBin) || len(auditPath) == 0) {
+                    statusBar.setNotice("mailfs start refused: unsafe configuration value");
+                } else {
+                    string cmd = mailfsBin;
+                    cmd = cat(cmd, " mailfs '");
+                    cmd = cat(cmd, root);
+                    cmd = cat(cmd, "' '");
+                    cmd = cat(cmd, keys);
+                    cmd = cat(cmd, "' '' '");
+                    cmd = cat(cmd, port);
+                    cmd = cat(cmd, "' '");
+                    cmd = cat(cmd, dom);
+                    cmd = cat(cmd, "' '' </dev/null >>[2] '");
+                    cmd = cat(cmd, auditPath);
+                    cmd = cat(cmd, "' >[1=2] &");
+                    Task<int64> run = spawn ProcessRunRaw(cmd);
+                    if(run.await() == 0) {
+                        statusBar.setNotice("mailfs start requested; /srv/mailfs will appear");
+                    } else {
+                        statusBar.setNotice("mailfs failed to start");
+                    }
+                    Task<int64> sl = spawn TimeSleepRaw(300);
+                    sl.await();
+                    refreshServices();
+                }
+            }
+        }
+    }
+
+    method void stopMailfs() {
+        if(!liveControl) {
+            statusBar.setNotice("Stopping /srv/mailfs and locking vaults...");
+            cardMailfs.setBadge("STOPPED", 0x334155, 0x94a3b8, 0x475569);
+        } else {
+            Task<int64> k = spawn AdminKillProcRaw("mailfs");
+            int64 n = k.await();
+            Task<int64> rs = spawn AdminRemoveSrvRaw("mailfs");
+            rs.await();
+            if(n > 0) {
+                statusBar.setNotice(cat("stopped ", cat(intstr(n), " mailfs process(es)")));
+            } else {
+                statusBar.setNotice("mailfs was not running");
+            }
+            Task<int64> sl = spawn TimeSleepRaw(150);
+            sl.await();
+            refreshServices();
+        }
+    }
+
     method void refreshServices() {
         Task<int64> smtpdTask = spawn AdminCheckProcRaw("smtpd");
-        Task<int64> mailfsTask = spawn AdminCheckSrvRaw("mailfs");
+        Task<int64> mailfsTask = spawn AdminCheckProcRaw("mailfs");
+        Task<int64> srvTask = spawn AdminCheckSrvRaw("mailfs");
+        Task<string> hostTask = spawn EnvGetRaw("sysname");
 
         int64 smtpdRunning = smtpdTask.await();
         int64 mailfsRunning = mailfsTask.await();
+        int64 srvPosted = srvTask.await();
+        string host = hostTask.await();
+
+        if(len(host) > 0) {
+            statusBar.setHost(host);
+        }
+        cardSmtpd.setMetric(serviceAddress());
 
         if(smtpdRunning > 0) {
             cardSmtpd.setBadge("RUNNING", 0x064e3b, 0x34d399, 0x059669);
+            statusBar.setStatus("smtpd running");
         } else {
             cardSmtpd.setBadge("STOPPED", 0x7f1d1d, 0xf87171, 0xb91c1c);
+            statusBar.setStatus("smtpd stopped");
         }
 
-        if(mailfsRunning > 0) {
-            cardMailfs.setBadge("MOUNTED", 0x064e3b, 0x34d399, 0x059669);
+        if(mailfsRunning > 0 && srvPosted > 0) {
+            cardMailfs.setBadge("SERVING", 0x064e3b, 0x34d399, 0x059669);
+        } else if(mailfsRunning > 0) {
+            cardMailfs.setBadge("STARTING", 0x78350f, 0xfbbf24, 0xb45309);
         } else {
             cardMailfs.setBadge("STOPPED", 0x334155, 0x94a3b8, 0x475569);
         }
@@ -763,8 +1043,7 @@ class O9AdminApp {
         // Tab 0 button clicks
         if(currentTab == 0) {
             if(btnStartSmtpd.clicked(x, y, buttons)) {
-                statusBar.setNotice("Starting smtpd on tcp!*!2525...");
-                cardSmtpd.setBadge("RUNNING", 0x064e3b, 0x34d399, 0x059669);
+                startSmtpd();
                 return true;
             }
             if(btnStopSmtpd.clicked(x, y, buttons)) {
@@ -773,13 +1052,12 @@ class O9AdminApp {
                 return true;
             }
             if(btnMountMailfs.clicked(x, y, buttons)) {
-                statusBar.setNotice("Posting /srv/mailfs...");
-                cardMailfs.setBadge("MOUNTED", 0x064e3b, 0x34d399, 0x059669);
+                startMailfs();
                 return true;
             }
             if(btnUnmountMailfs.clicked(x, y, buttons)) {
-                statusBar.setNotice("Unmounting /srv/mailfs and locking vaults...");
-                cardMailfs.setBadge("STOPPED", 0x334155, 0x94a3b8, 0x475569);
+                dlgAction = 3;
+                confirmDlg.show("Stop mailfs Service", "Stopping mailfs closes /srv/mailfs for new mounts and locks the vault. Proceed?");
                 return true;
             }
         }
@@ -918,6 +1196,7 @@ main {
     print("Designing Interfaces (O'Reilly) Architecture for Plan 9 / 9front\n");
 
     O9AdminApp app = new O9AdminApp(880, 560, auditPath);
+    app.refreshServices();
     DrawFrame frame = new DrawFrame();
 
     // 1. Initial State Render
@@ -994,6 +1273,7 @@ main {
 
     if(cmp(mode, "--interactive") == 0 || cmp(mode, "-i") == 0) {
         print("Launching live interactive Rio window...\n");
+        app.setLiveControl(true);
         DrawWindow win = new DrawWindow("o9mail Server Administration", 880, 560);
         if(win.open()) {
             int64 initW = win.width();

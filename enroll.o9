@@ -4,10 +4,10 @@ import "stdlib/process.o9";
 
 // Create the trusted, public enrollment table on the serving machine.
 main {
-    Task<string> pathArg = spawn ProcessArgRaw(2);
-    Task<string> nameArg = spawn ProcessArgRaw(3);
-    Task<string> modulusArg = spawn ProcessArgRaw(4);
-    Task<string> exponentArg = spawn ProcessArgRaw(5);
+    Task<string> pathArg = spawn ProcessArgRaw(1);
+    Task<string> nameArg = spawn ProcessArgRaw(2);
+    Task<string> modulusArg = spawn ProcessArgRaw(3);
+    Task<string> exponentArg = spawn ProcessArgRaw(4);
     string name = nameArg.await();
     tabula keys = new tabula("o9mail_keys_v1", "modulus,exponent");
     keys.write(name, "modulus", modulusArg.await());

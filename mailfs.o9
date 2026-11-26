@@ -2305,12 +2305,12 @@ class MailView {
 }
 
 main {
-    Task<string> rootArg = spawn ProcessArgRaw(2);
-    Task<string> keysArg = spawn ProcessArgRaw(3);
-    Task<string> smartArg = spawn ProcessArgRaw(4);
-    Task<string> portArg = spawn ProcessArgRaw(5);
-    Task<string> domArg = spawn ProcessArgRaw(6);
-    Task<string> pinArg = spawn ProcessArgRaw(7);
+    Task<string> rootArg = spawn ProcessArgRaw(1);
+    Task<string> keysArg = spawn ProcessArgRaw(2);
+    Task<string> smartArg = spawn ProcessArgRaw(3);
+    Task<string> portArg = spawn ProcessArgRaw(4);
+    Task<string> domArg = spawn ProcessArgRaw(5);
+    Task<string> pinArg = spawn ProcessArgRaw(6);
     string privateRoot = rootArg.await();
     string enrollment = keysArg.await();
     string smarthost = smartArg.await();
