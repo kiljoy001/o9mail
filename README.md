@@ -222,6 +222,7 @@ session expiry, multiuser isolation, and restart recovery are future work. See `
       * Message Body: High-performance `DrawScrollText` displaying decrypted RFC 5322 email bodies.
   * **Card Stack Navigation (`DrawTabBar`)**: 3 dedicated workspaces:
     * `[ 1. Mailbox & Reader ]`: Complete 3-pane email browsing and reading experience.
+    * **Folder classification**: when loading a view, the client reads `inbox/origin`; an archived outbox copy (`smtp:sent:`) is placed in Sent and everything else in Inbox.
     * `[ 2. Compose New ]`: Rich email composition form with recipient, subject, selector, and body inputs. In view mode it stages `outbox/to`, `outbox/subject`, `outbox/body`, and `outbox/send`; `mailfs` performs DKIM signing and dispatch and the client shows `outbox/status`. Without a view it simulates the send.
     * `[ 3. Vault & Factotum ]`: AppUser identity inspection, Factotum `/mnt/factotum/rpc` status, and symmetric vault unsealing/locking with `DrawPasswordInput`.
   * **Modal Safety Gate (`DrawDialog`)**: Confirms destructive actions (discarding composition, moving messages to Trash, locking vault).

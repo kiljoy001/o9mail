@@ -968,7 +968,17 @@ class O9MailApp {
                         msgSpfs[i] = sp.await();
                         msgDmarcs[i] = dm.await();
                         msgSeals[i] = "O9SEAL3 vault";
-                        msgFolders[i] = "Inbox";
+                        string folder = "Inbox";
+                        string origin = readfile(cat(viewPath, "/inbox/origin"));
+                        if(origin != nil) {
+                            String og = new String(origin);
+                            string o = og.trim();
+                            String oo = new String(o);
+                            if(oo.startsWith("smtp:sent:")) {
+                                folder = "Sent";
+                            }
+                        }
+                        msgFolders[i] = folder;
                         i = i + 1;
                     }
                 }
