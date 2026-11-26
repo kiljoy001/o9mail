@@ -1046,6 +1046,7 @@ class O9AdminApp {
                 string root = serviceRoot();
                 string addr = serviceAddress();
                 string smtpdBin = envOr("O9MAIL_SMTPD", "smtpd");
+                string cert = envOr("O9MAIL_TLS_CERT", "");
                 Task<string> dt = spawn SmtpLocalDomainRaw();
                 string dom = dt.await();
                 if(len(dom) == 0) {
@@ -1055,7 +1056,8 @@ class O9AdminApp {
                 string spool = cat(root, "/spool");
                 if(!safeToken(root) || !safeToken(addr) || !safeToken(dom) ||
                    !safeToken(keys) || !safeToken(spool) || !safeToken(auditPath) ||
-                   !safeToken(smtpdBin) || len(auditPath) == 0) {
+                   !safeToken(smtpdBin) || !safeToken(cert) ||
+                   len(auditPath) == 0) {
                     statusBar.setNotice("smtpd start refused: unsafe configuration value");
                 } else {
                     string cmd = smtpdBin;
@@ -1069,6 +1071,8 @@ class O9AdminApp {
                     cmd = cat(cmd, root);
                     cmd = cat(cmd, "' '");
                     cmd = cat(cmd, spool);
+                    cmd = cat(cmd, "' '");
+                    cmd = cat(cmd, cert);
                     cmd = cat(cmd, "' </dev/null >>[2] '");
                     cmd = cat(cmd, auditPath);
                     cmd = cat(cmd, "' >[1=2] &");
@@ -1119,6 +1123,8 @@ class O9AdminApp {
                 string keys = cat(root, "/trusted_keys.tab");
                 string mailfsBin = envOr("O9MAIL_MAILFS", "mailfs");
                 string port = envOr("O9MAIL_SMTP_PORT", "25");
+                string smart = envOr("O9MAIL_SMARTHOST", "");
+                string pin = envOr("O9MAIL_TLS_PIN", "");
                 Task<string> dt = spawn SmtpLocalDomainRaw();
                 string dom = dt.await();
                 if(len(dom) == 0) {
@@ -1126,7 +1132,8 @@ class O9AdminApp {
                 }
                 if(!safeToken(root) || !safeToken(keys) || !safeToken(port) ||
                    !safeToken(dom) || !safeToken(auditPath) ||
-                   !safeToken(mailfsBin) || len(auditPath) == 0) {
+                   !safeToken(mailfsBin) || !safeToken(smart) ||
+                   !safeToken(pin) || len(auditPath) == 0) {
                     statusBar.setNotice("mailfs start refused: unsafe configuration value");
                 } else {
                     string cmd = mailfsBin;
@@ -1134,11 +1141,15 @@ class O9AdminApp {
                     cmd = cat(cmd, root);
                     cmd = cat(cmd, "' '");
                     cmd = cat(cmd, keys);
-                    cmd = cat(cmd, "' '' '");
+                    cmd = cat(cmd, "' '");
+                    cmd = cat(cmd, smart);
+                    cmd = cat(cmd, "' '");
                     cmd = cat(cmd, port);
                     cmd = cat(cmd, "' '");
                     cmd = cat(cmd, dom);
-                    cmd = cat(cmd, "' '' </dev/null >>[2] '");
+                    cmd = cat(cmd, "' '");
+                    cmd = cat(cmd, pin);
+                    cmd = cat(cmd, "' </dev/null >>[2] '");
                     cmd = cat(cmd, auditPath);
                     cmd = cat(cmd, "' >[1=2] &");
                     Task<int64> run = spawn ProcessRunRaw(cmd);

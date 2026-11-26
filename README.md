@@ -390,9 +390,11 @@ o9admin o9admin -i /tmp/smtpd.log
 
 The admin controls use these values (defaults in parentheses):
 `O9MAIL_ROOT` (`/mail/o9mail`), `O9MAIL_ADDRESS` (`tcp!*!25`),
-`O9MAIL_SMTP_PORT` (`25`), and the binaries `O9MAIL_SMTPD` (`smtpd`) and
-`O9MAIL_MAILFS` (`mailfs`). Binaries must be on `$path` or given as absolute
-paths. Commands are built from validated tokens and quoted for `rc`.
+`O9MAIL_SMTP_PORT` (`25`), `O9MAIL_SMARTHOST` (empty, direct MX delivery),
+`O9MAIL_TLS_PIN` (empty), `O9MAIL_TLS_CERT` (empty, no STARTTLS), and the
+binaries `O9MAIL_SMTPD` (`smtpd`) and `O9MAIL_MAILFS` (`mailfs`). Binaries
+must be on `$path` or given as absolute paths. Commands are built from
+validated tokens and quoted for `rc`.
 
 ### 1. Generate DKIM Keypair and DNS Records
 ```rc
