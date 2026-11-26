@@ -398,7 +398,9 @@ The administration panel provides:
 3. Real AppUser enrollment and revoke. The table is loaded from
    `trusted_keys.tab`; enrollments are validated (1-64 safe id characters,
    512-8192-bit hex modulus), written through a temporary file, and renamed
-   into place so a crash cannot truncate the table.
+   into place so a crash cannot truncate the table. Revoking the last key is
+   allowed and leaves a schema-only table; the detail pane then reports no
+   enrolled users.
 4. The tail of a real `smtpd` log. Redirect the daemon's stderr to the file
    the console should read, then pass it as the second argument:
 

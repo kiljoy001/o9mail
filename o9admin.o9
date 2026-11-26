@@ -946,7 +946,7 @@ class O9AdminApp {
     method void revokeSelectedUser() {
         int64 sel = tableUsers.selectedRow();
         int64 total = tableUsers.rows();
-        if(sel >= 0 && sel < total && total > 1) {
+        if(sel >= 0 && sel < total) {
             string u = tableUsers.cell(sel, 0);
             int64 i = sel;
             while(i < total - 1) {
@@ -958,11 +958,16 @@ class O9AdminApp {
                 i = i + 1;
             }
             tableUsers.setRows(total - 1);
-            if(sel >= total - 1) {
-                sel = total - 2;
+            if(total - 1 > 0) {
+                if(sel >= total - 1) {
+                    sel = total - 2;
+                }
+                tableUsers.select(sel);
+                selectUser(sel);
+            } else {
+                sheetUser.clear();
+                sheetUser.addProperty("Status", "No enrolled users");
             }
-            tableUsers.select(sel);
-            selectUser(sel);
             if(!liveControl) {
                 statusBar.setNotice(cat("Revoked recipient from trusted_keys.tab: ", u));
             } else {
@@ -1061,6 +1066,9 @@ class O9AdminApp {
             if(row > 0) {
                 tableUsers.select(0);
                 selectUser(0);
+            } else {
+                sheetUser.clear();
+                sheetUser.addProperty("Status", "No enrolled users");
             }
             statusBar.setNotice(cat("Loaded ", cat(intstr(row),
                 cat(" AppUser key(s) from ", path))));
