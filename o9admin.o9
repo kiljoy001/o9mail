@@ -178,6 +178,143 @@ function AdminRemoveSrvRaw(string srvName) int64 {
     return ok;
 }
 
+function AdminFileExistsRaw(string path) int64 {
+    int64 out;
+    c {
+        char *p = o9_string_cstr(path);
+        out = 0;
+        if(p != nil && p[0] != 0){
+            if(access(p, 0) == 0)
+                out = 1;
+            free(p);
+        }
+    }
+    return out;
+}
+
+function AdminValidEnrollRaw(string user, string modulus) int64 {
+    int64 ok;
+    c {
+        char *u = o9_string_cstr(user);
+        char *m = o9_string_cstr(modulus);
+        ok = 1;
+        if(u == nil || m == nil){
+            ok = 0;
+        } else {
+            int ul = strlen(u);
+            int ml = strlen(m);
+            if(ul < 1 || ul > 64 || ml < 128 || ml > 2048 || (ml & 1) != 0)
+                ok = 0;
+            if(ok){
+                for(int i = 0; i < ul; i++){
+                    char ch = u[i];
+                    if((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                       (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-')
+                        continue;
+                    ok = 0;
+                    break;
+                }
+            }
+            if(ok){
+                for(int i = 0; i < ml; i++){
+                    char ch = m[i];
+                    if((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
+                       (ch >= 'A' && ch <= 'F'))
+                        continue;
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+        if(u != nil) free(u);
+        if(m != nil) free(m);
+    }
+    return ok;
+}
+
+/* Replace path with data using a temporary file and dirwstat rename.  The
+ * old table is moved aside first and restored if the new one cannot be
+ * renamed into place. */
+function AdminSaveTabRaw(string path, string data) int64 {
+    int64 ok;
+    c {
+        char *p = o9_string_cstr(path);
+        char tmp[1024], old[1024];
+        char *pbase, *tmpbase, *oldbase;
+        Dir *d = nil;
+        int fd;
+        vlong n;
+
+        ok = -1;
+        if(p == nil || p[0] == 0)
+            goto admin_save_done;
+        snprint(tmp, sizeof tmp, "%s.tmp", p);
+        snprint(old, sizeof old, "%s.old", p);
+        pbase = strrchr(p, '/');
+        pbase = (pbase != nil) ? pbase + 1 : p;
+        tmpbase = strrchr(tmp, '/');
+        tmpbase = (tmpbase != nil) ? tmpbase + 1 : tmp;
+        oldbase = strrchr(old, '/');
+        oldbase = (oldbase != nil) ? oldbase + 1 : old;
+
+        fd = create(tmp, OWRITE|OTRUNC, 0600);
+        if(fd < 0)
+            goto admin_save_done;
+        n = o9_string_len(data);
+        if(write(fd, o9_string_data(data), n) != n){
+            close(fd);
+            remove(tmp);
+            goto admin_save_done;
+        }
+        close(fd);
+
+        remove(old);
+        d = dirstat(p);
+        if(d != nil){
+            d->name = oldbase;
+            if(dirwstat(p, d) < 0){
+                free(d);
+                d = nil;
+                remove(tmp);
+                goto admin_save_done;
+            }
+            free(d);
+            d = nil;
+        }
+        d = dirstat(tmp);
+        if(d == nil){
+            remove(tmp);
+            goto admin_save_done;
+        }
+        d->name = pbase;
+        if(dirwstat(tmp, d) < 0){
+            free(d);
+            d = nil;
+            /* put the previous table back if possible */
+            d = dirstat(old);
+            if(d != nil){
+                d->name = pbase;
+                dirwstat(old, d);
+                free(d);
+                d = nil;
+            }
+            remove(tmp);
+            goto admin_save_done;
+        }
+        free(d);
+        d = nil;
+        remove(old);
+        ok = 0;
+
+    admin_save_done:
+        if(d != nil)
+            free(d);
+        if(p != nil)
+            free(p);
+    }
+    return ok;
+}
+
 function AdminGenDkimRaw(string domain, string selector, string outKeyPath) string {
     use { sec mp }
     string out;
@@ -343,6 +480,7 @@ class O9AdminApp {
     prop DrawButton btnEnroll;
     prop DrawButton btnRevoke;
     prop string[] userModuli;
+    prop string[] userExponents;
     prop int64 dlgAction;
 
     // Tab 3: Ingress Audit
@@ -452,6 +590,9 @@ class O9AdminApp {
         userModuli[0] = "FFD5E35075A6C8...";
         userModuli[1] = "A89271BC459D01...";
         userModuli[2] = "E23908BA1425FF...";
+        userExponents[0] = "10001";
+        userExponents[1] = "10001";
+        userExponents[2] = "10001";
 
         sheetUser = new DrawPropertySheet(330, 56, 530, 200);
         tableUsers.select(0);
@@ -618,6 +759,7 @@ class O9AdminApp {
                 tableUsers.setCell(i, 1, tableUsers.cell(i + 1, 1));
                 tableUsers.setCell(i, 2, tableUsers.cell(i + 1, 2));
                 userModuli[i] = userModuli[i + 1];
+                userExponents[i] = userExponents[i + 1];
                 i = i + 1;
             }
             tableUsers.setRows(total - 1);
@@ -626,7 +768,15 @@ class O9AdminApp {
             }
             tableUsers.select(sel);
             selectUser(sel);
-            statusBar.setNotice(cat("Revoked recipient from trusted_keys.tab: ", u));
+            if(!liveControl) {
+                statusBar.setNotice(cat("Revoked recipient from trusted_keys.tab: ", u));
+            } else {
+                if(saveUsers()) {
+                    statusBar.setNotice(cat("Revoked recipient from trusted_keys.tab: ", u));
+                } else {
+                    statusBar.setNotice("Revoke kept in memory but trusted_keys.tab write failed");
+                }
+            }
         }
     }
 
@@ -661,8 +811,12 @@ class O9AdminApp {
             sheetUser.addProperty("Role", "Mailbox Recipient");
             sheetUser.addProperty("Key Size", ksz);
             sheetUser.addProperty("Vault Status", vstat);
+            string exp = userExponents[row];
+            if(len(exp) == 0) {
+                exp = "10001";
+            }
             sheetUser.addProperty("Modulus", mod);
-            sheetUser.addProperty("Exponent", "10001 (65537)");
+            sheetUser.addProperty("Exponent", exp);
             sheetUser.addProperty("Vault Path", cat("/usr/scott/mail/o9mail/", u));
             sheetUser.addProperty("Encryption", "Monocypher XChaCha20-Poly1305");
             sheetUser.addProperty("Factotum RPC", "/mnt/factotum/rpc app=o9mail");
@@ -673,16 +827,119 @@ class O9AdminApp {
         }
     }
 
+    method string tabPath() {
+        return cat(serviceRoot(), "/trusted_keys.tab");
+    }
+
+    method bool validEnroll(string user, string modulus) {
+        Task<int64> t = spawn AdminValidEnrollRaw(user, modulus);
+        return t.await() == 1;
+    }
+
+    method void loadUsers() {
+        string path = tabPath();
+        Task<int64> ex = spawn AdminFileExistsRaw(path);
+        tableUsers.setRows(0);
+        if(ex.await() == 0) {
+            statusBar.setNotice(cat("No trusted_keys.tab at ", path));
+        } else {
+            tabula keys = new tabula(path);
+            int64 n = keys.first();
+            int64 row = 0;
+            while(n != 0 && row < 64) {
+                string id = keys.get("id");
+                string mod = keys.get("modulus");
+                string exp = keys.get("exponent");
+                if(len(id) > 0 && len(mod) > 0) {
+                    tableUsers.setRows(row + 1);
+                    tableUsers.setCell(row, 0, id);
+                    tableUsers.setCell(row, 1, cat(intstr(len(mod) * 4), "b"));
+                    tableUsers.setCell(row, 2, "Enrolled");
+                    userModuli[row] = mod;
+                    userExponents[row] = exp;
+                    row = row + 1;
+                }
+                n = keys.next();
+            }
+            keys.close();
+            tableUsers.setRows(row);
+            if(row > 0) {
+                tableUsers.select(0);
+                selectUser(0);
+            }
+            statusBar.setNotice(cat("Loaded ", cat(intstr(row),
+                cat(" AppUser key(s) from ", path))));
+        }
+    }
+
+    method bool saveUsers() {
+        string path = tabPath();
+        tabula keys = new tabula("o9mail_keys_v1", "modulus,exponent");
+        int64 total = tableUsers.rows();
+        int64 i = 0;
+        while(i < total) {
+            string id = tableUsers.cell(i, 0);
+            string mod = userModuli[i];
+            string exp = userExponents[i];
+            if(len(exp) == 0) {
+                exp = "10001";
+            }
+            if(len(id) > 0 && len(mod) > 0) {
+                keys.write(id, "modulus", mod);
+                keys.write(id, "exponent", exp);
+            }
+            i = i + 1;
+        }
+        string data = keys.serialize();
+        keys.close();
+        Task<int64> w = spawn AdminSaveTabRaw(path, data);
+        return w.await() == 0;
+    }
+
     method void enrollUser(string user, string modulus) {
-        int64 curRows = tableUsers.rows();
-        tableUsers.setRows(curRows + 1);
-        tableUsers.setCell(curRows, 0, user);
-        tableUsers.setCell(curRows, 1, "2048b");
-        tableUsers.setCell(curRows, 2, "Sealed (0600)");
-        userModuli[curRows] = modulus;
-        tableUsers.select(curRows);
-        selectUser(curRows);
-        statusBar.setNotice(cat("AppUser recipient enrolled: ", user));
+        if(!liveControl) {
+            int64 curRows = tableUsers.rows();
+            tableUsers.setRows(curRows + 1);
+            tableUsers.setCell(curRows, 0, user);
+            tableUsers.setCell(curRows, 1, "2048b");
+            tableUsers.setCell(curRows, 2, "Sealed (0600)");
+            userModuli[curRows] = modulus;
+            userExponents[curRows] = "10001";
+            tableUsers.select(curRows);
+            selectUser(curRows);
+            statusBar.setNotice(cat("AppUser recipient enrolled: ", user));
+        } else {
+            if(!validEnroll(user, modulus)) {
+                statusBar.setNotice("Enrollment refused: user must be 1-64 safe characters and modulus 512-8192 bits of hex");
+            } else {
+                int64 curRows = tableUsers.rows();
+                int64 i = 0;
+                bool dup = false;
+                while(i < curRows) {
+                    if(cmp(tableUsers.cell(i, 0), user) == 0) {
+                        dup = true;
+                    }
+                    i = i + 1;
+                }
+                if(dup) {
+                    statusBar.setNotice(cat("Recipient already enrolled: ", user));
+                } else {
+                    tableUsers.setRows(curRows + 1);
+                    tableUsers.setCell(curRows, 0, user);
+                    tableUsers.setCell(curRows, 1, cat(intstr(len(modulus) * 4), "b"));
+                    tableUsers.setCell(curRows, 2, "Enrolled");
+                    userModuli[curRows] = modulus;
+                    userExponents[curRows] = "10001";
+                    tableUsers.select(curRows);
+                    selectUser(curRows);
+                    if(saveUsers()) {
+                        statusBar.setNotice(cat("Enrolled recipient into trusted_keys.tab: ", user));
+                    } else {
+                        statusBar.setNotice("Enrollment kept in memory but trusted_keys.tab write failed");
+                    }
+                }
+            }
+        }
     }
 
     method void generateDkim(string dom, string sel, string kp) {
@@ -1274,6 +1531,7 @@ main {
     if(cmp(mode, "--interactive") == 0 || cmp(mode, "-i") == 0) {
         print("Launching live interactive Rio window...\n");
         app.setLiveControl(true);
+        app.loadUsers();
         DrawWindow win = new DrawWindow("o9mail Server Administration", 880, 560);
         if(win.open()) {
             int64 initW = win.width();

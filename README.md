@@ -188,9 +188,10 @@ session expiry, multiuser isolation, and restart recovery are future work. See `
 * Performs encrypted deduplication using message digests, packaging imported mail directly into the user's zero-knowledge vault.
 
 ### 9. `o9admin.o9` (Native GUI Server Administration Console)
-> **Prototype notice:** the recipient table and revoke control are still
-> in-memory and do not rewrite `trusted_keys.tab`. Service start/stop, key
-> generation, and the audit stream act on the real system.
+> The recipient table, enrollment, and revoke read and atomically update
+> `trusted_keys.tab`; service start/stop, key generation, and the audit
+> stream act on the real system. The remaining cards show status and
+> configuration, not editable daemon policy.
 * **Zero Command-Line Dependency**: Full graphical administration panel built natively in `o9` using Plan 9 `/dev/draw` and `libdraw`. No web servers, Python, or REST sidecars.
 * **Designing Interfaces (O'Reilly) Architecture**:
   * **Card Stack Navigation (`DrawTabBar`)**: 4 primary workspaces (`Services & Engine`, `DKIM & DNS Setup`, `AppUsers & Vaults`, `Ingress Audit Log`).
@@ -369,8 +370,10 @@ The administration panel provides:
    and `/srv`; `mailfs` posts `/srv/mailfs` for clients to mount.
 2. Real 2048-bit RSA DKIM key generation and the actual DNS TXT directives
    returned by the generator.
-3. An in-memory AppUser recipient inspector; revoke does not yet rewrite
-   `trusted_keys.tab`.
+3. Real AppUser enrollment and revoke. The table is loaded from
+   `trusted_keys.tab`; enrollments are validated (1-64 safe id characters,
+   512-8192-bit hex modulus), written through a temporary file, and renamed
+   into place so a crash cannot truncate the table.
 4. The tail of a real `smtpd` log. Redirect the daemon's stderr to the file
    the console should read, then pass it as the second argument:
 
