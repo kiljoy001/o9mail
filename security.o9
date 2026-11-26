@@ -1113,6 +1113,9 @@ function DkimVerifyCore(string rfc822, string bodyPath, string keyDir) string {
         char b64sig[1024] = {0};
         char c_hdr[32] = "simple", c_body_alg[32] = "simple";
         int hdr_simple = 1, body_simple = 1;
+        char xbuf[32] = {0};
+        int has_x = 0;
+        long x_val = 0;
 
         char *hp = sig_hdr;
         char dkim_raw[2048] = {0};
@@ -1148,6 +1151,26 @@ function DkimVerifyCore(string rfc822, string bodyPath, string keyDir) string {
                 int i = 0;
                 while(*tag && *tag != ';' && *tag != ' ' && i < sizeof(selector)-1) selector[i++] = *tag++;
                 selector[i] = 0;
+            } else if(strncmp(tag, "x=", 2) == 0){
+                tag += 2;
+                int i = 0;
+                while(*tag && *tag != ';' && *tag != ' ' && i < (int)sizeof(xbuf)-1)
+                    xbuf[i++] = *tag++;
+                xbuf[i] = 0;
+                long v = 0;
+                int nd = 0, bad = 0;
+                for(int k = 0; k < i; k++){
+                    if(xbuf[k] < '0' || xbuf[k] > '9'){ bad = 1; break; }
+                    if(v > (253402300799L - 9) / 10) v = 253402300799L;
+                    else v = v * 10 + (xbuf[k] - '0');
+                    nd++;
+                }
+                if(bad || nd == 0){
+                    report = smprint("fail\n%s\n%s\ninvalid x= expiration", domain, selector);
+                    goto dkim_ver_finish;
+                }
+                has_x = 1;
+                x_val = v;
             } else if(strncmp(tag, "c=", 2) == 0){
                 tag += 2;
                 int i = 0;
@@ -1241,6 +1264,13 @@ function DkimVerifyCore(string rfc822, string bodyPath, string keyDir) string {
         else {
             report = smprint("fail\n%s\n%s\nunsupported body canonicalization '%s'",
                 domain, selector, c_body_alg);
+            goto dkim_ver_finish;
+        }
+
+        /* RFC 6376 section 3.5: x= bounds the signature lifetime.  A valid
+         * signature replayed after that time must not count as a pass. */
+        if(has_x && x_val < (long)time(nil)){
+            report = smprint("fail\n%s\n%s\nsignature expired (x=)", domain, selector);
             goto dkim_ver_finish;
         }
 

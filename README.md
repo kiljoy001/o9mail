@@ -107,9 +107,10 @@ session expiry, multiuser isolation, and restart recovery are future work. See `
     the original signature header (so `t=`, `x=`, and arbitrary tag order are
     accepted), blanks `b=` for both canonicalizations, takes duplicate signed
     headers bottom-up, and rejects a signature whose `h=` does not cover
-    `From`. Folded header values are unfolded for relaxed hashing and kept
-    verbatim for simple hashing; folding inside `h=`, `bh=`, and `b=` values
-    is accepted.
+    `From`. An `x=` expiration in the past fails as expired and a malformed
+    `x=` fails as invalid. Folded header values are unfolded for relaxed
+    hashing and kept verbatim for simple hashing; folding inside `h=`, `bh=`,
+    and `b=` values is accepted.
 * **SPF (RFC 7208)**:
   * Queries `/net/dns` for `<domain> txt` records.
   * Evaluates `ip4:`, `ip6:`, `a`, `mx`, `exists:`, `all`, `include:`, and
@@ -660,8 +661,9 @@ first argument):
 * **`test_dkim_canon.o9`**: interop check against an independent RFC 6376
   implementation. It verifies all four canonicalization combinations, an
   absent `c=` tag, a single `c=` value, duplicate `Received:` headers, a
-  tampered body, and a non-standard top-down duplicate signature, then signs
-  with both the in-memory and streaming signers.
+  tampered body, a non-standard top-down duplicate signature, and expired,
+  future, and malformed `x=` lifetimes, then signs with both the in-memory
+  and streaming signers.
 
 ```rc
 # after building the tests beside the daemons

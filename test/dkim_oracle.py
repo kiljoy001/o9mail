@@ -128,14 +128,14 @@ def header_block(head, names, style, reverse=True):
     return out
 
 
-def sign(msg, canon, key, hnames=H, d=DOMAIN, s=SELECTOR, omit_c=False, reverse=True, c_value=None, fold_b=False):
+def sign(msg, canon, key, hnames=H, d=DOMAIN, s=SELECTOR, omit_c=False, reverse=True, c_value=None, fold_b=False, extra=""):
     head, body = split_message(msg)
     hstyle, bstyle = canon.split("/")
     bh = base64.b64encode(hashlib.sha256(canon_body(body, bstyle)).digest()).decode()
     ctag = "" if omit_c else f" c={c_value or canon};"
 
     prefix = (
-        f"DKIM-Signature: v=1; a=rsa-sha256;{ctag} d={d}; s={s};\r\n"
+        f"DKIM-Signature: v=1; a=rsa-sha256;{ctag} d={d}; s={s};{extra}\r\n"
         f" h={hnames};\r\n"
         f" bh={bh};\r\n"
         f" b="
@@ -145,7 +145,7 @@ def sign(msg, canon, key, hnames=H, d=DOMAIN, s=SELECTOR, omit_c=False, reverse=
         to_hash = hb + prefix.encode() + b"\r\n"
     else:
         relaxed_sig = (
-            f"dkim-signature:v=1; a=rsa-sha256;{ctag} d={d}; s={s}; "
+            f"dkim-signature:v=1; a=rsa-sha256;{ctag} d={d}; s={s};{extra} "
             f"h={hnames}; bh={bh}; b=\r\n"
         )
         to_hash = hb + relaxed_sig.encode()
@@ -264,6 +264,16 @@ def main():
         sign(MESSAGE, "relaxed/relaxed", key, fold_b=True))
     (out / "folded_b_simple.eml").write_bytes(
         sign(MESSAGE, "simple/simple", key, fold_b=True))
+
+    # x= lifetime: expired must fail verification, future must pass.
+    import time
+    now = int(time.time())
+    (out / "expired.eml").write_bytes(
+        sign(MESSAGE, "relaxed/relaxed", key, extra=f" x={now - 3600};"))
+    (out / "future.eml").write_bytes(
+        sign(MESSAGE, "relaxed/relaxed", key, extra=f" x={now + 3600};"))
+    (out / "badx.eml").write_bytes(
+        sign(MESSAGE, "relaxed/relaxed", key, extra=" x=notanumber;"))
 
     # Default canonicalization when c= is absent is simple/simple.
     (out / "notag.eml").write_bytes(sign(MESSAGE, "simple/simple", key, omit_c=True))
