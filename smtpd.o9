@@ -1440,7 +1440,7 @@ class SmtpSession {
 
             senderDomain = extractDomain(sender);
             if(len(senderDomain) > 0) {
-                Task<string> spfTask = spawn SpfVerifyClient(clientIp, senderDomain);
+                Task<string> spfTask = spawn SpfVerifySender(clientIp, sender);
                 spfResult = spfTask.await();
             } else {
                 spfResult = "none";

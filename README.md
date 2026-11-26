@@ -115,10 +115,13 @@ session expiry, multiuser isolation, and restart recovery are future work. See `
   * Evaluates `ip4:`, `ip6:`, `a`, `mx`, `exists:`, `all`, `include:`, and
     `redirect=`. IPv6 clients are evaluated (AAAA for `a`/`mx`), and an
     IPv4-mapped IPv6 client is evaluated as IPv4 as RFC 7208 requires.
-  * `ptr` is not evaluated (RFC 7208 discourages it) and SPF macros are not
-    expanded; an unknown mechanism is a `permerror`. Each record is limited
-    to 10 address lookups and 10 MX hosts, and include/redirect depth and hop
-    count are bounded.
+  * SPF macros `%{s}`, `%{l}`, `%{o}`, `%{d}`, `%{i}`, `%{v}`, `%{p}`, and
+    `%{h}` are expanded, including digit/`r` transformations and uppercase
+    URL encoding. `%{p}` and `%{h}` expand to `unknown` because PTR and HELO
+    validation are not performed. `ptr` is not evaluated (RFC 7208
+    discourages it); an unknown mechanism or malformed macro is a
+    `permerror`. Each record is limited to 10 address lookups and 10 MX
+    hosts, and include/redirect depth and hop count are bounded.
   * No loopback bypass: local submission must authenticate or carry a valid DKIM signature.
 * **DMARC (RFC 7489)**:
   * Queries `/net/dns` for `_dmarc.<fromDomain> txt` records.
@@ -670,9 +673,9 @@ first argument):
 ```
 
 **`test_spf.o9`** is the live SPF check. It covers `ip4`, `ip6` (including
-IPv4-mapped clients), `a`, `mx`, `exists:`, `include:`, `redirect=`, an
-unknown mechanism, and real `gmail.com`/`google.com` records over IPv4 and
-IPv6. It needs working DNS and is not part of the offline self-tests.
+IPv4-mapped clients), `a`, `mx`, `exists:`, `include:`, `redirect=`, macro expansion and transformations,
+an unknown mechanism, and real `gmail.com`/`google.com` records over IPv4
+and IPv6. It needs working DNS and is not part of the offline self-tests.
 
 **`test_dkim_canon.o9`** needs fixtures from `test/dkim_oracle.py`, an
 independent Python implementation that shares no code with o9mail:

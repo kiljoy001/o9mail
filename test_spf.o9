@@ -22,7 +22,22 @@ function verifyLine(string ip, string dom) string {
     return t.await();
 }
 
+function verifySenderLine(string ip, string sender) string {
+    Task<string> t = spawn SpfVerifySender(ip, sender);
+    return t.await();
+}
+
 main {
+    print("expand-d=", spawn SpfExpandRaw("a%{d}b", "alice@test.local", "a.b.c", "192.0.2.5").await(), "\n");
+    print("expand-d2=", spawn SpfExpandRaw("%{d2}", "alice@test.local", "a.b.c", "192.0.2.5").await(), "\n");
+    print("expand-d2r=", spawn SpfExpandRaw("%{d2r}", "alice@test.local", "a.b.c", "192.0.2.5").await(), "\n");
+    print("expand-lo=", spawn SpfExpandRaw("%{l}@%{o}", "alice@test.local", "x", "192.0.2.5").await(), "\n");
+    print("expand-i=", spawn SpfExpandRaw("%{i}", "alice@test.local", "x", "192.0.2.5").await(), "\n");
+    print("expand-v4=", spawn SpfExpandRaw("%{v}", "alice@test.local", "x", "192.0.2.5").await(), "\n");
+    print("expand-v6=", spawn SpfExpandRaw("%{v}", "alice@test.local", "x", "2001:db8::1").await(), "\n");
+    print("expand-I=", spawn SpfExpandRaw("%{I}", "alice@test.local", "x", "2001:db8::1").await(), "\n");
+    print("expand-p=", spawn SpfExpandRaw("%{p}", "alice@test.local", "x", "192.0.2.5").await(), "\n");
+    print("expand-bad=", spawn SpfExpandRaw("%{q}", "alice@test.local", "x", "192.0.2.5").await(), "\n");
     print("eval-ip4-pass=", spawn evalLine("74.125.1.2", "x", "v=spf1 ip4:74.125.0.0/16 ~all").await(), "\n");
     print("eval-ip4-soft=", spawn evalLine("8.8.8.8", "x", "v=spf1 ip4:74.125.0.0/16 ~all").await(), "\n");
     print("eval-ip6-pass=", spawn evalLine("2607:f8b0:400a:801::200e", "x", "v=spf1 ip6:2607:f8b0:400a:801::/64 -all").await(), "\n");
@@ -66,6 +81,13 @@ main {
         }
     }
 
+    if(ip1 != nil) {
+        Task<string> ex = spawn SpfExpandRaw("v=spf1 a:%{d} -all", "postmaster@one.one.one.one", "one.one.one.one", ip1);
+        string exr = ex.await();
+        print("expand-record=", exr, "\n");
+        print("eval-expanded-a=", spawn evalLine(ip1, "one.one.one.one", exr).await(), "\n");
+    }
+    print("spf-sender-gmail=", spawn verifySenderLine("74.125.1.2", "bob@gmail.com").await(), "\n");
     print("eval-exists-pass=", spawn evalLine("8.8.8.8", "one.one.one.one", "v=spf1 exists:one.one.one.one -all").await(), "\n");
     print("eval-exists-fail=", spawn evalLine("8.8.8.8", "x", "v=spf1 exists:no-such-name.invalid -all").await(), "\n");
 
