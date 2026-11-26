@@ -198,7 +198,7 @@ session expiry, multiuser isolation, and restart recovery are future work. See `
   * **Status Annunciators (`DrawBadge` & `DrawCard`)**: Color-coded real-time service indicators (`RUNNING`, `STOPPED`, `MOUNTED`, `ENFORCING`).
   * **Master-Detail View (`DrawSplitPane` & `DrawTable`)**: Dual-pane directory inspector for enrolled recipients and vault properties.
   * **Property Sheet Inspector (`DrawPropertySheet`)**: After generating a key, displays the actual DKIM public-key record and SPF/DMARC directives returned by the generator, ready to copy to nameservers.
-  * **Ingress Audit Stream**: Shows the tail of the configured `smtpd` log (default `/tmp/smtpd.log`, overridden by the second argument after the app name) and an explicit empty state when no events exist; it never fabricates verdicts.
+  * **Ingress Audit Stream**: Prefers the newest event files in `<mailRoot>/audit/` written by `smtpd`; otherwise shows the tail of the configured log (default `/tmp/smtpd.log`, overridden by the second argument after the app name). It never fabricates verdicts.
   * **Direct Action Controls (`DrawButton`, `DrawTextInput`)**: One-click keypair generation, service start/stop, and recipient enrollment.
   * **Modal Safety Gate (`DrawDialog`)**: Confirms dangerous operations (e.g. stopping `smtpd`, revoking keys) before execution.
   * **Global Status Anchor (`DrawStatusBar`)**: Bottom status footer displaying active host node, port state, and zero-knowledge integrity notices.
@@ -444,6 +444,12 @@ sender omitted them. Unenrolled recipients get one durable spool file each.
 > child cannot start, the wildcard still serves IPv4 where the stack
 > supports it. Passing a specific address (`tcp!192.0.2.10!25`) starts only
 > that one listener.
+
+Each DATA transaction writes one event file under `<mailRoot>/audit/` (0600 in
+a 0700 directory): time, client, envelope sender, `From` domain, DKIM/SPF/DMARC
+verdicts, action (`accept`, `dmarc-reject`, `from-reject`, `data-reject`),
+mid, bytes, and delivered/spooled counts. Separate files avoid append races
+between forked sessions; the operator removes old events.
 
 The DATA payload is streamed to a temporary spool file (250 MiB default, the
 limit advertised in `EHLO`), so large messages are not copied line by line;

@@ -790,6 +790,55 @@ function SmtpTooManyRaw(int64 fd) int64 {
     return out;
 }
 
+function SmtpTimeRaw() int64 {
+    int64 out;
+    c {
+        out = time(nil);
+    }
+    return out;
+}
+
+/* Append one ingress event as a separate file under <mailRoot>/audit.
+ * Separate files avoid append races between forked sessions. */
+function SmtpAuditRaw(string mailRoot, string line) int64 {
+    int64 ok;
+    c {
+        char *r = o9_string_cstr(mailRoot);
+        char *l = o9_string_cstr(line);
+        char dir[1024], path[1200];
+        int fd, i, dfd;
+        long now;
+
+        ok = -1;
+        if(r != nil && r[0] != 0 && l != nil){
+            snprint(dir, sizeof dir, "%s/audit", r);
+            dfd = create(dir, OREAD, DMDIR|0700);
+            if(dfd >= 0)
+                close(dfd);
+            now = time(nil);
+            for(i = 0; i < 16; i++){
+                if(i == 0)
+                    snprint(path, sizeof path, "%s/%ld.%d", dir, now, getpid());
+                else
+                    snprint(path, sizeof path, "%s/%ld.%d.%d", dir, now, getpid(), i);
+                fd = create(path, OWRITE|OEXCL, 0600);
+                if(fd >= 0){
+                    long n = strlen(l);
+                    if(write(fd, l, n) == n)
+                        ok = 0;
+                    close(fd);
+                    if(ok != 0)
+                        remove(path);
+                    break;
+                }
+            }
+        }
+        if(r != nil) free(r);
+        if(l != nil) free(l);
+    }
+    return ok;
+}
+
 class SmtpSession {
     private int64 fd;
     private string clientIp;
@@ -823,6 +872,37 @@ class SmtpSession {
         senderDomain = "";
         spfResult = "none";
         recipients = new list<string>();
+    }
+
+    private method void audit(string action, string mid, int64 bytes, string dkim, string dmarc, string fromDom, int64 delivered, int64 spooled) {
+        Task<int64> tt = spawn SmtpTimeRaw();
+        string ts = intstr(tt.await());
+        string ev = "time=";
+        ev = cat(ev, ts);
+        ev = cat(ev, " client=");
+        ev = cat(ev, clientIp);
+        ev = cat(ev, " sender=");
+        ev = cat(ev, sender);
+        ev = cat(ev, " from=");
+        ev = cat(ev, fromDom);
+        ev = cat(ev, " dkim=");
+        ev = cat(ev, dkim);
+        ev = cat(ev, " spf=");
+        ev = cat(ev, spfResult);
+        ev = cat(ev, " dmarc=");
+        ev = cat(ev, dmarc);
+        ev = cat(ev, " action=");
+        ev = cat(ev, action);
+        ev = cat(ev, " mid=");
+        ev = cat(ev, mid);
+        ev = cat(ev, " bytes=");
+        ev = cat(ev, intstr(bytes));
+        ev = cat(ev, " delivered=");
+        ev = cat(ev, intstr(delivered));
+        ev = cat(ev, " spooled=");
+        ev = cat(ev, intstr(spooled));
+        Task<int64> a = spawn SmtpAuditRaw(mailRoot, ev);
+        a.await();
     }
 
     private method bool write(string text) {
@@ -1057,6 +1137,7 @@ class SmtpSession {
             Task<int64> rmTask = spawn SmtpTempRemoveRaw(tmpPath);
             rmTask.await();
             if(recvStatus != nil && cmp(recvStatus, "overflow") == 0) {
+                audit("data-reject", queueid, 0, "none", "none", "", 0, 0);
                 write("552 5.3.4 Error: message size exceeds 100 MiB limit");
                 sessionState = 1;
                 sender = "";
@@ -1067,12 +1148,14 @@ class SmtpSession {
                 return false;
             }
             if(recvStatus != nil && cmp(recvStatus, "badline") == 0) {
+                audit("data-reject", queueid, 0, "none", "none", "", 0, 0);
                 write("550 5.6.0 Message must use CRLF line endings");
                 sessionState = 1;
                 sender = "";
                 recipients.clear();
                 return false;
             }
+            audit("data-reject", queueid, 0, "none", "none", "", 0, 0);
             write("451 4.3.0 Cannot receive message data");
             sessionState = 1;
             sender = "";
@@ -1127,6 +1210,7 @@ class SmtpSession {
             // 2. Evaluate DMARC
             string fromDomain = extractFromDomain(head);
             if(len(fromDomain) == 0) {
+                audit("from-reject", queueid, bodyLen, dkimRes, "none", "", 0, 0);
                 Task<int64> rmNoFrom = spawn SmtpTempRemoveRaw(tmpPath);
                 rmNoFrom.await();
                 write("550 5.6.0 Missing, duplicate, or invalid From header");
@@ -1160,6 +1244,7 @@ class SmtpSession {
             // 3. Enforce DMARC reject policy
             if(cmp(dmarcAct, "reject") == 0) {
                 print("smtpd: message REJECTED by DMARC policy for domain ", fromDomain, "\n");
+                audit("dmarc-reject", queueid, bodyLen, dkimRes, dmarcRes, fromDomain, 0, 0);
                 Task<int64> rmDmarc = spawn SmtpTempRemoveRaw(tmpPath);
                 rmDmarc.await();
                 write(cat("550 5.7.1 DMARC policy violation for ", fromDomain));
@@ -1235,6 +1320,7 @@ class SmtpSession {
             // One SMTP reply covers the whole DATA transaction.  Per-recipient
             // outcomes are in the log and in the spool/vault files.
             print("smtpd: message ", queueid, " delivered=", deliveredCount, " spooled=", spooledCount, "\n");
+            audit("accept", queueid, bodyLen, dkimRes, dmarcRes, fromDomain, deliveredCount, spooledCount);
             write(cat("250 2.0.0 OK: message accepted as ", queueid));
 
         // Reset mail transaction state to READY

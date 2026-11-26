@@ -102,6 +102,11 @@ public key before releasing it, so a key file whose CRT parameters use a
 foreign convention fails closed instead of producing mail every verifier
 rejects.
 
+Each ingress verdict is also written as a separate one-line file under
+`<mailRoot>/audit/`, so concurrent session processes never append to the same
+file and a crash cannot truncate earlier events. The admin console reads the
+newest files; old ones are removed by the operator.
+
 Inbound mail must carry exactly one parseable `From:` header in the header
 block; missing, duplicate, multi-address, folded-unparseable, or body-only
 `From:` lines are rejected with `550 5.6.0`, and DMARC never falls back to the
