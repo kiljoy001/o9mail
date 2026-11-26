@@ -2702,6 +2702,107 @@ function SpfEvalRecordRaw(string clientIp, string domain, string record) string 
                 }
                 continue;
             }
+            if(cistrncmp(tok, "ptr", 3) == 0 &&
+               (tok[3] == 0 || tok[3] == ' ' || tok[3] == '\t' || tok[3] == ':')){
+                tok += 3;
+                char qdom[256];
+                snprint(qdom, sizeof qdom, "%s", (dom != nil) ? dom : "");
+                if(*tok == ':'){
+                    tok++;
+                    int di = 0;
+                    while(*tok && *tok != ' ' && *tok != '\t' && di < (int)sizeof(qdom)-1)
+                        qdom[di++] = *tok++;
+                    qdom[di] = 0;
+                }
+                while(*tok && *tok != ' ' && *tok != '\t') tok++;
+
+                char rev[160];
+                if(fam6){
+                    int ri = 0;
+                    for(int k = 15; k >= 0; k--){
+                        rev[ri++] = "0123456789abcdef"[c6[k] >> 4];
+                        rev[ri++] = '.';
+                        rev[ri++] = "0123456789abcdef"[c6[k] & 15];
+                        rev[ri++] = '.';
+                    }
+                    snprint(rev + ri, sizeof rev - ri, "ip6.arpa");
+                } else {
+                    snprint(rev, sizeof rev, "%d.%d.%d.%d.in-addr.arpa",
+                        (int)((c_num >> 24) & 0xff), (int)((c_num >> 16) & 0xff),
+                        (int)((c_num >> 8) & 0xff), (int)(c_num & 0xff));
+                }
+
+                if(++lookups > 10){
+                    char *res = smprint("result\npermerror");
+                    if(res != nil){ out = o9_string_from_c(res); free(res); }
+                    goto spf_eval_finish;
+                }
+                char pdns[8192], pmark[300], fdns[8192], fmark[300];
+                O9_SPF_DNS(rev, "ptr", pdns, sizeof pdns);
+                snprint(pmark, sizeof pmark, "%s ptr\t", rev);
+                char *pp = strstr(pdns, pmark);
+                int names = 0;
+                while(pp != nil && names < 10){
+                    pp += strlen(pmark);
+                    char *pe = strstr(pp, pmark);
+                    int pl = pe ? (int)(pe - pp) : (int)strlen(pp);
+                    if(pl > 0 && pl < (int)sizeof(qdom)){
+                        char pname[256];
+                        int pn = pl < (int)sizeof(pname)-1 ? pl : (int)sizeof(pname)-1;
+                        memmove(pname, pp, pn);
+                        pname[pn] = 0;
+                        while(pn > 0 && (pname[pn-1] == '.' || pname[pn-1] == ' ' ||
+                              pname[pn-1] == '\t' || pname[pn-1] == '\r' || pname[pn-1] == '\n'))
+                            pname[--pn] = 0;
+                        char *ps = pname;
+                        while(*ps == ' ' || *ps == '\t') ps++;
+                        int dl = strlen(qdom);
+                        int nl = strlen(ps);
+                        int matches = 0;
+                        if(dl > 0 && nl == dl && cistrncmp(ps, qdom, dl) == 0)
+                            matches = 1;
+                        else if(dl > 0 && nl > dl && ps[nl-dl-1] == '.' &&
+                                cistrncmp(ps + nl - dl, qdom, dl) == 0)
+                            matches = 1;
+                        if(matches && ps[0] != 0){
+                            if(++lookups > 10){
+                                char *res = smprint("result\npermerror");
+                                if(res != nil){ out = o9_string_from_c(res); free(res); }
+                                goto spf_eval_finish;
+                            }
+                            O9_SPF_DNS(ps, fam6 ? "ipv6" : "ip", fdns, sizeof fdns);
+                            snprint(fmark, sizeof fmark, "%s %s\t", ps, fam6 ? "ipv6" : "ip");
+                            char *fp = strstr(fdns, fmark);
+                            while(fp != nil){
+                                fp += strlen(fmark);
+                                char *fe = strstr(fp, fmark);
+                                int fl = fe ? (int)(fe - fp) : (int)strlen(fp);
+                                if(fl > 0 && fl < 128){
+                                    char av[128];
+                                    memmove(av, fp, fl);
+                                    av[fl] = 0;
+                                    int hit = 0;
+                                    if(fam6)
+                                        O9_SPF_V6(av, 128, hit);
+                                    else
+                                        O9_SPF_V4(av, 32, hit);
+                                    if(hit){
+                                        char *res = smprint("result\n%s", qres);
+                                        if(res != nil){ out = o9_string_from_c(res); free(res); }
+                                        goto spf_eval_finish;
+                                    }
+                                }
+                                if(fe == nil) break;
+                                fp = fe;
+                            }
+                        }
+                    }
+                    names++;
+                    if(pe == nil) break;
+                    pp = pe;
+                }
+                continue;
+            }
             if(cistrncmp(tok, "all", 3) == 0 &&
                (tok[3] == 0 || tok[3] == ' ' || tok[3] == '\t')){
                 char *res = smprint("result\n%s", qres);

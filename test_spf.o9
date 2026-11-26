@@ -88,6 +88,9 @@ main {
         print("eval-expanded-a=", spawn evalLine(ip1, "one.one.one.one", exr).await(), "\n");
     }
     print("spf-sender-gmail=", spawn verifySenderLine("74.125.1.2", "bob@gmail.com").await(), "\n");
+    print("eval-ptr-pass=", spawn evalLine("8.8.8.8", "dns.google", "v=spf1 ptr -all").await(), "\n");
+    print("eval-ptr-fail=", spawn evalLine("1.1.1.1", "dns.google", "v=spf1 ptr -all").await(), "\n");
+    print("eval-ptr-explicit=", spawn evalLine("8.8.8.8", "x", "v=spf1 ptr:dns.google -all").await(), "\n");
     print("eval-exists-pass=", spawn evalLine("8.8.8.8", "one.one.one.one", "v=spf1 exists:one.one.one.one -all").await(), "\n");
     print("eval-exists-fail=", spawn evalLine("8.8.8.8", "x", "v=spf1 exists:no-such-name.invalid -all").await(), "\n");
 
