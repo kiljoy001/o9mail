@@ -3283,76 +3283,277 @@ function DmarcAlignedRaw(string a, string b) int64 {
     return ok;
 }
 
-function DmarcEvaluatePolicy(string fromDomain, string spfDomain, string spfResult, string dkimDomain, string dkimResult) string {
+/* Fetch a DMARC TXT record for <domain>.  Returns nil when there is no
+ * v=DMARC1 value and the sentinel __MULTIPLE__ when more than one exists. */
+function DmarcFetchRaw(string domain) string {
     string out;
     c {
+        char *d = o9_string_cstr(domain);
+        char q[300], marker[320], buf[8192], value[8192];
+        int fd, n = 0, found = 0, vlen = 0;
+
+        out = nil;
+        value[0] = 0;
+        if(d != nil && d[0] != 0){
+            snprint(q, sizeof q, "_dmarc.%s txt", d);
+            fd = open("/net/dns", ORDWR);
+            if(fd >= 0){
+                seek(fd, 0, 0);
+                write(fd, q, strlen(q));
+                seek(fd, 0, 0);
+                while(n < (int)sizeof(buf) - 1){
+                    int r = read(fd, buf + n, sizeof(buf) - 1 - n);
+                    if(r <= 0) break;
+                    n += r;
+                }
+                close(fd);
+            }
+            buf[n] = 0;
+            snprint(marker, sizeof marker, "%s txt\t", d);
+            char *p = strstr(buf, marker);
+            while(p != nil){
+                p += strlen(marker);
+                char *e = strstr(p, marker);
+                int l = e ? (int)(e - p) : (int)strlen(p);
+                char *v = p;
+                char *ve = p + l;
+                while(v < ve && (*v == ' ' || *v == '\t' || *v == '"')) v++;
+                if(v + 8 <= ve && strncmp(v, "v=DMARC1", 8) == 0 &&
+                   (v[8] == 0 || v[8] == ';' || v[8] == ' ' || v[8] == '\t')){
+                    found++;
+                    if(found == 1){
+                        char *t = ve;
+                        while(t > v && (t[-1] == '"' || t[-1] == ' ' || t[-1] == '\t' ||
+                              t[-1] == '\r' || t[-1] == '\n'))
+                            t--;
+                        vlen = t - v;
+                        if(vlen >= (int)sizeof(value)) vlen = sizeof(value) - 1;
+                        memmove(value, v, vlen);
+                        value[vlen] = 0;
+                    }
+                }
+                if(e == nil) break;
+                p = e;
+            }
+            if(found > 1)
+                out = o9_string_from_c("__MULTIPLE__");
+            else if(found == 1)
+                out = o9_string_from_c(value);
+        }
+        if(d != nil) free(d);
+    }
+    return out;
+}
+
+/* Organizational domain using a public suffix list.  The list path comes
+ * from O9MAIL_PSL, defaulting to /lib/ndb/public_suffix_list.dat.  Without
+ * a readable list the exact domain is returned, which disables fallback. */
+function DmarcOrgDomainRaw(string domain) string {
+    string out;
+    c {
+        char *d = o9_string_cstr(domain);
+        char *path;
+        int fd;
+        long cap = 1 << 20, len = 0;
+
+        out = nil;
+        if(d == nil || d[0] == 0)
+            goto dmarc_org_done;
+        path = getenv("O9MAIL_PSL");
+        if(path == nil || path[0] == 0)
+            path = "/lib/ndb/public_suffix_list.dat";
+        fd = open(path, OREAD);
+        if(fd < 0){
+            out = o9_string_from_c(d);
+            goto dmarc_org_done;
+        }
+        char *buf = malloc(cap + 1);
+        if(buf == nil){
+            close(fd);
+            out = o9_string_from_c(d);
+            goto dmarc_org_done;
+        }
+        while(len < cap){
+            int r = read(fd, buf + len, cap - len);
+            if(r <= 0) break;
+            len += r;
+        }
+        int extra = 0;
+        if(len == cap){
+            char c;
+            if(read(fd, &c, 1) > 0)
+                extra = 1;
+        }
+        close(fd);
+        buf[len] = 0;
+        if(extra){
+            free(buf);
+            out = o9_string_from_c(d);
+            goto dmarc_org_done;
+        }
+
+        char ldom[256];
+        int dn = 0;
+        for(char *p = d; *p != 0 && dn < (int)sizeof(ldom)-1; p++){
+            char ch = *p;
+            if(ch >= 'A' && ch <= 'Z') ch = ch - 'A' + 'a';
+            ldom[dn++] = ch;
+        }
+        while(dn > 0 && ldom[dn-1] == '.')
+            ldom[--dn] = 0;
+        ldom[dn] = 0;
+        int labels = 1;
+        for(char *p = ldom; *p != 0; p++)
+            if(*p == '.') labels++;
+
+        int best = 0, exc = 0;
+        char *line = buf;
+        while(line != nil && *line != 0){
+            char *nl = strchr(line, '\n');
+            if(nl != nil) *nl = 0;
+            char *e = line + strlen(line);
+            while(e > line && (e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t'))
+                *--e = 0;
+            char *r = line;
+            while(*r == ' ' || *r == '\t') r++;
+            if(*r != 0 && !(r[0] == '/' && r[1] == '/')){
+                int isexc = 0, wild = 0;
+                if(*r == '!'){ isexc = 1; r++; }
+                if(strncmp(r, "*.", 2) == 0){ wild = 1; r += 2; }
+                int rl = 1;
+                for(char *p = r; *p != 0; p++)
+                    if(*p == '.') rl++;
+                int sl = strlen(r);
+                int match = 0;
+                if(sl > 0 && (cistrcmp(ldom, r) == 0 ||
+                   (dn > sl && ldom[dn-sl-1] == '.' &&
+                    cistrncmp(ldom + dn - sl, r, sl) == 0)))
+                    match = 1;
+                if(match){
+                    if(isexc){
+                        int el = rl - 1;
+                        if(el < 0) el = 0;
+                        if(el > exc) exc = el;
+                    } else {
+                        int wl = rl + (wild ? 1 : 0);
+                        if(wl > best) best = wl;
+                    }
+                }
+            }
+            if(nl == nil) break;
+            line = nl + 1;
+        }
+
+        int suffix = (exc > 0) ? exc : (best > 0 ? best : 1);
+        if(labels <= suffix){
+            out = o9_string_from_c(ldom);
+        } else {
+            int org_labels = suffix + 1;
+            char *p = ldom + dn;
+            int count = 0;
+            while(p > ldom){
+                char *q = p;
+                while(q > ldom && q[-1] != '.') q--;
+                count++;
+                if(count == org_labels){ p = q; break; }
+                p = q - 1;
+            }
+            out = o9_string_from_c(p);
+        }
+        free(buf);
+    dmarc_org_done:
+        if(d != nil) free(d);
+    }
+    return out;
+}
+
+/* Relaxed DMARC alignment: exact, either-direction suffix, or equal
+ * organizational domains.  %{authResult} must be "pass". */
+function DmarcAligned(string fromDomain, string authDomain, string authResult) int64 {
+    int64 out;
+    c {
+        char *f = o9_string_cstr(fromDomain);
+        char *a = o9_string_cstr(authDomain);
+        char *r = o9_string_cstr(authResult);
+        out = 0;
+        if(f != nil && a != nil && r != nil && f[0] != 0 && a[0] != 0 &&
+           strcmp(r, "pass") == 0){
+            if(cistrcmp(f, a) == 0){
+                out = 1;
+            } else {
+                int fl = strlen(f), al = strlen(a);
+                if(fl > al && f[fl-al-1] == '.' && cistrncmp(f + fl - al, a, al) == 0)
+                    out = 1;
+                else if(al > fl && a[al-fl-1] == '.' && cistrncmp(a + al - fl, f, fl) == 0)
+                    out = 1;
+                else
+                    out = -1;   /* sibling: compare organizational domains */
+            }
+        }
+        if(f != nil) free(f);
+        if(a != nil) free(a);
+        if(r != nil) free(r);
+    }
+    if(out >= 0) {
+        if(out == 1) {
+            return 1;
+        }
+        return 0;
+    }
+
+    Task<string> ft = spawn DmarcOrgDomainRaw(fromDomain);
+    Task<string> at = spawn DmarcOrgDomainRaw(authDomain);
+    string fo = ft.await();
+    string ao = at.await();
+    if(fo == nil || ao == nil || len(fo) == 0 || len(ao) == 0) {
+        return 0;
+    }
+    if(cmp(fo, ao) == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+/* Apply a DMARC record to precomputed relaxed alignments.  Strict adkim/aspf
+ * are resolved here with an exact domain match. */
+function DmarcParseRaw(string record, string fromDomain, string spfDomain, string spfResult, string dkimDomain, string dkimResult, int64 spfRelaxed, int64 dkimRelaxed, string policyDomain) string {
+    string out;
+    c {
+        char *rec = o9_string_cstr(record);
         char *fdom = o9_string_cstr(fromDomain);
         char *sdom = o9_string_cstr(spfDomain);
         char *sres = o9_string_cstr(spfResult);
         char *ddom = o9_string_cstr(dkimDomain);
         char *dres = o9_string_cstr(dkimResult);
-
-        char *dmarc_res = "fail";
-        char *policy = "none";
-        char *action = "accept";
+        char *pdom = o9_string_cstr(policyDomain);
+        char policy[16] = "none";
+        char spol[16] = "";
+        int adkim_s = 0, aspf_s = 0, pct = 100, have_p = 0;
         char *report = nil;
 
         out = nil;
-        if(fdom == nil || fdom[0] == 0) goto dmarc_finish;
+        if(rec == nil || fdom == nil || fdom[0] == 0)
+            goto dmarc_parse_done;
 
-        /* 1. Query _dmarc.<fromDomain> txt from DNS */
-        char qname[256];
-        snprint(qname, sizeof qname, "_dmarc.%s txt", fdom);
-        int dfd = open("/net/dns", ORDWR);
-        char dnsbuf[4096];
-        int dtot = 0;
-        if(dfd >= 0){
-            seek(dfd, 0, 0);
-            write(dfd, qname, strlen(qname));
-            seek(dfd, 0, 0);
-            int dn;
-            while(dtot < sizeof(dnsbuf) - 1){
-                dn = read(dfd, dnsbuf + dtot, sizeof(dnsbuf) - 1 - dtot);
-                if(dn <= 0) break;
-                dtot += dn;
-            }
-            close(dfd);
-        }
-        dnsbuf[dtot] = 0;
-
-        char *dmarc_p = strstr(dnsbuf, "v=DMARC1");
-        if(dmarc_p == nil){
-            /* No DMARC record published: RFC 7489 result is 'none' */
-            dmarc_res = "none";
-            policy = "none";
-            action = "accept";
-            report = smprint("%s\n%s\n%s\n%s", dmarc_res, policy, action, fdom);
-            goto dmarc_finish;
-        }
-
-        char *p_tag = nil;
-        for(char *q = dmarc_p; q != nil && *q != 0; ){
-            while(*q == ' ' || *q == '\t') q++;
-            if(strncmp(q, "p=", 2) == 0){
-                p_tag = q + 2;
-                break;
-            }
-            char *semi = strchr(q, ';');
-            if(semi == nil) break;
-            q = semi + 1;
-        }
-        if(p_tag != nil){
-            if(strncmp(p_tag, "reject", 6) == 0) policy = "reject";
-            else if(strncmp(p_tag, "quarantine", 10) == 0) policy = "quarantine";
-            else policy = "none";
-        }
-
-        /* RFC 7489 section 6.6.4: pct defaults to 100.  A malformed value
-         * keeps the strict default rather than silently disabling policy. */
-        int pct = 100;
-        for(char *q = dmarc_p; q != nil && *q != 0; ){
+        for(char *q = rec; q != nil && *q != 0; ){
             while(*q == ' ' || *q == '\t' || *q == ';') q++;
-            if(strncmp(q, "pct=", 4) == 0){
+            if(*q == 0) break;
+            if(strncmp(q, "p=", 2) == 0){
+                char *v = q + 2;
+                have_p = 1;
+                if(strncmp(v, "reject", 6) == 0) snprint(policy, sizeof policy, "reject");
+                else if(strncmp(v, "quarantine", 10) == 0) snprint(policy, sizeof policy, "quarantine");
+                else snprint(policy, sizeof policy, "none");
+            } else if(strncmp(q, "sp=", 3) == 0){
+                char *v = q + 3;
+                if(strncmp(v, "reject", 6) == 0) snprint(spol, sizeof spol, "reject");
+                else if(strncmp(v, "quarantine", 10) == 0) snprint(spol, sizeof spol, "quarantine");
+                else snprint(spol, sizeof spol, "none");
+            } else if(strncmp(q, "adkim=", 6) == 0){
+                adkim_s = (q[6] == 's' || q[6] == 'S');
+            } else if(strncmp(q, "aspf=", 5) == 0){
+                aspf_s = (q[5] == 's' || q[5] == 'S');
+            } else if(strncmp(q, "pct=", 4) == 0){
                 char *v = q + 4;
                 int n = 0, nd = 0;
                 while(*v >= '0' && *v <= '9'){
@@ -3364,42 +3565,41 @@ function DmarcEvaluatePolicy(string fromDomain, string spfDomain, string spfResu
                     if(n > 100) n = 100;
                     pct = n;
                 }
-                break;
             }
             char *semi = strchr(q, ';');
             if(semi == nil) break;
             q = semi + 1;
         }
 
-        /* 2. Check Identifier Alignment (exact or dot-boundary either way) */
-        int spf_aligned = 0;
-        if(sres != nil && strcmp(sres, "pass") == 0 && sdom != nil && sdom[0] != 0){
-            int fl = strlen(fdom), sl = strlen(sdom);
-            if(cistrcmp(fdom, sdom) == 0)
-                spf_aligned = 1;
-            else if(fl > sl && fdom[fl - sl - 1] == '.' && cistrcmp(fdom + fl - sl, sdom) == 0)
-                spf_aligned = 1;
-            else if(sl > fl && sdom[sl - fl - 1] == '.' && cistrcmp(sdom + sl - fl, fdom) == 0)
-                spf_aligned = 1;
+        /* RFC 7489 section 6.3: p is required; a record without it is
+         * invalid and is ignored rather than partially enforced. */
+        if(!have_p){
+            report = smprint("none\nnone\naccept\n%s", fdom);
+            goto dmarc_parse_done;
         }
 
-        int dkim_aligned = 0;
-        if(dres != nil && strcmp(dres, "pass") == 0 && ddom != nil && ddom[0] != 0){
-            int fl = strlen(fdom), dl = strlen(ddom);
-            if(cistrcmp(fdom, ddom) == 0)
-                dkim_aligned = 1;
-            else if(fl > dl && fdom[fl - dl - 1] == '.' && cistrcmp(fdom + fl - dl, ddom) == 0)
-                dkim_aligned = 1;
-            else if(dl > fl && ddom[dl - fl - 1] == '.' && cistrcmp(ddom + dl - fl, fdom) == 0)
-                dkim_aligned = 1;
-        }
+        char *active = policy;
+        if(spol[0] != 0 && pdom != nil && cistrcmp(fdom, pdom) != 0)
+            active = spol;
 
+        /* Alignment only counts when the authentication method actually
+         * passed; strict mode additionally requires an exact domain match. */
+        int spf_pass = (sres != nil && strcmp(sres, "pass") == 0);
+        int dkim_pass = (dres != nil && strcmp(dres, "pass") == 0);
+        int spf_aligned = spf_pass && (spfRelaxed != 0);
+        int dkim_aligned = dkim_pass && (dkimRelaxed != 0);
+        if(aspf_s)
+            spf_aligned = spf_pass && sdom != nil && sdom[0] != 0 && cistrcmp(fdom, sdom) == 0;
+        if(adkim_s)
+            dkim_aligned = dkim_pass && ddom != nil && ddom[0] != 0 && cistrcmp(fdom, ddom) == 0;
+
+        char *res, *action;
         if(spf_aligned || dkim_aligned){
-            dmarc_res = "pass";
+            res = "pass";
             action = "accept";
         } else {
-            dmarc_res = "fail";
-            if(strcmp(policy, "reject") == 0 || strcmp(policy, "quarantine") == 0){
+            res = "fail";
+            if(strcmp(active, "reject") == 0 || strcmp(active, "quarantine") == 0){
                 int enforce = 1;
                 if(pct <= 0){
                     enforce = 0;
@@ -3411,27 +3611,54 @@ function DmarcEvaluatePolicy(string fromDomain, string spfDomain, string spfResu
                     }
                     enforce = ((rand() % 100) < pct);
                 }
-                action = enforce ? policy : "accept";
+                action = enforce ? active : "accept";
             } else {
                 action = "accept";
             }
         }
 
-        report = smprint("%s\n%s\n%s\n%s", dmarc_res, policy, action, fdom);
+        report = smprint("%s\n%s\n%s\n%s", res, active, action, fdom);
 
-    dmarc_finish:
+    dmarc_parse_done:
+        if(rec != nil) free(rec);
         if(fdom != nil) free(fdom);
         if(sdom != nil) free(sdom);
         if(sres != nil) free(sres);
         if(ddom != nil) free(ddom);
         if(dres != nil) free(dres);
-
+        if(pdom != nil) free(pdom);
         if(report != nil){
             out = o9_string_from_c(report);
             free(report);
         }
     }
     return out;
+}
+
+function DmarcEvaluatePolicy(string fromDomain, string spfDomain, string spfResult, string dkimDomain, string dkimResult) string {
+    Task<int64> spfTask = spawn DmarcAligned(fromDomain, spfDomain, spfResult);
+    Task<int64> dkimTask = spawn DmarcAligned(fromDomain, dkimDomain, dkimResult);
+    int64 spfRelaxed = spfTask.await();
+    int64 dkimRelaxed = dkimTask.await();
+
+    Task<string> ft = spawn DmarcFetchRaw(fromDomain);
+    string rec = ft.await();
+    string pdom = fromDomain;
+    if(rec == nil || len(rec) == 0) {
+        Task<string> ot = spawn DmarcOrgDomainRaw(fromDomain);
+        string org = ot.await();
+        if(org != nil && len(org) > 0 && cmp(org, fromDomain) != 0) {
+            Task<string> oft = spawn DmarcFetchRaw(org);
+            rec = oft.await();
+            pdom = org;
+        }
+    }
+    if(rec == nil || len(rec) == 0 || cmp(rec, "__MULTIPLE__") == 0) {
+        return cat("none\nnone\naccept\n", fromDomain);
+    }
+    Task<string> pt = spawn DmarcParseRaw(rec, fromDomain, spfDomain, spfResult,
+        dkimDomain, dkimResult, spfRelaxed, dkimRelaxed, pdom);
+    return pt.await();
 }
 
 /* Deterministic endpoints for tests: pct=0 never enforces and pct=100

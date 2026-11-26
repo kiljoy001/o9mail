@@ -1,0 +1,8 @@
+public_suffix_list.dat is the Public Suffix List used for DMARC
+organizational-domain discovery.  It is an unmodified snapshot (26 November
+2026) of https://publicsuffix.org/list/public_suffix_list.dat and is
+distributed under the Mozilla Public License 2.0 (see the file header).
+
+Install it as /lib/ndb/public_suffix_list.dat, or point O9MAIL_PSL at it.
+To update, copy a newer list from publicsuffix.org; the parser accepts the
+normal and private sections, wildcards, and exception rules.

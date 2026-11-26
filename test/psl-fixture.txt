@@ -1,0 +1,4 @@
+com
+co.uk
+*.ck
+!www.ck

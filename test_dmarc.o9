@@ -1,0 +1,88 @@
+// DMARC unit tests: organizational-domain lookup, relaxed/strict alignment,
+// sp=, pct=, and policy selection.  Set O9MAIL_PSL to test/psl-fixture.txt or
+// data/public_suffix_list.dat.  The live cases query real DMARC records.
+import "security.o9";
+
+function org(string d) string {
+    Task<string> t = spawn DmarcOrgDomainRaw(d);
+    string r = t.await();
+    if(r == nil) {
+        return "nil";
+    }
+    return r;
+}
+
+function align(string f, string a, string r) int64 {
+    Task<int64> t = spawn DmarcAligned(f, a, r);
+    return t.await();
+}
+
+function action(string rec, string f, string sd, string sres, string dd, string dres, int64 sr, int64 dr, string pd) string {
+    Task<string> t = spawn DmarcParseRaw(rec, f, sd, sres, dd, dres, sr, dr, pd);
+    string r = t.await();
+    if(r == nil) {
+        return "nil";
+    }
+    String s = new String(r);
+    return s.line(2);
+}
+
+function evalr(string f, string sd, string sr, string dd, string dr) string {
+    Task<string> t = spawn DmarcEvaluatePolicy(f, sd, sr, dd, dr);
+    string r = t.await();
+    if(r == nil) {
+        return "nil";
+    }
+    String s = new String(r);
+    return cat(cat(s.line(2), "/"), s.line(1));
+}
+
+main {
+    print("org-co-uk=", spawn org("a.b.example.co.uk").await(), "\n");
+    print("org-com=", spawn org("foo.example.com").await(), "\n");
+    print("org-dot=", spawn org("foo.example.com.").await(), "\n");
+    print("org-exact=", spawn org("example.com").await(), "\n");
+    print("org-suffix=", spawn org("co.uk").await(), "\n");
+    print("org-wild=", spawn org("a.foo.ck").await(), "\n");
+    print("org-wild-suffix=", spawn org("foo.ck").await(), "\n");
+    print("org-exc=", spawn org("www.ck").await(), "\n");
+    print("org-exc-sub=", spawn org("a.www.ck").await(), "\n");
+
+    print("align-exact=", spawn align("example.com", "example.com", "pass").await(), "\n");
+    print("align-sub=", spawn align("mail.example.com", "example.com", "pass").await(), "\n");
+    print("align-parent=", spawn align("example.com", "mail.example.com", "pass").await(), "\n");
+    print("align-sibling=", spawn align("a.example.com", "b.example.com", "pass").await(), "\n");
+    print("align-other=", spawn align("example.com", "other.com", "pass").await(), "\n");
+    print("align-fail=", spawn align("example.com", "example.com", "fail").await(), "\n");
+
+    print("parse-aligned=", spawn action("v=DMARC1; p=reject;", "example.com", "example.com", "pass", "example.com", "none", 1, 0, "example.com").await(), "\n");
+    print("parse-reject=", spawn action("v=DMARC1; p=reject;", "example.com", "other.com", "fail", "other.com", "fail", 0, 0, "example.com").await(), "\n");
+    print("parse-pass-unaligned=", spawn action("v=DMARC1; p=reject;", "example.com", "other.com", "pass", "other.com", "none", 0, 0, "example.com").await(), "\n");
+    print("parse-pct0=", spawn action("v=DMARC1; p=reject; pct=0;", "example.com", "other.com", "fail", "other.com", "fail", 0, 0, "example.com").await(), "\n");
+    print("parse-pct100=", spawn action("v=DMARC1; p=reject; pct=100;", "example.com", "other.com", "fail", "other.com", "fail", 0, 0, "example.com").await(), "\n");
+    print("parse-adkim-s=", spawn action("v=DMARC1; p=reject; adkim=s;", "sub.example.com", "other.com", "fail", "example.com", "pass", 0, 1, "sub.example.com").await(), "\n");
+    print("parse-adkim-r=", spawn action("v=DMARC1; p=reject; adkim=r;", "sub.example.com", "other.com", "fail", "example.com", "pass", 0, 1, "sub.example.com").await(), "\n");
+    print("parse-aspf-s=", spawn action("v=DMARC1; p=reject; aspf=s;", "sub.example.com", "example.com", "pass", "other.com", "fail", 1, 0, "sub.example.com").await(), "\n");
+    print("parse-aspf-s-exact=", spawn action("v=DMARC1; p=reject; aspf=s;", "sub.example.com", "sub.example.com", "pass", "other.com", "fail", 0, 0, "sub.example.com").await(), "\n");
+    print("parse-sp=", spawn action("v=DMARC1; p=none; sp=reject;", "sub.example.com", "other.com", "fail", "other.com", "fail", 0, 0, "example.com").await(), "\n");
+    print("parse-sp-same=", spawn action("v=DMARC1; p=none; sp=reject;", "example.com", "other.com", "fail", "other.com", "fail", 0, 0, "example.com").await(), "\n");
+    print("parse-adkim-sib=", spawn action("v=DMARC1; p=reject; adkim=r;", "a.example.com", "other.com", "fail", "b.example.com", "pass", 0, 1, "a.example.com").await(), "\n");
+    print("parse-pct-bad=", spawn action("v=DMARC1; p=reject; pct=abc;", "example.com", "other.com", "fail", "other.com", "fail", 0, 0, "example.com").await(), "\n");
+    print("parse-none=", spawn action("v=DMARC1; p=none;", "example.com", "other.com", "fail", "other.com", "fail", 0, 0, "example.com").await(), "\n");
+    print("parse-nop=", spawn action("v=DMARC1; sp=reject;", "sub.example.com", "other.com", "fail", "other.com", "fail", 0, 0, "example.com").await(), "\n");
+
+    // Live DNS: example.com publishes sp=reject and strict alignment;
+    // bbc.co.uk is found only through the organizational domain; gov.uk
+    // publishes sp=none; google.com tests relaxed organizational alignment.
+    print("live-example-strict=", spawn evalr("example.com", "mail.example.com", "pass", "", "none").await(), "\n");
+    print("live-example-none=", spawn evalr("sub.example.com", "sub.example.com", "none", "", "none").await(), "\n");
+    print("live-example-sp=", spawn evalr("sub.example.com", "sub.example.com", "pass", "", "none").await(), "\n");
+    print("live-example-sp-fail=", spawn evalr("sub.example.com", "other.com", "pass", "", "none").await(), "\n");
+    print("live-bbc-org-strict=", spawn evalr("mail.bbc.co.uk", "bbc.co.uk", "pass", "", "none").await(), "\n");
+    print("live-bbc-org-exact=", spawn evalr("mail.bbc.co.uk", "mail.bbc.co.uk", "pass", "", "none").await(), "\n");
+    print("live-govuk-sp=", spawn evalr("www.gov.uk", "www.gov.uk", "pass", "", "none").await(), "\n");
+    print("live-govuk-sp-fail=", spawn evalr("www.gov.uk", "other.com", "pass", "", "none").await(), "\n");
+    print("live-google-org=", spawn evalr("mail.google.com", "google.com", "pass", "", "none").await(), "\n");
+    print("live-google-google-fail=", spawn evalr("mail.google.com", "gmail.com", "pass", "", "none").await(), "\n");
+    print("live-google-fail=", spawn evalr("mail.google.com", "evil.com", "pass", "", "none").await(), "\n");
+}

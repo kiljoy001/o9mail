@@ -39,8 +39,9 @@ and restart recovery are future work. See `docs/DESIGN.md`.
   via /net/dns       RSA-SHA256          Identifier Alignment
   mechanisms:        simple or relaxed   Enforcement:
   ip4, ip6, a, mx,   header + body       p=reject (550 5.7.1)
-  exists, include,   b=, bh= tags        p=quarantine, none
-  redirect, all
+  exists, ptr,       b=, bh= tags        p=quarantine, none
+  include, redirect,                     sp=, pct=, adkim=, aspf=
+  all
   └─────────────────────┬─────────────────────┘
                         │
                         ▼
@@ -132,16 +133,22 @@ and restart recovery are future work. See `docs/DESIGN.md`.
     hosts, and include/redirect depth and hop count are bounded.
   * No loopback bypass: local submission must authenticate or carry a valid DKIM signature.
 * **DMARC (RFC 7489)**:
-  * Queries `/net/dns` for `_dmarc.<fromDomain> txt` records.
-  * Checks identifier alignment with exact or dot-boundary subdomain matching (not a loose string suffix).
-  * Reads the `p=` tag at a tag boundary (never `sp=`).
-  * Enforces `p=reject`, `p=quarantine`, or `p=none`, with `pct=` sampling:
-    `pct=0` does not enforce, `pct=100` (the default) always does, and an
+  * Queries `/net/dns` for `_dmarc.<fromDomain> txt` records, then falls back
+    to the organizational domain when the exact domain publishes none.
+  * Organizational domains come from the Public Suffix List at
+    `$O9MAIL_PSL`, defaulting to `/lib/ndb/public_suffix_list.dat`. Copy
+    `data/public_suffix_list.dat` there (or point `O9MAIL_PSL` at it).
+    Without a readable list the exact domain is used, so sibling
+    subdomains are never treated as aligned.
+  * Checks identifier alignment with exact or dot-boundary subdomain
+    matching (not a loose string suffix) and organizational-domain
+    equality. `adkim=` and `aspf=` select strict exact-domain alignment.
+  * Enforces `p=` and, for subdomains of the policy domain, `sp=`; either
+    may be `reject`, `quarantine`, or `none`.
+  * `pct=0` does not enforce, `pct=100` (the default) always does, and an
     intermediate value samples per message. A malformed `pct=` keeps the
-    strict 100 default.
-  * `sp=` and organizational-domain fallback are not implemented (they need
-    a public-suffix table); only the exact From domain's `_dmarc` record is
-    used.
+    strict 100 default. Multiple or malformed `v=DMARC1` records yield
+    `none`.
 * **Authentication-Results (RFC 8601)**:
   * Produces standardized authentication headers recording all provenance verdicts.
 * **Dynamic Local Domain (`SmtpLocalDomainRaw`)**:
@@ -392,6 +399,9 @@ same `feature/latest-appuser` tree:
 6l -o upas-sync upas-sync.6 /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
 ```
 `mk all` builds the same set; `mk install` copies it to `$BIN`.
+DMARC organizational-domain lookup reads the Public Suffix List from
+`$O9MAIL_PSL` or `/lib/ndb/public_suffix_list.dat`; install the shipped
+`data/public_suffix_list.dat` there (the file is MPL 2.0).
 
 ---
 

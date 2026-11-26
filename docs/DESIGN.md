@@ -110,7 +110,11 @@ newest files; old ones are removed by the operator.
 Inbound mail must carry exactly one parseable `From:` header in the header
 block; missing, duplicate, multi-address, folded-unparseable, or body-only
 `From:` lines are rejected with `550 5.6.0`, and DMARC never falls back to the
-envelope domain. Outbound submission is bound to the authenticated AppUser: the outbox rejects a
+envelope domain.  DMARC discovery falls back from the exact `From` domain to
+its organizational domain as defined by the Public Suffix List
+(`$O9MAIL_PSL`, default `/lib/ndb/public_suffix_list.dat`); if no list is
+readable the exact domain is used, so the fallback fails closed. Outbound
+submission is bound to the authenticated AppUser: the outbox rejects a
 raw message whose `From:` is not `<principal>@<domain>` (and adds one when it is
 missing), rejects CR/LF in the subject and recipient fields, and validates every
 envelope address before it reaches an SMTP command. The DKIM key and selector
