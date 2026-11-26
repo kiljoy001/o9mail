@@ -275,6 +275,16 @@ def main():
     ok, why = verify(bytes(two), key.public_key())
     print(f"two_sigs.eml: first-only-verify={'PASS' if ok else 'FAIL'} (expected FAIL)")
 
+    # i= identity alignment: same domain or subdomain of d= is valid.
+    (out / "i_good.eml").write_bytes(
+        sign(MESSAGE, "relaxed/relaxed", key, extra=" i=alice@test.local;"))
+    (out / "i_sub.eml").write_bytes(
+        sign(MESSAGE, "relaxed/relaxed", key, extra=" i=alice@sub.test.local;"))
+    (out / "i_bad.eml").write_bytes(
+        sign(MESSAGE, "relaxed/relaxed", key, extra=" i=alice@evil.test;"))
+    (out / "i_noat.eml").write_bytes(
+        sign(MESSAGE, "relaxed/relaxed", key, extra=" i=alice;"))
+
     # x= lifetime: expired must fail verification, future must pass.
     import time
     now = int(time.time())

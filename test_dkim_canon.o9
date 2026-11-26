@@ -45,6 +45,14 @@ main {
     print("oracle folded_b_simple=", f2.await(), "\n");
     Task<string> ts = spawn verdictFile(cat(kd, "/two_sigs.eml"), kd);
     print("oracle two_sigs=", ts.await(), "\n");
+    Task<string> ig = spawn verdictFile(cat(kd, "/i_good.eml"), kd);
+    print("oracle i_good=", ig.await(), "\n");
+    Task<string> isub = spawn verdictFile(cat(kd, "/i_sub.eml"), kd);
+    print("oracle i_sub=", isub.await(), "\n");
+    Task<string> ib = spawn verdictFile(cat(kd, "/i_bad.eml"), kd);
+    print("oracle i_bad=", ib.await(), "\n");
+    Task<string> ino = spawn verdictFile(cat(kd, "/i_noat.eml"), kd);
+    print("oracle i_noat=", ino.await(), "\n");
     Task<string> x1 = spawn verdictFile(cat(kd, "/expired.eml"), kd);
     print("oracle expired=", x1.await(), "\n");
     Task<string> x2 = spawn verdictFile(cat(kd, "/future.eml"), kd);

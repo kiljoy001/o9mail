@@ -108,8 +108,9 @@ session expiry, multiuser isolation, and restart recovery are future work. See `
     accepted), blanks `b=` for both canonicalizations, takes duplicate signed
     headers bottom-up, and rejects a signature whose `h=` does not cover
     `From`. Up to eight signatures are tried and any pass wins, so a
-    tampered top signature cannot hide a valid lower one. An `x=` expiration
-    in the past fails as expired and a malformed `x=` fails as invalid. Folded header values are unfolded for relaxed
+    tampered top signature cannot hide a valid lower one. An `i=` identity
+    must be `d=` or a subdomain of it. An `x=` expiration in the past fails
+    as expired and a malformed `x=` fails as invalid. Folded header values are unfolded for relaxed
     hashing and kept verbatim for simple hashing; folding inside `h=`, `bh=`,
     and `b=` values is accepted.
 * **SPF (RFC 7208)**:
@@ -663,8 +664,9 @@ first argument):
   implementation. It verifies all four canonicalization combinations, an
   absent `c=` tag, a single `c=` value, duplicate `Received:` headers, a
   tampered body, a non-standard top-down duplicate signature, expired,
-  future, and malformed `x=` lifetimes, and two signatures with a tampered
-  top one, then signs with both the in-memory and streaming signers.
+  future, and malformed `x=` lifetimes, `i=` identity alignment, and two
+  signatures with a tampered top one, then signs with both the in-memory and
+  streaming signers.
 
 ```rc
 # after building the tests beside the daemons
