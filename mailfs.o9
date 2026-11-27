@@ -1043,6 +1043,94 @@ function MailFileSizeRaw(string path) int64 {
     return out;
 }
 
+// Clean up the path.old/path.tmp artifacts left by an interrupted
+// vaultSealFile replacement:
+//   path present            -> discard both artifacts
+//   path missing, old+tmp   -> promote the completed tmp
+//   path missing, old only  -> restore the old copy
+//   path missing, tmp only  -> leave it for inspection
+function MailRecoverDirRaw(string path) int64 {
+    int64 recovered;
+    c {
+        char *p;
+        int fd, n, i;
+        Dir *dirs, *dp;
+        char base[64], pathbuf[1200], tmppath[1300], oldpath[1300];
+
+        recovered = 0;
+        p = o9_string_cstr(path);
+        if(p != nil){
+            fd = open(p, OREAD);
+            if(fd >= 0){
+                dirs = nil;
+                n = dirreadall(fd, &dirs);
+                close(fd);
+                if(n > 0 && dirs != nil){
+                    for(i = 0; i < n; i++){
+                        char *name = dirs[i].name;
+                        int hasPath = 0, hasTmp = 0, hasOld = 0;
+                        int l = strlen(name);
+                        if(l != 40)
+                            continue;
+                        if(strcmp(name + 36, ".old") != 0 &&
+                           strcmp(name + 36, ".tmp") != 0)
+                            continue;
+                        snprint(base, sizeof base, "%.36s", name);
+                        snprint(pathbuf, sizeof pathbuf, "%s/%s", p, base);
+                        snprint(tmppath, sizeof tmppath, "%s/%s.tmp", p, base);
+                        snprint(oldpath, sizeof oldpath, "%s/%s.old", p, base);
+                        dp = dirstat(pathbuf);
+                        if(dp != nil){ hasPath = 1; free(dp); }
+                        dp = dirstat(tmppath);
+                        if(dp != nil){ hasTmp = 1; free(dp); }
+                        dp = dirstat(oldpath);
+                        if(dp != nil){ hasOld = 1; free(dp); }
+                        if(strcmp(name + 36, ".tmp") == 0){
+                            if(hasOld)
+                                continue;   /* the .old pass handles it */
+                            if(hasPath && hasTmp){
+                                remove(tmppath);
+                                recovered++;
+                            }
+                            continue;
+                        }
+                        /* .old artifact */
+                        if(hasPath){
+                            if(hasTmp){
+                                remove(tmppath);
+                                recovered++;
+                            }
+                            remove(oldpath);
+                            recovered++;
+                        } else if(hasTmp){
+                            dp = dirstat(tmppath);
+                            if(dp != nil){
+                                dp->name = base;
+                                if(dirwstat(tmppath, dp) >= 0){
+                                    recovered++;
+                                    remove(oldpath);
+                                }
+                                free(dp);
+                            }
+                        } else if(hasOld){
+                            dp = dirstat(oldpath);
+                            if(dp != nil){
+                                dp->name = base;
+                                if(dirwstat(oldpath, dp) >= 0)
+                                    recovered++;
+                                free(dp);
+                            }
+                        }
+                    }
+                }
+                free(dirs);
+            }
+            free(p);
+        }
+    }
+    return recovered;
+}
+
 function MailHexIdRaw(string id) bool {
     bool ok;
     c {
@@ -1435,6 +1523,11 @@ class MailDisk {
 
     method int64 fileSize(string path) {
         Task<int64> t = spawn MailFileSizeRaw(path);
+        return t.await();
+    }
+
+    method int64 recover(string path) {
+        Task<int64> t = spawn MailRecoverDirRaw(path);
         return t.await();
     }
 
@@ -2468,6 +2561,11 @@ class MailView {
             String input = new String(text);
             string password = input.trim();
             if(openMailbox(id, principal, password)) {
+                Task<int64> rec = spawn MailRecoverDirRaw(userDir(principal));
+                int64 fixed = rec.await();
+                if(fixed > 0) {
+                    print("mailfs: recovered ", fixed, " interrupted write artifact(s)\n");
+                }
                 touch(id);
                 refreshSelected(id);
                 return len(text);

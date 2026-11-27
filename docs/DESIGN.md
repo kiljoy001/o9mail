@@ -159,7 +159,11 @@ vault key using the same chunk shape. The ranged read path understands both
 existing name, the reseal first moves the readable copy to `path.old`, renames
 the completed `path.tmp` into place, and then removes `path.old`; a crash
 leaves either the old copy or the completed temporary copy recoverable rather
-than truncating the message.
+than truncating the message. On the next unlock, mailfs promotes the
+completed temporary copy when the final name is missing, restores the old copy
+when only that remains, and discards stale artifacts when the final file is
+present; a lone temporary file without either final or old copy is left for
+inspection rather than deleted.
 
 The SMTP cap defaults to 250 MiB and can be raised to 4 GiB per daemon. It is
 bounded by the spool and the 9P read path, not by DKIM: verification
@@ -172,8 +176,8 @@ plaintext plus the record headers, not the whole message.
 
 Before production, add a cached chunk index so a ranged read does not walk
 every preceding record header, message paging, per-user rate limits, cleanup
-of old Trash, and a test of multiuser isolation and restart recovery on
-9front. Today `mailfs` is an authenticated encrypted mailbox prototype, not a
+of old Trash, and a test of multiuser isolation and in-flight staging
+recovery on 9front. Today `mailfs` is an authenticated encrypted mailbox prototype, not a
 general-purpose mail server.
 
 Quota accounting sums the 32-hex `.enc` message files in the user's

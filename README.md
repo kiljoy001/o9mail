@@ -18,9 +18,10 @@ manages `trusted_keys.tab`, generates DKIM keys and DNS records, and shows
 real audit and vault statistics; its remaining cards are display-only.
 `mailfs` remains an encrypted mailbox prototype: reading sealed mail requires
 the recipient's private key in the factotum that `mailfs` runs under
-(normally the user's own); multiuser isolation and restart recovery remain
-future work. Per-user quotas, idle session locking, persistent Trash/Drafts,
-and real deletion are enforced. See `docs/DESIGN.md`.
+(normally the user's own); multiuser isolation and recovery of in-flight
+staging remain future work. Per-user quotas, idle session locking,
+persistent Trash/Drafts, real deletion, and interrupted-write recovery are
+enforced. See `docs/DESIGN.md`.
 
 ---
 
@@ -181,6 +182,7 @@ and real deletion are enforced. See `docs/DESIGN.md`.
   /<session>/view/outbox/status      status of last send ('sent <mid>' or error)
   ```
 * **Per-User Quota**: `O9MAIL_QUOTA` (bytes, default one GiB, `0` disables) caps the sum of the user's 32-hex `.enc` message files. Imports, new and updated drafts, and the Sent archive are charged before storage, so a full mailbox refuses the operation instead of overcommitting. Moving a message between folders is not charged again.
+* **Interrupted-Write Recovery**: On unlock, `mailfs` repairs the artifacts of an interrupted vault replacement: a completed `.tmp` is promoted when the final name is missing, the `.old` copy is restored when only that remains, and stale `.old`/`.tmp` files are removed when the final file exists. A lone `.tmp` with no final or old copy is left for inspection.
 * **Idle Session Lock**: `O9MAIL_IDLE` (seconds, default `0` for never) locks a view after that much inactivity. Reads and writes refresh the timer, while `unlock` always remains available and starts a new interval after a successful unlock.
 * **Outbox DKIM Auto-Signing**: Automatically detects domain DKIM keys in `/mail/o9mail/` or `/tmp/`, signs queued mail before transmission, and saves a sealed copy into the sender's encrypted Sent vault.
 * **Shared SMTP Client**: Outbox dispatch uses the same `smtpclient.o9` as `smtpout` and `mailq`, including multi-recipient transactions, opportunistic STARTTLS, and optional certificate pinning.
