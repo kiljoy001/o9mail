@@ -1055,7 +1055,7 @@ function MailRecoverDirRaw(string path) int64 {
         char *p;
         int fd, n, i;
         Dir *dirs, *dp;
-        char base[64], pathbuf[1200], tmppath[1300], oldpath[1300];
+        char base[64], pathbuf[1200], tmppath[1300], oldpath[1300], donepath[1300];
 
         recovered = 0;
         p = o9_string_cstr(path);
@@ -1070,6 +1070,42 @@ function MailRecoverDirRaw(string path) int64 {
                         char *name = dirs[i].name;
                         int hasPath = 0, hasTmp = 0, hasOld = 0;
                         int l = strlen(name);
+                        if(l == 41 && strcmp(name + 36, ".done") == 0){
+                            snprint(base, sizeof base, "%.36s", name);
+                            snprint(pathbuf, sizeof pathbuf, "%s/%s", p, base);
+                            snprint(tmppath, sizeof tmppath, "%s/%s.tmp", p, base);
+                            snprint(oldpath, sizeof oldpath, "%s/%s.old", p, base);
+                            snprint(donepath, sizeof donepath, "%s/%s.done", p, base);
+                            dp = dirstat(pathbuf);
+                            if(dp != nil){
+                                free(dp);
+                                dp = dirstat(tmppath);
+                                if(dp != nil){
+                                    free(dp);
+                                    remove(tmppath);
+                                }
+                                remove(donepath);
+                                recovered++;
+                            } else {
+                                dp = dirstat(tmppath);
+                                if(dp != nil){
+                                    free(dp);
+                                    dp = dirstat(tmppath);
+                                    if(dp != nil){
+                                        dp->name = base;
+                                        if(dirwstat(tmppath, dp) >= 0){
+                                            recovered++;
+                                            remove(donepath);
+                                        }
+                                        free(dp);
+                                    }
+                                } else {
+                                    remove(donepath);
+                                    recovered++;
+                                }
+                            }
+                            continue;
+                        }
                         if(l != 40)
                             continue;
                         if(strcmp(name + 36, ".old") != 0 &&
@@ -1954,7 +1990,7 @@ class MailView {
             if(blob == nil || len(blob) == 0) { return false; }
             if(!quotaAllows(principal, len(blob), 0)) { return false; }
             string pathOnDisk = cat(cat(cat(userDir(principal), "/"), mid), ".enc");
-            if(!disk.write(pathOnDisk, blob)) {
+            if(!writeMessage(pathOnDisk, blob)) {
                 disk.remove(pathOnDisk);
                 return false;
             }
@@ -1964,6 +2000,35 @@ class MailView {
         draftsSubject.set(id, "");
         draftsBody.set(id, "");
         lastImport.set(id, cat("draft ", mid));
+        return true;
+    }
+
+    // A new message is written as .tmp, marked complete with .done, then
+    // renamed into place.  Recovery promotes a .tmp only when .done exists,
+    // so an interrupted write cannot be mistaken for a complete message.
+    private method bool writeMessage(string path, string data) {
+        string tmp = cat(path, ".tmp");
+        string done = cat(path, ".done");
+        if(!disk.write(tmp, data)) {
+            disk.remove(tmp);
+            return false;
+        }
+        if(!disk.write(done, "")) {
+            disk.remove(tmp);
+            return false;
+        }
+        String ps = new String(path);
+        int64 slash = ps.lastIndexOf("/");
+        string base = path;
+        if(slash >= 0) {
+            base = ps.slice(slash + 1, ps.length() - slash - 1);
+        }
+        if(disk.rename(tmp, base) != 0) {
+            disk.remove(tmp);
+            disk.remove(done);
+            return false;
+        }
+        disk.remove(done);
         return true;
     }
 
@@ -1990,6 +2055,7 @@ class MailView {
         lastSeen.set(id, 0);
         tree.text("principal", caller, false);
         tree.live("status", false);
+        tree.live("quota", false);
         tree.live("unlock", true);
         tree.live("lock", true);
         tree.dir("inbox");
@@ -2481,6 +2547,13 @@ class MailView {
             if(unlocked(id)) { return "unlocked\n"; }
             return "locked\n";
         }
+        if(cmp(path, "quota") == 0) {
+            if(!unlocked(id)) { return nil; }
+            Task<int64> usedTask = spawn MailDirUsageRaw(userDir(principal));
+            int64 used = usedTask.await();
+            if(used < 0) { used = 0; }
+            return cat(intstr(used), cat(" ", cat(intstr(quotaBytes), "\n")));
+        }
         if(idleExpired(id)) {
             lockSession(id);
             return nil;
@@ -2656,7 +2729,7 @@ class MailView {
                 return -1;
             }
             string pathOnDisk = cat(cat(cat(userDir(principal), "/"), mid), ".enc");
-            if(!disk.write(pathOnDisk, blob)) {
+            if(!writeMessage(pathOnDisk, blob)) {
                 disk.remove(pathOnDisk);
                 return -1;
             }
@@ -2670,7 +2743,8 @@ class MailView {
             String input = new String(text);
             string folder = input.trim();
             if(cmp(folder, "Inbox") != 0 && cmp(folder, "Sent") != 0 &&
-               cmp(folder, "Drafts") != 0 && cmp(folder, "Trash") != 0) {
+               cmp(folder, "Drafts") != 0 && cmp(folder, "Trash") != 0 &&
+               cmp(folder, "Archive") != 0) {
                 return -1;
             }
             string mid = selected.get(id);
@@ -2836,7 +2910,10 @@ class MailView {
                 return -1;
             }
             if(sealed != nil && len(sealed) > 0) {
-                disk.write(cat(cat(cat(userDir(principal), "/"), sentMid), ".enc"), sealed);
+                string sentPath = cat(cat(cat(userDir(principal), "/"), sentMid), ".enc");
+                if(!writeMessage(sentPath, sealed)) {
+                    print("mailfs: sent archive write failed for ", sentMid, "\n");
+                }
             }
             outboxStatus.set(id, cat("sent ", cat(sentMid, "\n")));
             outboxTo.set(id, "");

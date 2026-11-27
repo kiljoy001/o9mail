@@ -388,13 +388,14 @@ class O9MailApp {
         // Left Pane: Folders (Width: 140px)
         int64 folderW = 140;
         cardFolders = new DrawCard("Mailboxes", 12, topY, folderW, mainH);
-        cardFolders.setBadge("4 FOLDERS", 0x1e293b, 0x38bdf8, 0x0284c7);
-        tableFolders = new DrawTable(20, topY + 40, folderW - 16, mainH - 48, 1, 4);
+        cardFolders.setBadge("5 FOLDERS", 0x1e293b, 0x38bdf8, 0x0284c7);
+        tableFolders = new DrawTable(20, topY + 40, folderW - 16, mainH - 48, 1, 5);
         tableFolders.setHeader(0, "Folder");
         tableFolders.setCell(0, 0, "Inbox (3)");
         tableFolders.setCell(1, 0, "Sent (1)");
         tableFolders.setCell(2, 0, "Drafts (0)");
         tableFolders.setCell(3, 0, "Trash (0)");
+        tableFolders.setCell(4, 0, "Archive (0)");
         tableFolders.select(0);
 
         // Middle Pane: Message Index List (Width: 280px)
@@ -612,6 +613,9 @@ class O9MailApp {
         if(currentFolder == 3) {
             return "Trash";
         }
+        if(currentFolder == 4) {
+            return "Archive";
+        }
         return "Inbox";
     }
 
@@ -656,6 +660,7 @@ class O9MailApp {
         int64 sntCount = 0;
         int64 drfCount = 0;
         int64 trsCount = 0;
+        int64 arcCount = 0;
         i = 0;
         while(i < totalMessages) {
             if(cmp(msgFolders[i], "Inbox") == 0) {
@@ -670,6 +675,9 @@ class O9MailApp {
             if(cmp(msgFolders[i], "Trash") == 0) {
                 trsCount = trsCount + 1;
             }
+            if(cmp(msgFolders[i], "Archive") == 0) {
+                arcCount = arcCount + 1;
+            }
             i = i + 1;
         }
 
@@ -677,6 +685,7 @@ class O9MailApp {
         tableFolders.setCell(1, 0, cat("Sent (", cat(countStr(sntCount), ")")));
         tableFolders.setCell(2, 0, cat("Drafts (", cat(countStr(drfCount), ")")));
         tableFolders.setCell(3, 0, cat("Trash (", cat(countStr(trsCount), ")")));
+        tableFolders.setCell(4, 0, cat("Archive (", cat(countStr(arcCount), ")")));
 
         // Select first message if visible
         if(visibleCount > 0) {
@@ -839,7 +848,7 @@ class O9MailApp {
     }
 
     method void selectFolder(int64 folderIndex) {
-        if(folderIndex >= 0 && folderIndex < 4) {
+        if(folderIndex >= 0 && folderIndex < 5) {
             currentFolder = folderIndex;
             tableFolders.select(folderIndex);
             syncFolderView();
@@ -864,6 +873,14 @@ class O9MailApp {
 
     method string currentNotice() {
         return statusBar.getNotice();
+    }
+
+    method string currentStatus() {
+        return statusBar.status;
+    }
+
+    method bool isViewMode() {
+        return viewMode;
     }
 
     method int64 messagesCount() {
@@ -904,6 +921,39 @@ class O9MailApp {
             inputBody.setText(quoted);
             switchTab(1);
             statusBar.setNotice(cat("Forwarding: ", msgSubjects[selectedMessage]));
+        }
+    }
+
+    method void archiveCurrentMessage() {
+        if(selectedMessage < 0 || selectedMessage >= totalMessages) {
+            statusBar.setNotice("No message selected");
+        } else if(viewMode) {
+            int64 keep = currentFolder;
+            string target = "Archive";
+            if(keep == 4) {
+                target = "Inbox";
+            }
+            Task<int64> mv = spawn MailWriteRaw(cat(viewPath, "/inbox/move"), target);
+            int64 rc = mv.await();
+            if(rc >= 0) {
+                loadInboxFromView();
+                selectFolder(keep);
+                if(keep == 4) {
+                    statusBar.setNotice("Message restored to Inbox");
+                } else {
+                    statusBar.setNotice("Message archived");
+                }
+            } else {
+                statusBar.setNotice("Archive refused by the mailbox view");
+            }
+        } else {
+            if(cmp(msgFolders[selectedMessage], "Archive") == 0) {
+                msgFolders[selectedMessage] = "Inbox";
+            } else {
+                msgFolders[selectedMessage] = "Archive";
+            }
+            syncFolderView();
+            statusBar.setNotice("Message archived");
         }
     }
 
@@ -1105,6 +1155,19 @@ class O9MailApp {
             if(vaultUnlocked) {
                 cardVault.setBadge("UNLOCKED", 0x064e3b, 0x34d399, 0x059669);
                 statusBar.setStatus("Vault: Unlocked (9P view)");
+                string qraw = readfile(cat(viewPath, "/quota"));
+                if(qraw != nil) {
+                    String q = new String(qraw);
+                    string used = q.field(" ", 0);
+                    string limit = q.field(" ", 1);
+                    String us = new String(used);
+                    String ls = new String(limit);
+                    used = us.trim();
+                    limit = ls.trim();
+                    statusBar.setStatus(cat("Vault: Unlocked (", cat(used,
+                        cat(" / ", cat(limit, " bytes)")))));
+                    cardVault.setMetric(cat("Quota: ", cat(used, cat(" / ", limit))));
+                }
             } else {
                 cardVault.setBadge("LOCKED", 0x7f1d1d, 0xf87171, 0xb91c1c);
                 statusBar.setStatus("Vault: Locked");
@@ -1401,7 +1464,7 @@ class O9MailApp {
             }
 
             if(btnArchive.clicked(x, y, buttons)) {
-                statusBar.setNotice("Message archived to zero-knowledge vault");
+                archiveCurrentMessage();
                 return true;
             }
 
@@ -1543,6 +1606,7 @@ main {
     if(len(viewArg) > 0) {
         app.loadView();
         print("View mode: ", viewArg, " messages=", app.messagesCount(), "\n");
+        print("Vault status: ", app.currentStatus(), "\n");
     }
     DrawFrame frame = new DrawFrame();
 
@@ -1568,6 +1632,17 @@ main {
     print("Switched to Drafts folder: notice=", app.currentNotice(), "\n");
     app.replyCurrentMessage(); // edits a saved draft when one is selected
     print("Draft action notice=", app.currentNotice(), "\n");
+
+    app.selectFolder(4); // Archive
+    frame.reset(0x0f172a);
+    app.drawFrame(frame);
+    print("Switched to Archive folder: notice=", app.currentNotice(), "\n");
+    if(!app.isViewMode()) {
+        app.selectFolder(0);
+        app.archiveCurrentMessage();
+        app.selectFolder(4);
+        print("Archive action: notice=", app.currentNotice(), "\n");
+    }
 
     app.selectFolder(0); // Inbox
     frame.reset(0x0f172a);

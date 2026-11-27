@@ -1,0 +1,102 @@
+// Offline checks for interrupted new-message writes: a completed .tmp with a
+// .done marker is promoted, an old copy is restored, stale artifacts are
+// removed, and a lone .tmp is left alone.
+import "mailfs.o9";
+import "stdlib/file.o9";
+import "stdlib/string.o9";
+
+function recoverState(string rpath, string bname) string {
+    string p = cat(cat(rpath, "/"), cat(bname, ".enc"));
+    string o = cat(p, ".old");
+    string t = cat(p, ".tmp");
+    string d = cat(p, ".done");
+    string a = readfile(p);
+    string b = readfile(o);
+    string c = readfile(t);
+    string e = readfile(d);
+    if(a == nil) {
+        a = "nil";
+    }
+    if(b == nil) {
+        b = "nil";
+    }
+    if(c == nil) {
+        c = "nil";
+    }
+    if(e == nil) {
+        e = "nil";
+    }
+    return cat(cat(cat(cat(cat(a, "|"), b), "|"), cat(c, "|")), e);
+}
+
+main {
+    int64 wr = 0;
+    string root = "/tmp/o9recover";
+    File rf = new File(root);
+    rf.mkdirAll();
+    string b1 = "11111111111111111111111111111111";
+    string b2 = "22222222222222222222222222222222";
+    string b3 = "33333333333333333333333333333333";
+    string b4 = "44444444444444444444444444444444";
+    string b5 = "55555555555555555555555555555555";
+
+    // 1: final present -> remove .old, .tmp, .done
+    string d1 = cat(root, "/s1");
+    File f1 = new File(d1);
+    f1.mkdirAll();
+    string p1 = cat(cat(d1, "/"), cat(b1, ".enc"));
+    wr = writefile(p1, "A");
+    wr = writefile(cat(p1, ".old"), "OLDA");
+    wr = writefile(cat(p1, ".tmp"), "TMPA");
+    wr = writefile(cat(p1, ".done"), "");
+    Task<int64> r1 = spawn MailRecoverDirRaw(d1);
+    r1.await();
+    Task<string> q1 = spawn recoverState(d1, b1);
+    print("s1=", q1.await(), "\n");
+
+    // 2: no final, complete .tmp + .done -> promote
+    string d2 = cat(root, "/s2");
+    File f2 = new File(d2);
+    f2.mkdirAll();
+    string p2 = cat(cat(d2, "/"), cat(b2, ".enc"));
+    wr = writefile(cat(p2, ".tmp"), "TMPB");
+    wr = writefile(cat(p2, ".done"), "");
+    Task<int64> r2 = spawn MailRecoverDirRaw(d2);
+    r2.await();
+    Task<string> q2 = spawn recoverState(d2, b2);
+    print("s2=", q2.await(), "\n");
+
+    // 3: no final, only .old -> restore
+    string d3 = cat(root, "/s3");
+    File f3 = new File(d3);
+    f3.mkdirAll();
+    string p3 = cat(cat(d3, "/"), cat(b3, ".enc"));
+    wr = writefile(cat(p3, ".old"), "OLDC");
+    Task<int64> r3 = spawn MailRecoverDirRaw(d3);
+    r3.await();
+    Task<string> q3 = spawn recoverState(d3, b3);
+    print("s3=", q3.await(), "\n");
+
+    // 4: lone .tmp -> leave for inspection
+    string d4 = cat(root, "/s4");
+    File f4 = new File(d4);
+    f4.mkdirAll();
+    string p4 = cat(cat(d4, "/"), cat(b4, ".enc"));
+    wr = writefile(cat(p4, ".tmp"), "TMPD");
+    Task<int64> r4 = spawn MailRecoverDirRaw(d4);
+    r4.await();
+    Task<string> q4 = spawn recoverState(d4, b4);
+    print("s4=", q4.await(), "\n");
+
+    // 5: final present with only .done -> remove marker
+    string d5 = cat(root, "/s5");
+    File f5 = new File(d5);
+    f5.mkdirAll();
+    string p5 = cat(cat(d5, "/"), cat(b5, ".enc"));
+    wr = writefile(p5, "E");
+    wr = writefile(cat(p5, ".done"), "");
+    Task<int64> r5 = spawn MailRecoverDirRaw(d5);
+    r5.await();
+    Task<string> q5 = spawn recoverState(d5, b5);
+    print("s5=", q5.await(), "\n");
+}

@@ -173,7 +173,7 @@ enforced. See `docs/DESIGN.md`.
   /<session>/view/inbox/message      selected raw RFC 5322 message
   /<session>/view/inbox/origin       selected message's origin key
   /<session>/view/inbox/folder       selected message's folder
-  /<session>/view/inbox/move         write Inbox, Sent, Drafts, or Trash
+  /<session>/view/inbox/move         write Inbox, Sent, Drafts, Trash, or Archive
   /<session>/view/inbox/delete       permanently delete a Trash message
   /<session>/view/drafts/to          staged draft recipient
   /<session>/view/drafts/subject     staged draft subject
@@ -186,8 +186,8 @@ enforced. See `docs/DESIGN.md`.
   /<session>/view/outbox/send        write 'send' to sign and dispatch
   /<session>/view/outbox/status      status of last send ('sent <mid>' or error)
   ```
-* **Per-User Quota**: `O9MAIL_QUOTA` (bytes, default one GiB, `0` disables) caps the sum of the user's 32-hex `.enc` message files. Imports, new and updated drafts, and the Sent archive are charged before storage, so a full mailbox refuses the operation instead of overcommitting. Moving a message between folders is not charged again.
-* **Interrupted-Write Recovery**: On unlock, `mailfs` repairs the artifacts of an interrupted vault replacement: a completed `.tmp` is promoted when the final name is missing, the `.old` copy is restored when only that remains, and stale `.old`/`.tmp` files are removed when the final file exists. A lone `.tmp` with no final or old copy is left for inspection.
+* **Per-User Quota**: `O9MAIL_QUOTA` (bytes, default one GiB, `0` disables) caps the sum of the user's 32-hex `.enc` message files; `view/quota` reports the used and limit values. Imports, new and updated drafts, and the Sent archive are charged before storage, so a full mailbox refuses the operation instead of overcommitting. Moving a message between folders is not charged again.
+* **Interrupted-Write Recovery**: New messages are written as `.tmp`, marked complete with a zero-byte `.done`, then renamed into place. On unlock, `mailfs` promotes a completed `.tmp` when the final name is missing, restores an `.old` copy when only that remains, removes stale `.old`/`.tmp`/`.done` files when the final file exists, and leaves a lone `.tmp` with no completion marker for inspection.
 * **Idle Session Lock**: `O9MAIL_IDLE` (seconds, default `0` for never) locks a view after that much inactivity. Reads and writes refresh the timer, while `unlock` always remains available and starts a new interval after a successful unlock.
 * **Outbox DKIM Auto-Signing**: Automatically detects domain DKIM keys in `/mail/o9mail/` or `/tmp/`, signs queued mail before transmission, and saves a sealed copy into the sender's encrypted Sent vault.
 * **Shared SMTP Client**: Outbox dispatch uses the same `smtpclient.o9` as `smtpout` and `mailq`, including multi-recipient transactions, opportunistic STARTTLS, and optional certificate pinning.
@@ -258,8 +258,10 @@ enforced. See `docs/DESIGN.md`.
 > verification never dispatches mail: real sending is enabled only by the
 > interactive `-i` window (or the explicit `viewtest` fixture mode). Delete
 > moves the selected message to Trash; deleting again from Trash removes the
-> sealed file permanently. Save Draft writes an encrypted draft, and
-> selecting a saved draft and pressing Reply edits it in place. Sealed
+> sealed file permanently. Archive moves a message to the Archive folder and
+> restores it to Inbox from there. Save Draft writes an encrypted draft, and
+> selecting a saved draft and pressing Reply edits it in place. The status bar
+> shows the mailbox quota reported by `view/quota`. Sealed
 > messages that cannot be opened with the current key appear as
 > "(unreadable message)" instead of being dropped.
 > The compose DKIM fields show that mailfs holds the signing key.
@@ -274,7 +276,7 @@ enforced. See `docs/DESIGN.md`.
       * Message Body: High-performance `DrawScrollText` displaying decrypted RFC 5322 email bodies.
   * **Card Stack Navigation (`DrawTabBar`)**: 3 dedicated workspaces:
     * `[ 1. Mailbox & Reader ]`: Complete 3-pane email browsing and reading experience.
-    * **Folder classification**: when loading a view, the client reads `inbox/folder`; explicit Trash, Drafts, and Sent folders are honored, and older envelopes fall back to `inbox/origin` (`smtp:sent:` is Sent, everything else Inbox).
+    * **Folder classification**: when loading a view, the client reads `inbox/folder`; explicit Archive, Trash, Drafts, and Sent folders are honored, and older envelopes fall back to `inbox/origin` (`smtp:sent:` is Sent, everything else Inbox).
     * `[ 2. Compose New ]`: Rich email composition form with recipient, subject, selector, and body inputs. In view mode Save Draft stages `drafts/to|subject|body` and writes `drafts/new` (or `drafts/update` when editing); Send stages the outbox files and `mailfs` performs DKIM signing and dispatch. Without a view it simulates both.
     * `[ 3. Vault & Factotum ]`: AppUser identity inspection, Factotum `/mnt/factotum/rpc` status, and symmetric vault unsealing/locking with `DrawPasswordInput`.
   * **Modal Safety Gate (`DrawDialog`)**: Confirms destructive actions (discarding composition, moving messages to Trash, permanently deleting from Trash, locking vault).
@@ -314,6 +316,7 @@ Upon successful verification, the session's private view tree is unlocked.
 ```text
 /<session>/view/principal          verified AppUser principal name
 /<session>/view/status             mailbox state ('locked' or 'unlocked')
+/<session>/view/quota              used and limit bytes for this mailbox
 /<session>/view/unlock             write passphrase to unlock symmetric Vault
 /<session>/view/lock               write any text to clear key and lock
 /<session>/view/inbox/index.tab    opaque message identifiers
@@ -321,7 +324,7 @@ Upon successful verification, the session's private view tree is unlocked.
 /<session>/view/inbox/message      selected raw RFC 5322 message
 /<session>/view/inbox/origin       selected message's origin key (e.g. smtp:sender:mid)
 /<session>/view/inbox/folder       selected message's folder
-/<session>/view/inbox/move         write Inbox, Sent, Drafts, or Trash
+/<session>/view/inbox/move         write Inbox, Sent, Drafts, Trash, or Archive
 /<session>/view/inbox/delete       permanently delete a Trash message
 /<session>/view/drafts/to          staged draft recipient
 /<session>/view/drafts/subject     staged draft subject
@@ -812,7 +815,9 @@ disposable amd64 image (the image must provide `9pc64`), and exercises the
 AppUser handshake, vault reads, view reads, and a UPAS import. It needs
 `mtools` and `qemu-system-x86_64`. On an amd64 image it completes the
 AppUser handshake, the vault binary roundtrip, the encrypted account, the
-offline and live IMAPS imports, and digest dedup.
+offline and live IMAPS imports, digest dedup, the interrupted-write recovery
+cases, the quota and Archive view moves, and both headless client modes
+(sample data and a live mounted view).
 
 ---
 

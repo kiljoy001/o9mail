@@ -27,7 +27,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="o9mail-qemu-") as temporary:
         work = Path(temporary)
         imaps = LiveImaps(work / "imaps")
-        for name in ("mailfs", "enroll", "respond", "upas-sync"):
+        for name in ("mailfs", "enroll", "respond", "upas-sync",
+                     "test_mailfs_recover", "o9mail"):
             with (work / f"{name}.c").open("w") as output:
                 subprocess.run([str(O9 / "o9c/o9c"), f"{name}.o9"],
                                cwd=PROJECT, stdout=output, check=True)
@@ -53,7 +54,8 @@ def main():
                    "o9_view.c", "o9_tab_discard.c", "o9_crypto.c",
                    "monocypher.c", "monocypher.h", "o9_dispatch_amd64.s")
         for name, path in ((name, work / name) for name in
-                           ("mailfs.c", "enroll.c", "respond.c", "upas-sync.c", "vault-test.c")):
+                           ("mailfs.c", "enroll.c", "respond.c", "upas-sync.c",
+                            "vault-test.c", "test_mailfs_recover.c", "o9mail.c")):
             subprocess.run(["mcopy", "-i", fat, str(path),
                             f"::o9mail/{name}"], check=True)
         for name in runtime:
@@ -113,12 +115,18 @@ def main():
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/respond.6 /tmp/o9mail/respond.c",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/upas-sync.6 /tmp/o9mail/upas-sync.c",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/vault-test.6 /tmp/o9mail/vault-test.c",
+                    "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/test_mailfs_recover.6 /tmp/o9mail/test_mailfs_recover.c",
+                    "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/o9mail.6 /tmp/o9mail/o9mail.c",
                     "6l -o /tmp/mailfs /tmp/o9mail/mailfs.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/mail-enroll /tmp/o9mail/enroll.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/mail-respond /tmp/o9mail/respond.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/upas-sync /tmp/o9mail/upas-sync.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/vault-test /tmp/o9mail/vault-test.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
+                    "6l -o /tmp/recover-test /tmp/o9mail/test_mailfs_recover.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
+                    "6l -o /tmp/o9mail-bin /tmp/o9mail/o9mail.6 /tmp/o9mail/libo9.a /amd64/lib/libdraw.a /amd64/lib/libmemdraw.a /amd64/lib/libmemlayer.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a",
                     "/tmp/vault-test vault-test",
+                    "/tmp/recover-test recover-test",
+                    "/tmp/o9mail-bin o9mail",
                     "mkdir /tmp/o9mail-private", "chmod 700 /tmp/o9mail-private",
                     "auth/rsagen -b 2048 -t 'service=appuser app=o9mail hash=sha256' >/tmp/o9mail-key",
                     "cat /tmp/o9mail-key >/mnt/factotum/ctl",
@@ -148,6 +156,11 @@ def main():
                     "mid=`{awk '/^id=/{sub(/^id=/,\"\");print}' /tmp/mail-index.tab}",
                     "echo $mid >/tmp/mailmnt/0/view/inbox/select",
                     "cat /tmp/mailmnt/0/view/inbox/message",
+                    "cat /tmp/mailmnt/0/view/quota",
+                    "echo Archive >/tmp/mailmnt/0/view/inbox/move",
+                    "cat /tmp/mailmnt/0/view/inbox/folder",
+                    "echo Inbox >/tmp/mailmnt/0/view/inbox/move",
+                    "cat /tmp/mailmnt/0/view/inbox/folder",
                     "echo lock >/tmp/mailmnt/0/view/lock",
                     "cat /tmp/mailmnt/0/view/status",
                     "cat /tmp/mailmnt/0/view/inbox/message >[2=1]",
@@ -196,6 +209,7 @@ def main():
                     "for(id in `{awk '/^id=/{sub(/^id=/,\"\");print}' /tmp/live-index.tab}) { echo $id >/tmp/mailmnt/0/view/inbox/select; cat /tmp/mailmnt/0/view/inbox/message }",
                     f"/tmp/upas-sync sync /tmp/mailmnt/0/view /mail/fs {IMAP_HOST}",
                     "cat /tmp/mailmnt/0/view/inbox/last",
+                    "/tmp/o9mail-bin o9mail viewlive /tmp/mailmnt/0/view",
                 ):
                     guest(command, 300 if "mk libo9" in command else
                           60 if "upas-sync sync" in command and "/mail/fs" in command else 180)
@@ -204,6 +218,36 @@ def main():
                     raise AssertionError("enrollment or AppUser proof failed")
                 if "binary roundtrip: 7 6d61696c00ff2a" not in transcript:
                     raise AssertionError("Vault did not preserve binary plaintext")
+                if "=== o9mail email client verification PASSED ===" not in transcript:
+                    raise AssertionError("client headless verification failed")
+                if not re.search(r"term% cat /tmp/mailmnt/0/view/quota; echo MAILEND\d+\n"
+                                 r"\s*\d+\s+1073741824\s*\n", transcript):
+                    raise AssertionError("quota view did not report used and limit")
+                if not re.search(r"term% cat /tmp/mailmnt/0/view/inbox/folder; echo MAILEND\d+\n"
+                                 r"Archive", transcript):
+                    raise AssertionError("Archive move was not reflected")
+                if not re.search(r"term% cat /tmp/mailmnt/0/view/inbox/folder; echo MAILEND\d+\n"
+                                 r"Inbox", transcript):
+                    raise AssertionError("Inbox move was not reflected")
+                client = re.search(
+                    r"term% /tmp/o9mail-bin o9mail viewlive /tmp/mailmnt/0/view; echo MAILEND\d+\n"
+                    r"(.*?)MAILEND\d+", transcript, re.S)
+                if client is None:
+                    raise AssertionError("live view client did not run")
+                ctext = client.group(1)
+                if "View mode: /tmp/mailmnt/0/view messages=" not in ctext:
+                    raise AssertionError("live view client did not load the mailbox")
+                if "Vault status: Vault: Unlocked (" not in ctext or " bytes)" not in ctext:
+                    raise AssertionError("live view client did not show the quota")
+                if "Switched to Archive folder: notice=Archive:" not in ctext:
+                    raise AssertionError("live view client did not render the Archive folder")
+                if "=== o9mail email client verification PASSED ===" not in ctext:
+                    raise AssertionError("live view client verification failed")
+                for line in ("s1=A|nil|nil|nil", "s2=TMPB|nil|nil|nil",
+                             "s3=OLDC|nil|nil|nil", "s4=nil|nil|TMPD|nil",
+                             "s5=E|nil|nil|nil"):
+                    if line not in transcript:
+                        raise AssertionError(f"recovery check failed: {line}")
                 if "state=verified" not in transcript or "principal=alice" not in transcript:
                     raise AssertionError("AppUser principal not verified")
                 if not re.search(
