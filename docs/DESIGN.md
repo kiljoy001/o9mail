@@ -74,11 +74,12 @@ unit. The `O9MAIL3` envelope adds an encrypted folder field: moving a message
 to Trash, Drafts, or Archive rewrites the envelope in place and preserves the
 source key and raw bytes, so moving mail does not defeat import dedup. Permanent
 deletion is accepted only for a message whose folder is Trash, making the
-two-step delete server-enforced rather than a client convention. Checking
-for a prior key decrypts up to 128 bounded messages; indexing and paging are
-future work. A digest collision or two identical deliveries
-in the same account can coalesce, so a later version should use IMAP UID and
-UIDVALIDITY as the primary source key.
+two-step delete server-enforced rather than a client convention. Duplicate
+lookup uses the per-user sharded HMAC index described below; the lookup itself
+opens and unseals no message. Client integration for the paged listing files
+and a metadata index remain future work. A digest collision or two identical
+deliveries in the same account can coalesce, so a later version should use
+IMAP UID and UIDVALIDITY as the primary source key.
 
 Inbound `smtpd` owns its listener by default and forks one `-session` process
 per accepted connection, so a stalled client cannot block new mail; the
@@ -196,10 +197,13 @@ Inbound mail is stored as `O9SEAL3`: a header with the plaintext length and
 RSA-sealed message key, followed by 1 MiB plaintext blocks, each a
 length-prefixed binary AEAD record. Mailfs reads one block at a time into a
 preallocated buffer and re-seals the message as `O9VAULT3` under the user's
-vault key using the same chunk shape. New messages are written as
-`<mid>.enc.tmp`, marked complete with `<mid>.enc.done`, then renamed to
-`<mid>.enc`; an unlock promotes a completed `.tmp` only when its `.done`
-marker exists, so an interrupted write is never mistaken for mail. The ranged read path understands both
+vault key using the same chunk shape. New messages are written under the
+sharded path as `<ab>/<cd>/<mid>.enc.tmp`, marked complete with
+`<mid>.enc.done`, then renamed to `<mid>.enc`; an unlock promotes a completed
+`.tmp` only when its `.done` marker exists, so an interrupted write is never
+mistaken for mail. A legacy flat `<userDir>/<mid>.enc` is migrated to its
+shard on access or recovery, with the copy verified before the flat source is
+removed (see below). The ranged read path understands both
 `O9MAIL2` and `O9MAIL3` raw offsets and decodes binary `O9VAULT3` chunks. Because `dirwstat` will not replace an
 existing name, the reseal first moves the readable copy to `path.old`, renames
 the completed `path.tmp` into place, and then removes `path.old`; a crash
@@ -209,6 +213,149 @@ completed temporary copy when the final name is missing, restores the old copy
 when only that remains, and discards stale artifacts when the final file is
 present; a lone temporary file without either final or old copy is left for
 inspection rather than deleted.
+
+## Million-Message Mailbox: Sharded Storage and Index
+
+The target is at least 1,000,000 messages per user with no fixed cap. Deliver,
+duplicate lookup, select, and read must cost O(1) at 10 or 1,000,000 messages.
+A flat directory and a flat index fail because Plan 9 directory reads and
+whole-index rewrites grow with the mailbox. The mailbox is sharded by the
+message id and the duplicate index by a keyed tag. There is no message-count
+refusal; `O9MAIL_QUOTA` is the only storage bound.
+
+**Sharded storage.** Each 32-hex `.enc` message lives at
+`<userDir>/<ab>/<cd>/<mid>.enc`, where `ab` is `mid[0..1]` and `cd` is
+`mid[2..3]`. The 65,536 leaf shard directories are created lazily with mode
+`0700`. At 1,000,000 messages a leaf holds about 15 files, so lookup, select,
+read, and delivery touch one leaf and cost O(1). `smtpd`, `mailfs`, and
+`o9admin` use this layout; `o9admin` walks it for vault counts and reads
+`quota.used` for the quota card. `smtpd` computes
+`<userDir>/<ab>/<cd>/<mid>.enc` from the random `mid` before sealing, and
+`mailfs` resolves a `mid` by checking `<userDir>/<ab>/<cd>/<mid>.enc` first
+and falling back to the legacy flat `<userDir>/<mid>.enc`.
+
+**Safe migration.** 9P has no cross-directory rename, so a legacy flat file is
+never removed or moved until the copy is verified:
+
+1. Copy `<userDir>/<mid>.enc` to `<ab>/<cd>/<mid>.enc.tmp` (mode `0600`)
+   while computing SHA-256.
+2. Re-read the `.tmp`, verify its exact length and SHA-256 against the flat
+   source.
+3. Write a zero-byte `.done` marker, rename `.tmp` to `<mid>.enc` with
+   `dirwstat`, and remove `.done`.
+4. Stat the final sharded file to confirm the expected length.
+5. Only then remove the flat source.
+
+If the sharded target already exists, remove the flat source only when its
+length and SHA-256 match the target; otherwise leave both files and log an
+error for the operator. Migration runs on access and during recovery.
+
+**O(1) quota.** `<userDir>/quota.used` (mode `0600`) holds the current byte
+total for the user's 32-hex `.enc` files. It is not a 32-hex `.enc` itself, so
+it is excluded from the listing and quota. `mailfs` keeps the same value in
+memory and updates it by `+new - old` on commit, draft save/update, folder
+move, and delete. `smtpd` takes the per-user quota lock around the quota
+check, delivery, and update. `mailfs` takes the same lock when it updates the
+file and refreshes its in-memory copy. `quotaAllows` reads the cache plus the
+size of the candidate file instead of walking the shards. Recovery and rebuild
+reconcile the cache by walking the shards once; `O9MAIL_QUOTA=0` disables the
+cap, and moving between folders applies only the small envelope-size delta.
+
+**HMAC key and sharded index.** `<userDir>/dedup.key.enc` (mode `0600`) holds
+a random 256-bit key generated with `keygen()` on first unlock or when the file
+is missing. The key is sealed under the user's symmetric `Vault`, kept only in
+session RAM while unlocked, and cleared on lock. It is not a 32-hex `.enc`, so
+it is excluded from the message listing and quota.
+
+For each tagged source, `mailfs` computes
+
+```text
+tag = HMAC-SHA256(dedup_key, source)
+```
+
+with Plan 9 `libsec`'s `hmac_sha2_256`. The index is sharded by the first four
+hex characters of `tag`: `<userDir>/dedup/<t0t1>/<t2t3>.idx`, with 65,536
+buckets created lazily at mode `0600` in shard directories at mode `0700`.
+Each bucket starts with `O9DEDUP1\n`
+and holds `<64-hex-tag> <32-hex-mid>\n` lines; at 1,000,000 messages a bucket
+has about 15 lines (~1.5 KB). The tags are keyed PRFs, so the on-disk index
+leaks no source metadata. `<userDir>/dedup/ready` (mode `0600`) containing
+`O9DEDUP1\n` marks the index as initialized.
+
+**Zero-unseal duplicate detection.** On a normal unlock with `dedup.key.enc`
+and `dedup/ready`, `mailfs` does not scan the mailbox or unseal any message. On
+`inbox/commit` with a non-empty `source`, it computes the tag, reads only
+`<userDir>/dedup/<t0t1>/<t2t3>.idx`, and checks the tag. If the tag maps to a
+`mid` and `msgPath(principal, mid)` still exists, it returns `duplicate <mid>`
+with zero `openEnvelope` calls and zero factotum RSA unseals. A stale entry
+whose `.enc` is gone is removed. `inbox/commit` never scans or unseals
+`smtpd`-delivered `O9SEAL3` files: their origins are `smtp:<sender>:<mid>`
+with fresh random `mid`s, so they cannot match an imported source.
+
+**Atomic commit and delete.** A tagged commit stages
+`<ab>/<cd>/<mid>.enc.tmp` and `.done` and
+`dedup/<t0t1>/<t2t3>.idx.tmp` and `.done`; it renames the message into place,
+removes the message `.done`, and atomically replaces the single bucket through
+the `.old`/`.tmp`/`.done` sequence. Permanent deletion from Trash removes the
+entry from that one bucket and rewrites the bucket atomically.
+
+**Paged listing.** `/<session>/view/inbox/index.tab` remains the full stable
+lexicographic listing for small mailboxes and existing clients: it walks every
+existing shard in `ab`/`cd` order (placing legacy flat files by their `mid`'s
+shard position), skips `DMDIR` entries, has no 128-message cap, and slices
+fixed 33-byte records. It is O(N), which is acceptable for compatibility.
+
+New live files under `/<session>/view/inbox/` provide paging:
+
+- `page.ctl` (writable) accepts `after <32-hex-mid> <limit>` for a keyset
+  cursor, `after - <limit>` for the start, or `<offset> <limit>`. The default
+  is `0 100`; `limit` is clamped to `1..1000`.
+- `page.tab` (readable) is an `o9mail_index_v1` page containing at most `limit`
+  rows.
+- `page.next` (readable) is the last `mid` on the page, or empty at the end.
+
+Because shard names order lexicographically by `ab`/`cd` matching `mid[0..3]`,
+`after <mid> <limit>` skips directly to the shard for that `mid`, reads only
+existing sorted two-hex subdirectories, never probes empty shards, and reads
+only enough leaves to emit `limit` sorted rows. The keyset page is O(limit),
+independent of N. The numeric `<offset> <limit>` form is retained for
+compatibility and costs O(offset).
+
+**Recovery and rebuild.** `MailRecoverDirRaw` walks the user metadata
+(`dedup.key.enc`, `quota.used`, `dedup/ready`), any legacy flat `.enc`
+artifacts, every existing message shard `<userDir>/<ab>/<cd>/`, and every
+existing dedup shard `<userDir>/dedup/<t0t1>/`. It applies the
+`.tmp`/`.done`/`.old` promotion, restore, and cleanup rules to message files
+and buckets, and runs the copy-verified flat-to-shard migration for every
+legacy flat `.enc`.
+
+On unlock, if `dedup.key.enc` was newly created, `dedup/ready` is missing, or a
+bucket is corrupt, `mailfs` rebuilds the sharded index across all shards,
+skipping unreadable envelopes rather than failing the unlock, reconciles
+`quota.used`, and writes `dedup/ready` atomically. Rebuild extracts each
+source tag with a read-only unseal and does not rewrite an `O9SEAL3` file, so
+untouched messages keep their format. If `ready` is intact and recovery
+promoted specific `.enc` files, `mailfs` indexes only those promoted files and
+leaves the rest of the mailbox alone.
+
+**Verification and scale plan.** `mailfs` logs envelope-open and RSA-unseal
+counts for duplicate hits, promoted files, and rebuilds; a hit logs
+`dedup hit mid=... opens=0 unseals=0`.
+
+The 300-message VM test (`test/test_mailbox_cap_qemu.py`) delivers 300 messages
+through both `inbox/commit` and untouched `smtpd` `O9SEAL3` delivery. It checks
+the full `index.tab` and the `page.ctl`/`page.tab`/`page.next` cursor, confirms
+the untouched `smtpd` files are still `O9SEAL3`, and checks duplicate 1 with
+zero opens and zero unseals. It then deletes `dedup/ready` and simulates an
+interrupted `<mid>.enc.tmp`/`.done` write before a restart; the unlock rebuilds
+the index read-only without rewriting the `O9SEAL3` files, recovers the
+interrupted message, and checks duplicate 300 with zero opens and zero unseals.
+It checks a flat-to-shard copy-verified migration, then reads all 300 messages
+to prove every one is readable.
+
+A scale test at 1,000, 10,000, and 50,000 messages exercises sharded storage,
+the sharded HMAC index, the cached quota, select+read, and cursor paging, and
+reports per-operation latency to show flat O(1) cost as the mailbox grows.
 
 The SMTP cap defaults to 250 MiB and can be raised to 4 GiB per daemon. It is
 bounded by the spool and the 9P read path, not by DKIM: verification
@@ -220,18 +367,22 @@ covers that range. Reading a large message therefore costs one chunk of
 plaintext plus the record headers, not the whole message.
 
 Before production, add a cached chunk index so a ranged read does not walk
-every preceding record header, message paging, per-user rate limits, and
-cleanup of old Trash. Audit rotation archives old events by month; an operator
-retention policy for that archive remains. Multiuser isolation and
-interrupted-write recovery are tested on 9front by the disposable VM
-harnesses. Today `mailfs` is an authenticated encrypted mailbox prototype,
-not a general-purpose mail server.
+every preceding record header, client integration for the paged listing files,
+a metadata index, per-user rate limits, and cleanup of old Trash. The sharded
+mailbox and per-user bucket index above replace the 128-message cap, the flat
+directory, and the full-mailbox dedup scan. Audit rotation archives old events
+by month; an operator retention policy for that archive remains. Multiuser
+isolation and interrupted-write recovery are tested on 9front by the
+disposable VM harnesses. Today `mailfs` is an authenticated encrypted mailbox
+prototype, not a general-purpose mail server.
 
-Quota accounting sums the 32-hex `.enc` message files in the user's
-directory. `mailfs` charges imports, new drafts, draft updates, and the Sent
-archive before writing; `O9MAIL_QUOTA=0` disables the cap. `smtpd` checks
-every vault recipient before delivering a transaction and returns
-`552 5.2.2` if any would exceed the cap, auditing `quota-reject`. The check is
-per process, so concurrent deliveries can overshoot by one message; a
-per-user lock would make it strict. Moving mail between folders is not
-charged again, only the small change in envelope size.
+Quota accounting uses the cached `<userDir>/quota.used` byte count described
+above; it counts only 32-hex `.enc` message files. `mailfs` updates it by
+`+new - old` on imports, draft saves and updates, moves, and deletes; `smtpd`
+updates it on delivery. Both take the per-user quota lock, and `mailfs`
+refreshes its in-memory copy under that lock. `quotaAllows` reads the cache
+plus the candidate size instead of walking the shards, and recovery/rebuild
+reconciles the cache by walking them once. `O9MAIL_QUOTA=0` disables the cap;
+`smtpd` still returns `552 5.2.2` and audits `quota-reject` when the cache says
+the transaction would exceed it. Moving mail between folders applies only the
+small envelope size delta.
