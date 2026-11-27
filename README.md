@@ -229,6 +229,7 @@ enforced. See `docs/DESIGN.md`.
 * Credentials are read directly from the user's Factotum (`proto=pass service=imap server=<host> user=<login>`).
 * Validates TLS certificate pins against `/sys/lib/tls/mail`.
 * Performs encrypted deduplication using message digests, packaging imported mail directly into the user's zero-knowledge vault.
+* A sixth user argument, `WATCH_SECONDS`, runs continuously: a locked view, missing pins, or an unavailable/locked mailbox is reported and retried with exponential backoff from the base interval up to 24 hours; a reachable mailbox resets the interval. Without it, the one-shot behavior is unchanged.
 
 ### 9. `o9admin.o9` (Native GUI Server Administration Console)
 > The recipient table, enrollment, and revoke read and atomically update

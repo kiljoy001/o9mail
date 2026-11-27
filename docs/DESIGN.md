@@ -46,7 +46,11 @@ hostname must match a separate command-line expected hostname. The account
 record is encrypted at rest and does not carry the password.
 The helper leaves a named UPAS mailbox open for reuse; reading its directory
 refreshes it. The current design supports one configured account per user and
-expects a dedicated `upas/fs` instance for that account.
+expects a dedicated `upas/fs` instance for that account. With
+`WATCH_SECONDS` as the sixth user argument, the worker loops: a locked view,
+missing pins, or an unavailable mailbox backs off from the base interval to
+24 hours, and a reachable mailbox resets the interval. One-shot mode remains
+the default.
 
 Each import source key lives inside the authenticated ciphertext along with
 the raw message. This makes a message and its dedup identity one durable
@@ -135,9 +139,10 @@ submission is bound to the authenticated AppUser: the outbox rejects a
 raw message whose `From:` is not `<principal>@<domain>` (and adds one when it is
 missing), rejects CR/LF in the subject and recipient fields, and validates every
 envelope address before it reaches an SMTP command. The DKIM key and selector
-come from `<mailRoot>/dkim_<domain>.key`; `/tmp` is never consulted. A scheduled
-IMAPS worker still needs per-user polling, backoff, and a way to handle locked
-mailboxes.
+come from `<mailRoot>/dkim_<domain>.key`; `/tmp` is never consulted. The IMAPS
+worker's watch mode supplies per-account polling, exponential backoff, and
+locked-mailbox retry; the site's process supervisor supplies the per-user
+scheduling.
 
 Each view records the last activity time. With `O9MAIL_IDLE` set to a positive
 number of seconds, a read or write after that interval closes the vault and

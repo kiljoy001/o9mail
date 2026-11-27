@@ -357,20 +357,22 @@ class SyncIO {
     }
 }
 
-main {
-    Task<string> viewArg = spawn ProcessArgRaw(1);
-    Task<string> upasArg = spawn ProcessArgRaw(2);
-    Task<string> expectedArg = spawn ProcessArgRaw(3);
-    Task<string> openedArg = spawn ProcessArgRaw(4);
-    string view = viewArg.await();
-    string upas = upasArg.await();
-    string expectedHost = expectedArg.await();
-    string openedLabel = openedArg.await();
-    bool preopened = len(openedLabel) > 0;
-    SyncIO io = new SyncIO();
-    if(len(view) == 0 || len(upas) == 0 || len(expectedHost) == 0) {
-        print("usage: upas-sync SERVICE VIEW UPAS_MOUNT EXPECTED_HOST [OPENED_LABEL]\n");
-    } else {
+class SyncWorker {
+    prop SyncIO io;
+
+    method SyncWorker() {
+        io = new SyncIO();
+    }
+
+    // One account attempt.  True means the mailbox was reachable, whether or
+    // not every message imported.  False covers a locked view, a changed
+    // account, missing TLS pins, or an unavailable mailbox.
+    method bool once(string view, string upas, string expectedHost, string openedLabel) {
+        bool preopened = len(openedLabel) > 0;
+        if(len(view) == 0 || len(upas) == 0 || len(expectedHost) == 0) {
+            print("usage: upas-sync SERVICE VIEW UPAS_MOUNT EXPECTED_HOST [OPENED_LABEL] [WATCH_SECONDS]\n");
+            return false;
+        }
         tabula account = new tabula(cat(view, "/account/current.tab"));
         bool good = cmp(account.schema(), "o9mail_account_v1") == 0 &&
                     account.first() != 0 &&
@@ -385,68 +387,144 @@ main {
            (preopened && !io.name(4, openedLabel)) ||
            cmp(host, expectedHost) != 0) {
             print("upas-sync: invalid account or unexpected host\n");
-        } else if(!preopened && !io.trustReady()) {
+            return false;
+        }
+        if(!preopened && !io.trustReady()) {
             print("upas-sync: install /sys/lib/tls/mail pins before IMAPS\n");
-        } else {
-            print("upas-sync: account ready\n");
-            // The full account identity determines the stable UPAS mount
-            // name. A changed account therefore cannot reuse stale mail.
-            string identity = cat(cat(cat(cat(host, "|"), login), "|"), folder);
-            string label = io.label(identity);
-            if(preopened) {
-                label = openedLabel;
+            return false;
+        }
+        print("upas-sync: account ready\n");
+        // The full account identity determines the stable UPAS mount name.
+        string identity = cat(cat(cat(cat(host, "|"), login), "|"), folder);
+        string label = io.label(identity);
+        if(preopened) {
+            label = openedLabel;
+        }
+        string remote = cat(cat(cat(cat(cat("/imaps/", host), "/"),
+                                    login), "/"), folder);
+        string ctl = cat(upas, "/ctl");
+        string openCommand = cat(cat(cat(cat("open ", remote), " "), label), "\n");
+        string mailbox = cat(cat(upas, "/"), label);
+        string ids = nil;
+        if(preopened) {
+            ids = io.ids(mailbox);
+            if(ids == nil) {
+                print("upas-sync: reopening mailbox\n");
+                if(io.write(ctl, openCommand)) {
+                    ids = io.ids(mailbox);
+                }
             }
-            string remote = cat(cat(cat(cat(cat("/imaps/", host), "/"),
-                                        login), "/"), folder);
-            string ctl = cat(upas, "/ctl");
-            string openCommand = cat(cat(cat(cat("open ", remote), " "), label), "\n");
-            string mailbox = cat(cat(upas, "/"), label);
-            string ids = nil;
-            if(preopened) {
-                ids = io.ids(mailbox);
-            } else if(len(label) == 35) {
-                ids = io.ids(mailbox);
-                if(ids == nil) {
-                    print("upas-sync: opening mailbox\n");
-                    if(io.write(ctl, openCommand)) {
-                        ids = io.ids(mailbox);
+        } else if(len(label) == 35) {
+            ids = io.ids(mailbox);
+            if(ids == nil) {
+                print("upas-sync: opening mailbox\n");
+                if(io.write(ctl, openCommand)) {
+                    ids = io.ids(mailbox);
+                }
+            }
+        }
+        if(ids == nil) {
+            print("upas-sync: mailbox unavailable\n");
+            return false;
+        }
+        print("upas-sync: mailbox ready\n");
+        String lines = new String(ids);
+        int64 i = 0;
+        string number = lines.field("\n", i);
+        while(len(number) > 0 && i < 128) {
+            if(io.numeric(number)) {
+                string messageDir = cat(cat(mailbox, "/"), number);
+                string digestText = io.read(cat(messageDir, "/digest"), 64);
+                if(digestText != nil) {
+                    String d = new String(digestText);
+                    string digest = d.trim();
+                    if(io.digest(digest)) {
+                        string raw = io.read(cat(messageDir, "/raw"), 104857600);
+                        if(raw != nil && len(raw) > 0) {
+                            string source = cat(cat(cat(cat(cat(cat(host, "|"),
+                                    login), "|"), folder), "|"), digest);
+                            print("upas-sync: importing ", number, "\n");
+                            if(io.push(view, source, raw)) {
+                                string result = io.read(cat(view, "/inbox/last"), 128);
+                                print(number, " ", result, "\n");
+                            } else {
+                                print("upas-sync: import failed at ", number, "\n");
+                            }
+                        } else {
+                            print("upas-sync: skipped empty or oversized ", number, "\n");
+                        }
                     }
                 }
             }
-            if(ids == nil) {
-                print("upas-sync: mailbox unavailable\n");
-            } else {
-                print("upas-sync: mailbox ready\n");
-                String lines = new String(ids);
-                int64 i = 0;
-                string number = lines.field("\n", i);
-                while(len(number) > 0 && i < 128) {
-                    if(io.numeric(number)) {
-                        string messageDir = cat(cat(mailbox, "/"), number);
-                        string digestText = io.read(cat(messageDir, "/digest"), 64);
-                        if(digestText != nil) {
-                            String d = new String(digestText);
-                            string digest = d.trim();
-                            if(io.digest(digest)) {
-                                string raw = io.read(cat(messageDir, "/raw"), 104857600);
-                                if(raw != nil && len(raw) > 0) {
-                                    string source = cat(cat(cat(cat(cat(cat(host, "|"),
-                                            login), "|"), folder), "|"), digest);
-                                    print("upas-sync: importing ", number, "\n");
-                                    if(io.push(view, source, raw)) {
-                                        string result = io.read(cat(view, "/inbox/last"), 128);
-                                        print(number, " ", result, "\n");
-                                    } else {
-                                        print("upas-sync: import failed at ", number, "\n");
-                                    }
-                                } else {
-                                    print("upas-sync: skipped empty or oversized ", number, "\n");
-                                }
-                            }
-                        }
-                    }
-                    i = i + 1;
-                    number = lines.field("\n", i);
+            i = i + 1;
+            number = lines.field("\n", i);
+        }
+        return true;
+    }
+}
+
+function SyncAtoiRaw(string s) int64 {
+    int64 out;
+    c {
+        char *p = o9_string_cstr(s);
+        out = (p != nil) ? atoi(p) : 0;
+        if(p != nil) free(p);
+    }
+    return out;
+}
+
+function SyncSleepRaw(int64 seconds) int64 {
+    int64 out;
+    c {
+        out = -1;
+        if(seconds > 0 && seconds <= 86400)
+            out = sleep(seconds * 1000);
+    }
+    return out;
+}
+
+main {
+    Task<string> viewArg = spawn ProcessArgRaw(1);
+    Task<string> upasArg = spawn ProcessArgRaw(2);
+    Task<string> expectedArg = spawn ProcessArgRaw(3);
+    Task<string> openedArg = spawn ProcessArgRaw(4);
+    Task<string> watchArg = spawn ProcessArgRaw(5);
+    string view = viewArg.await();
+    string upas = upasArg.await();
+    string expectedHost = expectedArg.await();
+    string openedLabel = openedArg.await();
+    string watchText = watchArg.await();
+    int64 watch = 0;
+    if(len(watchText) > 0) {
+        Task<int64> wt = spawn SyncAtoiRaw(watchText);
+        watch = wt.await();
+    }
+    SyncWorker w = new SyncWorker();
+    if(watch <= 0) {
+        bool ok = w.once(view, upas, expectedHost, openedLabel);
+        if(!ok) {
+            print("upas-sync: sync attempt failed\n");
+        }
+    } else {
+        int64 base = watch;
+        if(base < 1) {
+            base = 1;
+        }
+        int64 delay = base;
+        print("upas-sync: watch mode, base interval ", intstr(base), " seconds\n");
+        bool running = true;
+        while(running) {
+            bool ok = w.once(view, upas, expectedHost, openedLabel);
+            if(ok) {
+                delay = base;
+            }
+            print("upas-sync: next attempt in ", intstr(delay), " seconds\n");
+            Task<int64> st = spawn SyncSleepRaw(delay);
+            st.await();
+            if(!ok) {
+                delay = delay * 2;
+                if(delay > 86400) {
+                    delay = 86400;
                 }
             }
         }
