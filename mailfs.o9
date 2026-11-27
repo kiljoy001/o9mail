@@ -506,7 +506,7 @@ function MailRsaUnsealKeyRaw(string user, string key_hex) string {
                                 cbuf[cn] = 0;
                                 char *line = cbuf;
                                 char utag[300];
-                                snprint(utag, sizeof utag, "user=%s", u);
+                                snprint(utag, sizeof utag, "appuser=%s", u);
                                 while(line != nil && *line){
                                     char *nl = strchr(line, '\n');
                                     char *end = nl ? nl : line + strlen(line);
@@ -524,7 +524,7 @@ function MailRsaUnsealKeyRaw(string user, string key_hex) string {
                         }
                     }
                     if(hasuser)
-                        spec = smprint("proto=rsa service=appuser app=o9mail role=client user=%s", u);
+                        spec = smprint("proto=rsa service=appuser app=o9mail role=client appuser=%s", u);
                     else
                         spec = smprint("proto=rsa service=appuser app=o9mail role=client");
                     if(spec != nil){

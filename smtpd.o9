@@ -545,6 +545,75 @@ function SmtpWriteLineRaw(int64 fd, string line) int64 {
 
 // Seals an ephemeral 32-byte symmetric key with recipient's RSA public key
 // using PKCS #1 v1.5 block type 2 (encryption) padding.
+// Read one row of the trusted_keys table as text.  The tabula row cursor has
+// surprising column-priming behavior in freshly opened multi-row tables, so
+// the MTA uses an explicit line scan for recipient keys.
+function SmtpKeyEntryRaw(string keysPath, string principal) string {
+    string out;
+    c {
+        char *p = o9_string_cstr(keysPath);
+        char *want = o9_string_cstr(principal);
+        char *buf;
+        char id[128], mod[1024], exp[128];
+        char *line, *next, *v, *e;
+        vlong cap = 1048576, n = 0, r;
+        int fd, ok = 0;
+
+        out = nil;
+        id[0] = mod[0] = exp[0] = 0;
+        buf = malloc(cap + 1);
+        if(p != nil && want != nil && buf != nil){
+            fd = open(p, OREAD);
+            if(fd >= 0){
+                while(n < cap){
+                    r = read(fd, buf + n, cap - n);
+                    if(r <= 0)
+                        break;
+                    n += r;
+                }
+                close(fd);
+            }
+            buf[n] = 0;
+            line = buf;
+            while(line != nil && *line != 0 && !ok){
+                next = strchr(line, '\n');
+                if(next != nil)
+                    *next = 0;
+                v = line;
+                while(*v == ' ' || *v == '\t')
+                    v++;
+                e = v + strlen(v);
+                while(e > v && (e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t'))
+                    *--e = 0;
+                if(strncmp(v, "id=", 3) == 0){
+                    snprint(id, sizeof id, "%s", v + 3);
+                    mod[0] = 0;
+                    exp[0] = 0;
+                } else if(strncmp(v, "modulus=", 8) == 0){
+                    snprint(mod, sizeof mod, "%s", v + 8);
+                } else if(strncmp(v, "exponent=", 9) == 0){
+                    snprint(exp, sizeof exp, "%s", v + 9);
+                    if(strcmp(id, want) == 0 && mod[0] != 0 && exp[0] != 0){
+                        char *res = smprint("%s\n%s", mod, exp);
+                        if(res != nil){
+                            out = o9_string_from_c(res);
+                            free(res);
+                            ok = 1;
+                        }
+                    }
+                }
+                if(next == nil)
+                    break;
+                line = next + 1;
+            }
+            free(buf);
+        }
+        if(p != nil) free(p);
+        if(want != nil) free(want);
+    }
+    return out;
+}
+
 function SmtpRSAEncryptRaw(string modulus, string exponent, string keyhex) string {
     use { sec mp }
     string out;
@@ -1203,10 +1272,10 @@ class SmtpSession {
         if(len(keysPath) == 0) {
             return true;
         }
-        tabula keys = new tabula(keysPath);
-        string mod = keys.value(localPart, "modulus");
-        string exp = keys.value(localPart, "exponent");
-        keys.close();
+        Task<string> entryTask = spawn SmtpKeyEntryRaw(keysPath, localPart);
+        String entry = new String(entryTask.await());
+        string mod = entry.line(0);
+        string exp = entry.line(1);
         if(len(mod) < 128 || len(exp) == 0) {
             return true;
         }
@@ -1226,14 +1295,13 @@ class SmtpSession {
         if(len(keysPath) == 0 || len(mailRoot) == 0) {
             return false;
         }
-        tabula keys = new tabula(keysPath);
-        string mod = keys.value(localPart, "modulus");
-        string exp = keys.value(localPart, "exponent");
-        keys.close();
+        Task<string> entryTask = spawn SmtpKeyEntryRaw(keysPath, localPart);
+        String entry = new String(entryTask.await());
+        string mod = entry.line(0);
+        string exp = entry.line(1);
         if(len(mod) < 128 || len(exp) == 0) {
             return false;
         }
-
         // 1. Generate random 32-byte message key (64 hex characters)
         string k = keygen();
 

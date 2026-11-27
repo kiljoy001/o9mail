@@ -163,9 +163,9 @@ enforced. See `docs/DESIGN.md`.
   * Dynamically inspects `/net/ndb` for `dom=` or falls back to `/dev/sysname`, completely avoiding hardcoded domain strings.
 
 ### 3. `mailfs.o9` (9P Mailbox Filesystem)
-* **AppUser RSA Authentication**: Validates sessions via challenge-response using Plan 9's native `factotum` (`proto=rsa service=appuser app=o9mail role=client`).
+* **AppUser RSA Authentication**: Validates sessions via challenge-response using Plan 9's native `factotum` (`proto=rsa service=appuser app=o9mail role=sign`).
 * **Sealing Ingress**: `smtpd` seals each message with the recipient's public key and cannot read it after writing.
-* **Unsealing (user factotum)**: `trusted_keys.tab` stores only the public modulus/exponent used to authenticate AppUsers; `mailfs` never stores private keys. Unsealing uses the factotum of the process running `mailfs`; run it in the user's session (the quickstart does) so the key stays in the user's factotum. A `user=<principal>` tag selects the right key when several are loaded; a single-key factotum works untagged. A shared multi-user `mailfs` process would need the users' private keys in its factotum (escrow), which the per-user deployment avoids.
+* **Unsealing (user factotum)**: `trusted_keys.tab` stores only the public modulus/exponent used to authenticate AppUsers; `mailfs` never stores private keys. Unsealing uses the factotum of the process running `mailfs`; run it in the user's session (the quickstart does) so the key stays in the user's factotum. When several keys share one factotum, tag each with `appuser=<principal>` so signing and unsealing select the right one; a single-key factotum works untagged. `user=` is the factotum OS user, not an application selector: factotum restricts `role=client` decryption to keys owned by its own OS user, so the neutral `appuser=` attribute is used instead. A shared multi-user `mailfs` process therefore holds all users' keys in one factotum (escrow) and can read all mail; the per-user deployment keeps the zero-knowledge property. Stock factotum also ties its RSA client role to the factotum's OS user, so the supported multiuser layout is one factotum and one `mailfs` per user; a single shared factotum is not a decryption deployment even with `appuser=` tags.
 * **Synthetic 9P Tree**:
   ```text
   /<session>/view/inbox/index.tab    opaque message identifiers
@@ -223,6 +223,7 @@ enforced. See `docs/DESIGN.md`.
 
 ### 7. `enroll.o9` (Recipient Enrollment)
 * Enrolls trusted recipient AppUser RSA public keys into the Tabula schema (`trusted_keys.tab`).
+* Appends to an existing table with the canonical multi-row layout, so several recipients can share one `trusted_keys.tab`; a missing path starts a new table.
 
 ### 8. `upas-sync.o9` (UPAS IMAPS Mailbox Importer)
 * Imports existing mailboxes from remote IMAPS servers using 9front's `upas/fs`.
@@ -302,7 +303,7 @@ mount /srv/mailfs /mail
 sid=`{cat /mail/clone}
 echo auth <principal> > /mail/$sid/ctl
 ```
-The server emits `challenge.tab` containing an ephemeral nonce tied to this session. The user proves ownership of the matching RSA private key via `factotum` (`/mnt/factotum/rpc` with `service=appuser app=o9mail role=client`):
+The server emits `challenge.tab` containing an ephemeral nonce tied to this session. The user proves ownership of the matching RSA private key via `factotum` (`/mnt/factotum/rpc` with `service=appuser app=o9mail role=sign`):
 ```rc
 respond respond <principal> $n $ek /mail/$sid/challenge.tab /tmp/response.tab
 cat /tmp/response.tab > /mail/$sid/response.tab
@@ -355,6 +356,7 @@ client unlocks again. Without it (the default) the view stays unlocked until
 * **At-Rest Vault Encryption**: Mailboxes and account records on disk are encrypted using Monocypher XChaCha20-Poly1305 and Argon2id key derivation. Each user directory (`0700`) contains random opaque `.enc` files (`0600`).
 * **Daemon Restart State**: After a daemon restart, all mailboxes remain locked. Unsealing uses the factotum in `mailfs`'s namespace; in the per-user deployment that is the user's own factotum, so `mailfs` stores no private key. A shared multi-user process would require the users' keys in its factotum (escrow).
 * **Enrollment Gate**: The operator controls `trusted_keys.tab`. Arbitrary self-enrollment is rejected to prevent mailbox impersonation.
+* **Multiuser Factotum Selection**: Keys carry `appuser=<principal>` so signing and unsealing select the right key inside that user's factotum. AppUser signing prefers the tagged key and falls back to the untagged selector when a single-key factotum has no tag. Per-user `0700` vault directories and per-session unlock state keep message indexes and plaintext separate, and cross-user index/read/unlock attempts are denied. Run one factotum and one `mailfs` per user: a shared factotum is an escrow deployment, and stock factotum's RSA client role is tied to its OS user rather than multiple application principals. The disposable test `test/test_multiuser_qemu.py` verifies this layout.
 * **Outbox Sender Binding**: `outbox/send` requires the message's `From:` address to be the authenticated principal's `<principal>@<domain>`. It adds `From:` when absent, recognizes `From :`, rejects multiple `From:` headers, rejects CR/LF in the subject and recipient fields, and validates every envelope address before signing. A user cannot send DKIM-signed mail as another mailbox.
 * **Inbound From Validation**: `smtpd` requires exactly one real `From:` header in the header block. Missing, duplicate, multi-address, folded-unparseable, or body-only `From:` lines are rejected with `550 5.6.0`; there is no envelope-domain fallback for DMARC.
 * **DKIM Key Custody**: Signing and inbound verification read `<mailRoot>/dkim_<domain>.key` (mode `0600`) and the selector from that file. `/tmp` is never consulted, so a shared temporary directory cannot choose the signing key.
@@ -365,7 +367,7 @@ client unlocks again. Without it (the default) the view stays unlocked until
 | Key | Location | Held by the service? | Purpose |
 |---|---|---|---|
 | AppUser public key (per user) | `trusted_keys.tab` (`modulus`, `exponent`) | **Yes — public only (`mailfs` and `smtpd`)** | Verifies the client's challenge signature and selects the mailbox |
-| AppUser private key (per user) | User's factotum (`/mnt/factotum`) | **No** | Unseals `O9SEAL3` message keys; used only through the factotum `mailfs` runs under |
+| AppUser private key (per user) | User's factotum (`/mnt/factotum`), tagged `appuser=<principal>` when several keys share it | **No** | Signs AppUser challenges and unseals `O9SEAL3` message keys; used only through the factotum `mailfs` runs under |
 | DKIM domain private key | `<mailRoot>/dkim_<domain>.key` (mode `0600`) | **Yes — private service key (`mailfs`/`smtpout` sign; `smtpd` reads its modulus)** | Signs outbound mail; `smtpd` reads its public modulus for verification |
 | Vault symmetric key | RAM only, derived from the passphrase and `<user>/salt` | **In memory while unlocked** | Re-seals and opens `O9VAULT3` mail |
 | Sealed message key | Inside each `.enc` file, RSA-sealed | **No — ciphertext only** | Per-message symmetric key |
@@ -674,7 +676,7 @@ Mount the mailbox filesystem inside your authenticated session:
 cat /usr/scott/keyring/alice.key > /mnt/factotum/ctl
 
 # A single-key factotum works untagged. If it holds keys for several users,
-# tag this key with user=alice (and service=appuser app=o9mail) so mailfs
+# tag this key with appuser=alice (and service=appuser app=o9mail) so mailfs
 # selects the right one.
 
 # Mount synthetic filesystem

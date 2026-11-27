@@ -37,6 +37,22 @@ cannot resume after a daemon restart. The delivery worker must queue securely
 or return a temporary failure until unlock; an eventual device-held recipient
 key or public-key envelope could remove that availability limit.
 
+A factotum may hold keys for several principals. Enrollment writes each public
+key into the canonical multi-row `trusted_keys.tab`, and private keys carry a
+`appuser=<principal>` selector. AppUser challenge signing prefers the tagged
+key and falls back to the untagged selector when a single-key factotum has no
+tag, so the same binary works in both deployments. `MailRsaUnsealKeyRaw`
+selects the same attribute when unsealing `O9SEAL3` keys. The neutral name is
+deliberate: factotum treats `user=` as its OS user and restricts `role=client`
+decryption to keys owned by that user, which would defeat a shared factotum. The disposable VM test
+`test/test_multiuser_qemu.py` starts one factotum and one `mailfs` per user
+and verifies single-recipient and shared-recipient delivery, both sealed sets
+unsealing, separate indexes, cross-service authentication denial, and refusal
+of the other user's password. A single shared factotum is not a decryption
+deployment: stock factotum's RSA client role is tied to the factotum's OS
+user, so it cannot serve several application principals even when the keys
+carry distinct selectors.
+
 For inbound IMAPS mail, `upas-sync` uses a configured account from the
 authenticated view, asks an already-running `upas/fs` to open that account,
 and imports raw messages. UPAS uses the caller's factotum for the IMAP
