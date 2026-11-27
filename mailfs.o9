@@ -1111,16 +1111,56 @@ function MailEnvelopeRaw(string source, string raw) string {
     return out;
 }
 
+// O9MAIL3 adds an encrypted folder field so Trash/Drafts survive restarts
+// without changing the source key used for import dedup.
+function MailEnvelope3Raw(string source, string folder, string raw) string {
+    string out;
+    c {
+        vlong ns, nf, nr;
+        char *p;
+
+        out = nil;
+        if(source != nil && folder != nil && raw != nil){
+            ns = o9_string_len(source);
+            nf = o9_string_len(folder);
+            nr = o9_string_len(raw);
+            if(ns >= 0 && ns <= 512 && nf >= 0 && nf <= 16 &&
+               nr >= 0 && nr <= 104857600){
+                out = o9_string_new(nil, 12 + ns + nf + nr);
+                if(out != nil){
+                    p = o9_string_data(out);
+                    memmove(p, "O9MAIL3\n", 8);
+                    p[8] = (ns >> 8) & 0xff;
+                    p[9] = ns & 0xff;
+                    memmove(p + 10, o9_string_data(source), ns);
+                    p[10 + ns] = (nf >> 8) & 0xff;
+                    p[11 + ns] = nf & 0xff;
+                    memmove(p + 12 + ns, o9_string_data(folder), nf);
+                    memmove(p + 12 + ns + nf, o9_string_data(raw), nr);
+                }
+            }
+        }
+    }
+    return out;
+}
+
 function MailExtractRaw(string envelope) string {
     string out;
     c {
         char *p;
-        vlong n, ns;
+        vlong n, ns, nf;
         out = nil;
         if(envelope != nil){
             p = o9_string_data(envelope);
             n = o9_string_len(envelope);
-            if(n >= 8 && memcmp(p, "O9MAIL2\n", 8) == 0){
+            if(n >= 12 && memcmp(p, "O9MAIL3\n", 8) == 0){
+                ns = ((uchar)p[8] << 8) | (uchar)p[9];
+                if(ns <= 512 && n >= 12 + ns){
+                    nf = ((uchar)p[10 + ns] << 8) | (uchar)p[11 + ns];
+                    if(nf <= 16 && n >= 12 + ns + nf)
+                        out = o9_string_new(p + 12 + ns + nf, n - 12 - ns - nf);
+                }
+            } else if(n >= 8 && memcmp(p, "O9MAIL2\n", 8) == 0){
                 if(n >= 10){
                     ns = ((uchar)p[8] << 8) | (uchar)p[9];
                     if(ns <= 512 && n >= 10 + ns)
@@ -1146,6 +1186,11 @@ function MailSourceMatchRaw(string envelope, string source) bool {
             n = o9_string_len(envelope);
             ns = o9_string_len(source);
             if(ns > 0 && n >= 10 + ns &&
+               memcmp(p, "O9MAIL3\n", 8) == 0 &&
+               ((((uchar)p[8] << 8) | (uchar)p[9]) == ns) &&
+               memcmp(p + 10, o9_string_data(source), ns) == 0)
+                match = 1;
+            else if(ns > 0 && n >= 10 + ns &&
                memcmp(p, "O9MAIL2\n", 8) == 0 &&
                ((((uchar)p[8] << 8) | (uchar)p[9]) == ns) &&
                memcmp(p + 10, o9_string_data(source), ns) == 0)
@@ -1164,11 +1209,37 @@ function MailOriginRaw(string envelope) string {
         if(envelope != nil){
             p = o9_string_data(envelope);
             n = o9_string_len(envelope);
-            if(n >= 10 && memcmp(p, "O9MAIL2\n", 8) == 0){
+            if(n >= 10 && (memcmp(p, "O9MAIL3\n", 8) == 0 ||
+                           memcmp(p, "O9MAIL2\n", 8) == 0)){
                 ns = ((uchar)p[8] << 8) | (uchar)p[9];
                 if(ns <= 512 && n >= 10 + ns){
                     o9_string_release(out);
                     out = o9_string_new(p + 10, ns);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// The explicit folder of an O9MAIL3 envelope, or "" for older envelopes.
+function MailFolderRaw(string envelope) string {
+    string out;
+    c {
+        char *p;
+        vlong n, ns, nf;
+        out = o9_string_from_c("");
+        if(envelope != nil){
+            p = o9_string_data(envelope);
+            n = o9_string_len(envelope);
+            if(n >= 12 && memcmp(p, "O9MAIL3\n", 8) == 0){
+                ns = ((uchar)p[8] << 8) | (uchar)p[9];
+                if(ns <= 512 && n >= 12 + ns){
+                    nf = ((uchar)p[10 + ns] << 8) | (uchar)p[11 + ns];
+                    if(nf <= 16 && n >= 12 + ns + nf){
+                        o9_string_release(out);
+                        out = o9_string_new(p + 12 + ns, nf);
+                    }
                 }
             }
         }
@@ -1293,6 +1364,16 @@ class MailDisk {
 
     method string envelope(string source, string raw) {
         Task<string> t = spawn MailEnvelopeRaw(source, raw);
+        return t.await();
+    }
+
+    method string envelope3(string source, string folder, string raw) {
+        Task<string> t = spawn MailEnvelope3Raw(source, folder, raw);
+        return t.await();
+    }
+
+    method string folder(string envelope) {
+        Task<string> t = spawn MailFolderRaw(envelope);
         return t.await();
     }
 
@@ -1436,6 +1517,9 @@ class MailView {
     private dictionary<string> outboxBody;
     private dictionary<string> outboxMessage;
     private dictionary<string> outboxStatus;
+    private dictionary<string> draftsTo;
+    private dictionary<string> draftsSubject;
+    private dictionary<string> draftsBody;
     private MailDisk disk;
 
     method MailView(string privateRoot, string relayHost, int64 relayPort, string srvDomain, string tlsPinFile) {
@@ -1461,6 +1545,9 @@ class MailView {
         outboxBody = new dictionary<string>();
         outboxMessage = new dictionary<string>();
         outboxStatus = new dictionary<string>();
+        draftsTo = new dictionary<string>();
+        draftsSubject = new dictionary<string>();
+        draftsBody = new dictionary<string>();
         disk = new MailDisk();
         if(len(domain) == 0) {
             domain = disk.localDomain();
@@ -1603,6 +1690,59 @@ class MailView {
         return disk.write(path, blob);
     }
 
+    private method bool saveDraft(string id, string principal, bool update) {
+        string to = draftsTo.get(id);
+        string subj = draftsSubject.get(id);
+        string body = draftsBody.get(id);
+        Task<int64> toOkTask = spawn SmtpSingleLineRaw(to);
+        int64 toOk = toOkTask.await();
+        Task<int64> subjOkTask = spawn SmtpSingleLineRaw(subj);
+        int64 subjOk = subjOkTask.await();
+        if(toOk == 0 || subjOk == 0) {
+            return false;
+        }
+        string senderAddr = cat(cat(principal, "@"), domain);
+        string raw = cat("Subject: ", cat(subj, "\n"));
+        raw = cat(raw, cat("From: ", cat(senderAddr, "\n")));
+        raw = cat(raw, cat("To: ", cat(to, "\n\n")));
+        raw = cat(raw, cat(body, "\n"));
+        Vault v = vaults.get(id);
+        string mid = selected.get(id);
+        if(update) {
+            if(!disk.hexId(mid)) { return false; }
+            if(cmp(folderOf(id, principal, mid), "Drafts") != 0) { return false; }
+            string opened = openEnvelope(id, principal, mid);
+            if(opened == nil) { return false; }
+            string source = disk.origin(opened);
+            if(len(source) == 0) {
+                source = cat("draft|", mid);
+            }
+            string folded = disk.envelope3(source, "Drafts", raw);
+            if(folded == nil) { return false; }
+            string encPath = cat(cat(cat(userDir(principal), "/"), mid), ".enc");
+            if(!vaultSealFile(v, encPath, folded)) { return false; }
+        } else {
+            mid = salt();
+            if(!disk.hexId(mid)) { return false; }
+            string source = cat("draft|", mid);
+            string folded = disk.envelope3(source, "Drafts", raw);
+            if(folded == nil) { return false; }
+            string blob = v.seal(folded);
+            if(blob == nil || len(blob) == 0) { return false; }
+            string pathOnDisk = cat(cat(cat(userDir(principal), "/"), mid), ".enc");
+            if(!disk.write(pathOnDisk, blob)) {
+                disk.remove(pathOnDisk);
+                return false;
+            }
+            selected.set(id, mid);
+        }
+        draftsTo.set(id, "");
+        draftsSubject.set(id, "");
+        draftsBody.set(id, "");
+        lastImport.set(id, cat("draft ", mid));
+        return true;
+    }
+
     internal method FileTree display(string id, string caller) {
         FileTree tree = new FileTree();
         trees.set(id, tree);
@@ -1620,6 +1760,9 @@ class MailView {
         outboxBody.set(id, "");
         outboxMessage.set(id, "");
         outboxStatus.set(id, "idle\n");
+        draftsTo.set(id, "");
+        draftsSubject.set(id, "");
+        draftsBody.set(id, "");
         tree.text("principal", caller, false);
         tree.live("status", false);
         tree.live("unlock", true);
@@ -1633,6 +1776,15 @@ class MailView {
         tree.live("inbox/source", true);
         tree.live("inbox/commit", true);
         tree.live("inbox/last", false);
+        tree.live("inbox/folder", false);
+        tree.live("inbox/move", true);
+        tree.live("inbox/delete", true);
+        tree.dir("drafts");
+        tree.live("drafts/to", true);
+        tree.live("drafts/subject", true);
+        tree.live("drafts/body", true);
+        tree.live("drafts/new", true);
+        tree.live("drafts/update", true);
         tree.dir("outbox");
         tree.live("outbox/to", true);
         tree.live("outbox/subject", true);
@@ -1807,7 +1959,21 @@ class MailView {
         int64 rawStart = -1;
         if(first != nil && len(first) >= 10) {
             int64 ns = (disk.byteAt(first, 8) * 256) + disk.byteAt(first, 9);
-            rawStart = 10 + ns;
+            String fs = new String(first);
+            if(fs.startsWith("O9MAIL3\n")) {
+                if(ns >= 0 && ns <= 512 && len(first) >= 12 + ns) {
+                    int64 nf = (disk.byteAt(first, 10 + ns) * 256) + disk.byteAt(first, 11 + ns);
+                    if(nf >= 0 && nf <= 16 && len(first) >= 12 + ns + nf) {
+                        rawStart = 12 + ns + nf;
+                    }
+                }
+            } else if(fs.startsWith("O9MAIL2\n")) {
+                if(ns >= 0 && ns <= 512 && len(first) >= 10 + ns) {
+                    rawStart = 10 + ns;
+                }
+            } else {
+                rawStart = 0;
+            }
         }
         return rawStart;
     }
@@ -1854,7 +2020,8 @@ class MailView {
         String lf = new String(line);
         int64 n0 = disk.toInt(lf.field(" ", 0));
         int64 h0 = disk.toInt(lf.field(" ", 1));
-        string hex0 = disk.fileReadNHex(fd, h0);
+        Task<string> hex0Task = spawn MailReadChunkEncodedRaw(fd, h0, binFlag);
+        string hex0 = hex0Task.await();
         string first = v.open(hex0);
         if(first == nil || len(first) < 10) {
             disk.fileClose(fd);
@@ -2010,6 +2177,26 @@ class MailView {
         return v.open(blob);
     }
 
+    private method string folderOf(string session, string principal, string mid) {
+        if(!unlocked(session) || !disk.hexId(mid)) {
+            return "";
+        }
+        string opened = openEnvelope(session, principal, mid);
+        if(opened == nil) {
+            return "";
+        }
+        string explicit = disk.folder(opened);
+        if(explicit != nil && len(explicit) > 0) {
+            return explicit;
+        }
+        string origin = disk.origin(opened);
+        String os = new String(origin);
+        if(os.startsWith("smtp:sent:")) {
+            return "Sent";
+        }
+        return "Inbox";
+    }
+
     internal method string readText(string id, string path) {
         if(!owners.has(id)) {
             return nil;
@@ -2043,6 +2230,12 @@ class MailView {
             string opened = openEnvelope(id, principal, mid);
             if(opened == nil) { return nil; }
             return disk.origin(opened);
+        }
+        if(cmp(path, "inbox/folder") == 0) {
+            if(!unlocked(id)) { return nil; }
+            string mid = selected.get(id);
+            if(!disk.hexId(mid)) { return nil; }
+            return folderOf(id, principal, mid);
         }
         if(cmp(path, "outbox/to") == 0) {
             return cat(outboxTo.get(id), "\n");
@@ -2095,6 +2288,9 @@ class MailView {
             accountHost.set(id, "");
             accountUser.set(id, "");
             accountFolder.set(id, "");
+            draftsTo.set(id, "");
+            draftsSubject.set(id, "");
+            draftsBody.set(id, "");
             sealKeys.remove(id);
             refreshSelected(id);
             return len(text);
@@ -2188,6 +2384,67 @@ class MailView {
             stagedSource.set(id, "");
             lastImport.set(id, cat("stored ", mid));
             return len(text);
+        }
+        if(cmp(path, "inbox/move") == 0) {
+            String input = new String(text);
+            string folder = input.trim();
+            if(cmp(folder, "Inbox") != 0 && cmp(folder, "Sent") != 0 &&
+               cmp(folder, "Drafts") != 0 && cmp(folder, "Trash") != 0) {
+                return -1;
+            }
+            string mid = selected.get(id);
+            if(!disk.hexId(mid)) { return -1; }
+            string opened = openEnvelope(id, principal, mid);
+            if(opened == nil) { return -1; }
+            string source = disk.origin(opened);
+            string raw = disk.extract(opened);
+            if(raw == nil) { return -1; }
+            string folded = disk.envelope3(source, folder, raw);
+            if(folded == nil) { return -1; }
+            string encPath = cat(cat(cat(userDir(principal), "/"), mid), ".enc");
+            Vault v = vaults.get(id);
+            if(!vaultSealFile(v, encPath, folded)) { return -1; }
+            return len(text);
+        }
+        if(cmp(path, "inbox/delete") == 0) {
+            string mid = selected.get(id);
+            if(!disk.hexId(mid)) { return -1; }
+            if(cmp(folderOf(id, principal, mid), "Trash") != 0) { return -1; }
+            string encPath = cat(cat(cat(userDir(principal), "/"), mid), ".enc");
+            if(disk.remove(encPath) != 0) { return -1; }
+            string ck = cat(id, cat(":", mid));
+            if(sealKeys.has(ck)) {
+                sealKeys.remove(ck);
+            }
+            selected.set(id, "");
+            refreshSelected(id);
+            return len(text);
+        }
+        if(cmp(path, "drafts/to") == 0) {
+            String t = new String(text);
+            draftsTo.set(id, t.trim());
+            return len(text);
+        }
+        if(cmp(path, "drafts/subject") == 0) {
+            String t = new String(text);
+            draftsSubject.set(id, t.trim());
+            return len(text);
+        }
+        if(cmp(path, "drafts/body") == 0) {
+            draftsBody.set(id, text);
+            return len(text);
+        }
+        if(cmp(path, "drafts/new") == 0) {
+            if(saveDraft(id, principal, false)) {
+                return len(text);
+            }
+            return -1;
+        }
+        if(cmp(path, "drafts/update") == 0) {
+            if(saveDraft(id, principal, true)) {
+                return len(text);
+            }
+            return -1;
         }
         if(cmp(path, "outbox/to") == 0) {
             String t = new String(text);

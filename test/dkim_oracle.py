@@ -290,8 +290,10 @@ def main():
     now = int(time.time())
     (out / "expired.eml").write_bytes(
         sign(MESSAGE, "relaxed/relaxed", key, extra=f" x={now - 3600};"))
+    # Long enough that a checked-in fixture does not expire while the suite
+    # is in use; the "expired" case above still exercises the past.
     (out / "future.eml").write_bytes(
-        sign(MESSAGE, "relaxed/relaxed", key, extra=f" x={now + 3600};"))
+        sign(MESSAGE, "relaxed/relaxed", key, extra=f" x={now + 10 * 365 * 86400};"))
     (out / "badx.eml").write_bytes(
         sign(MESSAGE, "relaxed/relaxed", key, extra=" x=notanumber;"))
 

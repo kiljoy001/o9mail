@@ -1,0 +1,74 @@
+// Offline checks for the O9MAIL2/O9MAIL3 envelope layouts: extract, source
+// dedup key, and the encrypted folder field used by Trash and Drafts.
+import "mailfs.o9";
+
+function folderName(string envelope) string {
+    Task<string> t = spawn MailFolderRaw(envelope);
+    string f = t.await();
+    if(f == nil) {
+        return "nil";
+    }
+    if(len(f) == 0) {
+        return "empty";
+    }
+    return f;
+}
+
+main {
+    string src = "imap|mail.example|INBOX|42";
+    string payload = "From: a@example.com\nTo: b@example.com\nSubject: hello\n\nbody line\n";
+
+    Task<string> e2t = spawn MailEnvelopeRaw(src, payload);
+    string e2 = e2t.await();
+    Task<string> x2t = spawn MailExtractRaw(e2);
+    Task<string> o2t = spawn MailOriginRaw(e2);
+    Task<bool> m2t = spawn MailSourceMatchRaw(e2, src);
+    Task<bool> m2bt = spawn MailSourceMatchRaw(e2, "imap|other|INBOX|42");
+    string x2 = x2t.await();
+    string o2 = o2t.await();
+    print("v2-extract=", cmp(x2, payload), "\n");
+    print("v2-origin=", cmp(o2, src), "\n");
+    print("v2-folder=", spawn folderName(e2).await(), "\n");
+    print("v2-match=", m2t.await(), "\n");
+    print("v2-other-match=", m2bt.await(), "\n");
+
+    Task<string> e3t = spawn MailEnvelope3Raw(src, "Trash", payload);
+    string e3 = e3t.await();
+    Task<string> x3t = spawn MailExtractRaw(e3);
+    Task<string> o3t = spawn MailOriginRaw(e3);
+    Task<bool> m3t = spawn MailSourceMatchRaw(e3, src);
+    Task<bool> m3bt = spawn MailSourceMatchRaw(e3, "imap|other|INBOX|42");
+    string x3 = x3t.await();
+    string o3 = o3t.await();
+    print("v3-extract=", cmp(x3, payload), "\n");
+    print("v3-origin=", cmp(o3, src), "\n");
+    print("v3-folder=", spawn folderName(e3).await(), "\n");
+    print("v3-match=", m3t.await(), "\n");
+    print("v3-other-match=", m3bt.await(), "\n");
+
+    // Moving only changes the folder: the dedup source and raw bytes survive.
+    Task<string> movedT = spawn MailEnvelope3Raw(o3, "Drafts", x3);
+    string moved = movedT.await();
+    Task<string> mxT = spawn MailExtractRaw(moved);
+    Task<string> moT = spawn MailOriginRaw(moved);
+    string mx = mxT.await();
+    string mo = moT.await();
+    print("moved-extract=", cmp(mx, payload), "\n");
+    print("moved-origin=", cmp(mo, src), "\n");
+    print("moved-folder=", spawn folderName(moved).await(), "\n");
+    Task<bool> mmT = spawn MailSourceMatchRaw(moved, src);
+    print("moved-match=", mmT.await(), "\n");
+
+    Task<string> e0T = spawn MailEnvelope3Raw("", "", "");
+    string e0 = e0T.await();
+    print("empty-folder=", spawn folderName(e0).await(), "\n");
+
+    // Legacy plaintext (pre-O9MAIL2) has no source or folder.
+    Task<string> lxT = spawn MailExtractRaw("Subject: old\n\nlegacy\n");
+    Task<string> loT = spawn MailOriginRaw("Subject: old\n\nlegacy\n");
+    string lx = lxT.await();
+    string lo = loT.await();
+    print("legacy-extract=", cmp(lx, "Subject: old\n\nlegacy\n"), "\n");
+    print("legacy-origin=", len(lo), "\n");
+    print("legacy-folder=", spawn folderName("Subject: old\n\nlegacy\n").await(), "\n");
+}

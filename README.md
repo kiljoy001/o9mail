@@ -11,9 +11,9 @@ It enables standalone 9front nodes to participate directly in the modern federat
 The SMTP MTA, DKIM/SPF/DMARC evaluation, zero-knowledge ingress, and the 9P
 mailbox service are implemented and tested on 9front. The `o9mail` client
 reads the inbox, unlocks and locks the vault, shows the RFC 8601 verdicts, and
-sends through `mailfs` when `O9MAIL_VIEW` points at a mounted session view;
-without a view it uses sample data, and Trash/Drafts persistence and delete
-remain session-local or read-only. `o9admin` starts and stops services,
+saves and updates drafts, moves messages to Trash, permanently deletes from
+Trash, and sends through `mailfs` when `O9MAIL_VIEW` points at a mounted
+session view; without a view it uses sample data. `o9admin` starts and stops services,
 manages `trusted_keys.tab`, generates DKIM keys and DNS records, and shows
 real audit and vault statistics; its remaining cards are display-only.
 `mailfs` remains an encrypted mailbox prototype: reading sealed mail requires
@@ -164,6 +164,14 @@ and restart recovery are future work. See `docs/DESIGN.md`.
   /<session>/view/inbox/select       select message by identifier
   /<session>/view/inbox/message      selected raw RFC 5322 message
   /<session>/view/inbox/origin       selected message's origin key
+  /<session>/view/inbox/folder       selected message's folder
+  /<session>/view/inbox/move         write Inbox, Sent, Drafts, or Trash
+  /<session>/view/inbox/delete       permanently delete a Trash message
+  /<session>/view/drafts/to          staged draft recipient
+  /<session>/view/drafts/subject     staged draft subject
+  /<session>/view/drafts/body        staged draft body
+  /<session>/view/drafts/new         save a new encrypted draft
+  /<session>/view/drafts/update      update the selected draft
   /<session>/view/outbox/to          staged recipient address
   /<session>/view/outbox/subject     staged subject
   /<session>/view/outbox/body        staged body text
@@ -236,9 +244,11 @@ and restart recovery are future work. See `docs/DESIGN.md`.
 > header that `smtpd` prepends; imported mail may not carry one. Headless
 > verification never dispatches mail: real sending is enabled only by the
 > interactive `-i` window (or the explicit `viewtest` fixture mode). Delete
-> is refused in view mode because mailfs exposes no delete file; the sealed
-> message is unchanged. Sealed messages that cannot be opened with the
-> current key appear as "(unreadable message)" instead of being dropped.
+> moves the selected message to Trash; deleting again from Trash removes the
+> sealed file permanently. Save Draft writes an encrypted draft, and
+> selecting a saved draft and pressing Reply edits it in place. Sealed
+> messages that cannot be opened with the current key appear as
+> "(unreadable message)" instead of being dropped.
 > The compose DKIM fields show that mailfs holds the signing key.
 * **Sovereign Desktop Email Experience**: Full-featured graphical email client built natively in `o9` using Plan 9 `/dev/draw` and `libdraw`. Completely eliminates command-line mail reading while preserving zero-knowledge cryptographic guarantees.
 * **Designing Interfaces (O'Reilly) Architecture**:
@@ -251,10 +261,10 @@ and restart recovery are future work. See `docs/DESIGN.md`.
       * Message Body: High-performance `DrawScrollText` displaying decrypted RFC 5322 email bodies.
   * **Card Stack Navigation (`DrawTabBar`)**: 3 dedicated workspaces:
     * `[ 1. Mailbox & Reader ]`: Complete 3-pane email browsing and reading experience.
-    * **Folder classification**: when loading a view, the client reads `inbox/origin`; an archived outbox copy (`smtp:sent:`) is placed in Sent and everything else in Inbox.
-    * `[ 2. Compose New ]`: Rich email composition form with recipient, subject, selector, and body inputs. In view mode it stages `outbox/to`, `outbox/subject`, `outbox/body`, and `outbox/send`; `mailfs` performs DKIM signing and dispatch and the client shows `outbox/status`. Without a view it simulates the send.
+    * **Folder classification**: when loading a view, the client reads `inbox/folder`; explicit Trash, Drafts, and Sent folders are honored, and older envelopes fall back to `inbox/origin` (`smtp:sent:` is Sent, everything else Inbox).
+    * `[ 2. Compose New ]`: Rich email composition form with recipient, subject, selector, and body inputs. In view mode Save Draft stages `drafts/to|subject|body` and writes `drafts/new` (or `drafts/update` when editing); Send stages the outbox files and `mailfs` performs DKIM signing and dispatch. Without a view it simulates both.
     * `[ 3. Vault & Factotum ]`: AppUser identity inspection, Factotum `/mnt/factotum/rpc` status, and symmetric vault unsealing/locking with `DrawPasswordInput`.
-  * **Modal Safety Gate (`DrawDialog`)**: Confirms destructive actions (discarding composition, moving messages to Trash, locking vault).
+  * **Modal Safety Gate (`DrawDialog`)**: Confirms destructive actions (discarding composition, moving messages to Trash, permanently deleting from Trash, locking vault).
   * **Global Status Anchor (`DrawStatusBar`)**: Real-time annunciator displaying host node (`dev9p`), AppUser principal, vault unsealed state, and message counts.
   * **Responsive Dynamic Layout**: Introspective `resize(w, h)` supporting seamless Rio window adjustments (`eresized(1)` / `getwindow`) without layout drift.
 
@@ -287,6 +297,14 @@ Upon successful verification, the session's private view tree is unlocked.
 /<session>/view/inbox/select       write identifier from index.tab to select
 /<session>/view/inbox/message      selected raw RFC 5322 message
 /<session>/view/inbox/origin       selected message's origin key (e.g. smtp:sender:mid)
+/<session>/view/inbox/folder       selected message's folder
+/<session>/view/inbox/move         write Inbox, Sent, Drafts, or Trash
+/<session>/view/inbox/delete       permanently delete a Trash message
+/<session>/view/drafts/to          staged draft recipient
+/<session>/view/drafts/subject     staged draft subject
+/<session>/view/drafts/body        staged draft body
+/<session>/view/drafts/new         save a new encrypted draft
+/<session>/view/drafts/update      update the selected draft
 /<session>/view/inbox/append       staged raw message bytes for local injection
 /<session>/view/inbox/source       optional stable import source key
 /<session>/view/inbox/commit       write any text to encrypt and store staged bytes
@@ -521,12 +539,15 @@ re-seals the message as `O9VAULT3` with the user's vault key using the same
 block shape. Records are binary, so disk use is roughly the message size plus
 a few hundred bytes of overhead, not a doubled hex copy. Sealing and unsealing
 need roughly the message plus one chunk of scratch memory.
-Legacy `O9SEAL1`, `O9SEAL2`, and `O9VAULT2` files are still read. DKIM verification and the sealing loop
+Legacy `O9SEAL1`, `O9SEAL2`, and `O9VAULT2` files are still read. Message
+envelopes are `O9MAIL2` (source key plus raw message) or `O9MAIL3` (adds an
+encrypted folder field); moves rewrite the envelope in place and keep the
+source key for import dedup. DKIM verification and the sealing loop
 both stream from the spool file, so the cap is bounded by disk and the read
 path rather than by a second in-memory copy. `inbox/message` is a live file
 with a ranged `readTextAt` hook: each 9P read decrypts only the chunk covering
 the requested offset, so reading does not hold or re-decrypt the whole message.
-`inbox/origin` is still a TEXT entry refreshed on `inbox/select`.
+`inbox/origin` and `inbox/folder` are TEXT entries refreshed on `inbox/select`.
 
 To enable STARTTLS, append the path of a PEM server certificate as the sixth
 user argument:

@@ -50,8 +50,13 @@ expects a dedicated `upas/fs` instance for that account.
 
 Each import source key lives inside the authenticated ciphertext along with
 the raw message. This makes a message and its dedup identity one durable
-unit. Checking for a prior key decrypts up to 128 bounded messages; indexing
-and paging are future work. A digest collision or two identical deliveries
+unit. The `O9MAIL3` envelope adds an encrypted folder field: moving a message
+to Trash or Drafts rewrites the envelope in place and preserves the source
+key and raw bytes, so moving mail does not defeat import dedup. Permanent
+deletion is accepted only for a message whose folder is Trash, making the
+two-step delete server-enforced rather than a client convention. Checking
+for a prior key decrypts up to 128 bounded messages; indexing and paging are
+future work. A digest collision or two identical deliveries
 in the same account can coalesce, so a later version should use IMAP UID and
 UIDVALIDITY as the primary source key.
 
@@ -142,7 +147,8 @@ Inbound mail is stored as `O9SEAL3`: a header with the plaintext length and
 RSA-sealed message key, followed by 1 MiB plaintext blocks, each a
 length-prefixed binary AEAD record. Mailfs reads one block at a time into a
 preallocated buffer and re-seals the message as `O9VAULT3` under the user's
-vault key using the same chunk shape. Because `dirwstat` will not replace an
+vault key using the same chunk shape. The ranged read path understands both
+`O9MAIL2` and `O9MAIL3` raw offsets and decodes binary `O9VAULT3` chunks. Because `dirwstat` will not replace an
 existing name, the reseal first moves the readable copy to `path.old`, renames
 the completed `path.tmp` into place, and then removes `path.old`; a crash
 leaves either the old copy or the completed temporary copy recoverable rather

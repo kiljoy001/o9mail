@@ -280,6 +280,7 @@ class O9MailApp {
     prop bool viewMode;
     prop bool allowSend;
     prop string viewPath;
+    prop string editingDraftMid;
 
     // Navigation and Global Anchors
     prop DrawTabBar tabs;
@@ -356,6 +357,7 @@ class O9MailApp {
         dlgAction = 0;
         vaultUnlocked = true;
         allowSend = false;
+        editingDraftMid = "";
         totalMessages = 0;
         visibleCount = 0;
 
@@ -874,17 +876,28 @@ class O9MailApp {
 
     method void replyCurrentMessage() {
         if(selectedMessage >= 0 && selectedMessage < totalMessages) {
-            inputTo.setText(msgFroms[selectedMessage]);
-            inputSubject.setText(cat("Re: ", msgSubjects[selectedMessage]));
-            string quoted = cat("\n\n--- Original Message from ", cat(msgFroms[selectedMessage], cat(" ---\n", msgBodies[selectedMessage])));
-            inputBody.setText(quoted);
-            switchTab(1);
-            statusBar.setNotice(cat("Replying to ", msgFroms[selectedMessage]));
+            if(cmp(msgFolders[selectedMessage], "Drafts") == 0) {
+                editingDraftMid = msgMids[selectedMessage];
+                inputTo.setText(msgTos[selectedMessage]);
+                inputSubject.setText(msgSubjects[selectedMessage]);
+                inputBody.setText(msgBodies[selectedMessage]);
+                switchTab(1);
+                statusBar.setNotice("Editing saved draft");
+            } else {
+                editingDraftMid = "";
+                inputTo.setText(msgFroms[selectedMessage]);
+                inputSubject.setText(cat("Re: ", msgSubjects[selectedMessage]));
+                string quoted = cat("\n\n--- Original Message from ", cat(msgFroms[selectedMessage], cat(" ---\n", msgBodies[selectedMessage])));
+                inputBody.setText(quoted);
+                switchTab(1);
+                statusBar.setNotice(cat("Replying to ", msgFroms[selectedMessage]));
+            }
         }
     }
 
     method void forwardCurrentMessage() {
         if(selectedMessage >= 0 && selectedMessage < totalMessages) {
+            editingDraftMid = "";
             inputTo.setText("");
             inputSubject.setText(cat("Fwd: ", msgSubjects[selectedMessage]));
             string quoted = cat("\n\n--- Forwarded Message ---\nFrom: ", cat(msgFroms[selectedMessage], cat("\nSubject: ", cat(msgSubjects[selectedMessage], cat("\n\n", msgBodies[selectedMessage])))));
@@ -896,7 +909,30 @@ class O9MailApp {
 
     method void deleteCurrentMessage() {
         if(viewMode) {
-            statusBar.setNotice("Delete is not exposed by the mailfs view; the sealed message is unchanged");
+            if(selectedMessage < 0 || selectedMessage >= totalMessages) {
+                statusBar.setNotice("No message selected");
+            } else {
+                int64 keep = currentFolder;
+                int64 rc = -1;
+                if(keep == 3) {
+                    Task<int64> del = spawn MailWriteRaw(cat(viewPath, "/inbox/delete"), "delete");
+                    rc = del.await();
+                } else {
+                    Task<int64> mv = spawn MailWriteRaw(cat(viewPath, "/inbox/move"), "Trash");
+                    rc = mv.await();
+                }
+                if(rc >= 0) {
+                    loadInboxFromView();
+                    selectFolder(keep);
+                    if(keep == 3) {
+                        statusBar.setNotice("Message permanently deleted");
+                    } else {
+                        statusBar.setNotice("Message moved to Trash");
+                    }
+                } else {
+                    statusBar.setNotice("Delete refused by the mailbox view");
+                }
+            }
         } else if(selectedMessage >= 0 && selectedMessage < totalMessages) {
             msgFolders[selectedMessage] = "Trash";
             syncFolderView();
@@ -905,9 +941,51 @@ class O9MailApp {
     }
 
     method void composeDraft(string to, string subject, string body) {
+        editingDraftMid = "";
         inputTo.setText(to);
         inputSubject.setText(subject);
         inputBody.setText(body);
+    }
+
+    method void saveComposeDraft() {
+        if(!viewMode) {
+            statusBar.setNotice("Message draft saved to encrypted storage");
+        } else if(!vaultUnlocked) {
+            statusBar.setNotice("Mailbox is locked; unlock before saving a draft");
+        } else {
+            bool update = len(editingDraftMid) == 32;
+            Task<int64> w1 = spawn MailWriteRaw(cat(viewPath, "/drafts/to"), inputTo.text());
+            w1.await();
+            Task<int64> w2 = spawn MailWriteRaw(cat(viewPath, "/drafts/subject"), inputSubject.text());
+            w2.await();
+            Task<int64> w3 = spawn MailWriteRaw(cat(viewPath, "/drafts/body"), inputBody.text());
+            w3.await();
+            if(update) {
+                Task<int64> ws = spawn MailWriteRaw(cat(viewPath, "/inbox/select"), editingDraftMid);
+                ws.await();
+            }
+            int64 rc = -1;
+            if(update) {
+                Task<int64> t = spawn MailWriteRaw(cat(viewPath, "/drafts/update"), "save");
+                rc = t.await();
+            } else {
+                Task<int64> t = spawn MailWriteRaw(cat(viewPath, "/drafts/new"), "save");
+                rc = t.await();
+            }
+            if(rc >= 0) {
+                bool wasUpdate = update;
+                editingDraftMid = "";
+                loadInboxFromView();
+                selectFolder(2);
+                if(wasUpdate) {
+                    statusBar.setNotice("Draft updated");
+                } else {
+                    statusBar.setNotice("Draft saved to the encrypted vault");
+                }
+            } else {
+                statusBar.setNotice("Could not save the draft");
+            }
+        }
     }
 
     method void setView(string path) {
@@ -934,7 +1012,7 @@ class O9MailApp {
             tabula idx = new tabula(idxPath);
             int64 n = idx.first();
             int64 i = 0;
-            while(n != 0 && i < 30) {
+            while(n != 0 && i < 128) {
                 string id = idx.get("id");
                 if(len(id) == 32) {
                     Task<int64> sel = spawn MailWriteRaw(cat(viewPath, "/inbox/select"), id);
@@ -974,14 +1052,14 @@ class O9MailApp {
                         msgSpfs[i] = sp.await();
                         msgDmarcs[i] = dm.await();
                         msgSeals[i] = "O9SEAL3 vault";
-                        string folder = "Inbox";
-                        string origin = readfile(cat(viewPath, "/inbox/origin"));
-                        if(origin != nil) {
-                            String og = new String(origin);
-                            string o = og.trim();
-                            String oo = new String(o);
-                            if(oo.startsWith("smtp:sent:")) {
-                                folder = "Sent";
+                        string folder = readfile(cat(viewPath, "/inbox/folder"));
+                        if(folder == nil) {
+                            folder = "Inbox";
+                        } else {
+                            String fs = new String(folder);
+                            folder = fs.trim();
+                            if(len(folder) == 0) {
+                                folder = "Inbox";
                             }
                         }
                         msgFolders[i] = folder;
@@ -1067,30 +1145,17 @@ class O9MailApp {
                     }
                     String sts = new String(st);
                     if(len(st) > 0 && sts.startsWith("sent")) {
-                        if(totalMessages < 30) {
-                            string principal = readfile(cat(viewPath, "/principal"));
-                            if(principal == nil || len(principal) == 0) {
-                                principal = "me";
-                            } else {
-                                String ps = new String(principal);
-                                principal = ps.trim();
-                            }
-                            msgMids[totalMessages] = cat("view-out-", countStr(totalMessages));
-                            msgFroms[totalMessages] = principal;
-                            msgTos[totalMessages] = to;
-                            msgDates[totalMessages] = "Just now";
-                            msgSubjects[totalMessages] = subj;
-                            msgBodies[totalMessages] = b;
-                            msgDkims[totalMessages] = "signed by mailfs";
-                            msgSpfs[totalMessages] = "local dispatch";
-                            msgDmarcs[totalMessages] = "aligned";
-                            msgSeals[totalMessages] = "Sent archive";
-                            msgFolders[totalMessages] = "Sent";
-                            totalMessages = totalMessages + 1;
+                        if(len(editingDraftMid) == 32) {
+                            Task<int64> ds = spawn MailWriteRaw(cat(viewPath, "/inbox/select"), editingDraftMid);
+                            ds.await();
+                            Task<int64> dm = spawn MailWriteRaw(cat(viewPath, "/inbox/move"), "Trash");
+                            dm.await();
+                            editingDraftMid = "";
                         }
                         inputTo.setText("");
                         inputSubject.setText("");
                         inputBody.setText("");
+                        loadInboxFromView();
                         selectFolder(1);
                         switchTab(0);
                         statusBar.setNotice(cat("Dispatched: ", st));
@@ -1176,6 +1241,7 @@ class O9MailApp {
         if(confirmDlg.visible()) {
             confirmDlg.clickOk();
             if(dlgAction == 1) { // Discard compose
+                editingDraftMid = "";
                 inputTo.setText("");
                 inputSubject.setText("");
                 inputBody.setText("");
@@ -1273,6 +1339,7 @@ class O9MailApp {
             confirmDlg.handleMouse(x, y, buttons);
             if(confirmDlg.dialogResult() == 1) {
                 if(dlgAction == 1) {
+                    editingDraftMid = "";
                     inputTo.setText("");
                     inputSubject.setText("");
                     inputBody.setText("");
@@ -1340,7 +1407,11 @@ class O9MailApp {
 
             if(btnDelete.clicked(x, y, buttons)) {
                 dlgAction = 2;
-                confirmDlg.show("Delete Message", "Move this email message to Trash?");
+                if(currentFolder == 3) {
+                    confirmDlg.show("Delete Message", "Permanently delete this message from Trash?");
+                } else {
+                    confirmDlg.show("Delete Message", "Move this email message to Trash?");
+                }
                 return true;
             }
 
@@ -1364,7 +1435,7 @@ class O9MailApp {
             }
 
             if(btnSaveDraft.clicked(x, y, buttons)) {
-                statusBar.setNotice("Message draft saved to encrypted storage");
+                saveComposeDraft();
                 return true;
             }
 
@@ -1495,6 +1566,8 @@ main {
     frame.reset(0x0f172a);
     app.drawFrame(frame);
     print("Switched to Drafts folder: notice=", app.currentNotice(), "\n");
+    app.replyCurrentMessage(); // edits a saved draft when one is selected
+    print("Draft action notice=", app.currentNotice(), "\n");
 
     app.selectFolder(0); // Inbox
     frame.reset(0x0f172a);

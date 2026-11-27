@@ -24,7 +24,7 @@ main {
         } else {
             print("OK len=", len(plain), "\n");
             String s = new String(plain);
-            if(s.startsWith("O9MAIL2\n")) {
+            if(s.startsWith("O9MAIL2\n") || s.startsWith("O9MAIL3\n")) {
                 print("ENVELOPE ok\n");
             } else {
                 print("ENVELOPE missing\n");

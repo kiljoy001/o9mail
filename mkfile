@@ -67,7 +67,10 @@ test_dkim_canon: test_dkim_canon.$O
 test_dmarc: test_dmarc.$O
 	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
 
-tests:V: test_sec test_vault_chunk test_seal2 test_from
+test_mailfs_meta: test_mailfs_meta.$O
+	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
+
+tests:V: test_sec test_vault_chunk test_seal2 test_from test_mailfs_meta
 
 live-tests:V: test_spf test_dkim_canon test_dmarc
 
