@@ -200,6 +200,16 @@ def main():
                     "cat /tmp/mailmnt/0/view/inbox/index.tab",
                     "cat /tmp/mailmnt/0/view/inbox/message",
                     "echo MSGCOUNT `{ls /tmp/o9mail-private/alice/[0-9a-f][0-9a-f]/[0-9a-f][0-9a-f]/*.enc | wc -l}",
+                    "echo 'after - 1' >/tmp/mailmnt/0/view/inbox/page.ctl",
+                    "cat /tmp/mailmnt/0/view/inbox/page.tab | awk '/^id=/{sub(/^id=/,\"\");print}' >/tmp/page1-ids",
+                    "pnext=`{cat /tmp/mailmnt/0/view/inbox/page.next}",
+                    "echo 'after '$pnext' 1' >/tmp/mailmnt/0/view/inbox/page.ctl",
+                    "cat /tmp/mailmnt/0/view/inbox/page.tab | awk '/^id=/{sub(/^id=/,\"\");print}' >/tmp/page2-ids",
+                    "cat /tmp/page1-ids /tmp/page2-ids | sort >/tmp/page-ids",
+                    "cat /tmp/mailmnt/0/view/inbox/index.tab >/tmp/page-index.tab",
+                    "awk '/^id=/{sub(/^id=/,\"\");print}' /tmp/page-index.tab | sort >/tmp/index-ids",
+                    "cmp /tmp/page-ids /tmp/index-ids && echo CAP-PAGE-OK",
+                    "echo CAP-PAGE-NEXT `{wc -c < /tmp/mailmnt/0/view/inbox/page.next}",
                     "cat /tmp/mailfs.log",
                     "ip/ipconfig ether /net/ether0 10.0.2.15 255.255.255.0 10.0.2.2",
                     "mkdir /tmp/o9mail-trust",
@@ -350,6 +360,10 @@ def main():
                     raise AssertionError("UPAS import did not deduplicate")
                 if not re.search(r"dedup hit mid=[0-9a-f]{32} opens=0 unseals=0", transcript):
                     raise AssertionError("dedup hit did not report zero opens/unseals")
+                if not re.search(r"(?m)^CAP-PAGE-OK\r?$", transcript):
+                    raise AssertionError("keyset pages did not match index.tab")
+                if not re.search(r"(?m)^CAP-PAGE-NEXT 0\r?$", transcript):
+                    raise AssertionError("page.next was not empty at the end")
                 if not re.search(
                     r"dedup rebuild messages=4 tagged=3 indexed=3 skipped=1 "
                     r"opens=4 unseals=4 ready=1", transcript):

@@ -3,9 +3,9 @@
 // stale artifacts are removed, a lone .tmp is left alone, a shard .tmp/.done
 // is promoted, a flat file migrates to its shard, and differing flat/shard
 // copies are both left untouched.
-import "mailfs.o9";
 import "stdlib/file.o9";
 import "stdlib/string.o9";
+import "mailfs.o9";
 
 function pick(string a, string b) string {
     string v = readfile(a);

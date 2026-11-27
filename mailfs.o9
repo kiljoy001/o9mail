@@ -1308,6 +1308,248 @@ function MailAtomicWriteRaw(string path, string data) int64 {
     return ok;
 }
 
+// Strict unsigned decimal parser; -1 for empty, non-digit, or overflow.
+function MailParseDecRaw(string s) int64 {
+    int64 out;
+    c {
+        char *p = o9_string_cstr(s);
+        vlong n = 0;
+        int i, ok = 1;
+
+        out = -1;
+        if(p != nil){
+            if(p[0] == 0)
+                ok = 0;
+            for(i = 0; ok && p[i] != 0; i++){
+                if(p[i] < '0' || p[i] > '9'){
+                    ok = 0;
+                    break;
+                }
+                if(n > 1000000000){
+                    ok = 0;
+                    break;
+                }
+                n = n * 10 + (p[i] - '0');
+            }
+            if(ok)
+                out = n;
+            free(p);
+        }
+    }
+    return out;
+}
+
+// Keyset page reader.  Returns up to `want` 32-hex mids as 33-byte records in
+// sorted order, starting strictly after `after` ("-" or "" means the start).
+// "FLAT" means legacy flat .enc files exist and the caller must fall back.
+// It reads only existing ab/cd directories and only enough leaves for `want`.
+function MailPageIdsRaw(string userDir, string after, int64 want) string {
+    string out;
+    c {
+        char *u = o9_string_cstr(userDir);
+        char *af = o9_string_cstr(after);
+        char afterAb[3], afterCd[3], afterMid[33];
+        char *abList[256], *cdList[256], **mids = nil;
+        char p1[1400], p2[1500];
+        char *buf = nil, *nm, *tmp;
+        Dir *top = nil, *mid = nil, *leaf = nil;
+        int haveAfter = 0, valid = 1, flat = 0;
+        int nab = 0, ncd = 0, nmids = 0, capmids = 0, total = 0;
+        int tfd, mfd, lfd, tn, mn, ln, i, j, k, a, b;
+
+#define PGHEX(ch) (((ch) >= '0' && (ch) <= '9') || \
+                   ((ch) >= 'a' && (ch) <= 'f'))
+#define PGHEX32(s) (PGHEX((s)[0]) && PGHEX((s)[1]) && \
+                    PGHEX((s)[2]) && PGHEX((s)[3]) && \
+                    PGHEX((s)[4]) && PGHEX((s)[5]) && \
+                    PGHEX((s)[6]) && PGHEX((s)[7]) && \
+                    PGHEX((s)[8]) && PGHEX((s)[9]) && \
+                    PGHEX((s)[10]) && PGHEX((s)[11]) && \
+                    PGHEX((s)[12]) && PGHEX((s)[13]) && \
+                    PGHEX((s)[14]) && PGHEX((s)[15]) && \
+                    PGHEX((s)[16]) && PGHEX((s)[17]) && \
+                    PGHEX((s)[18]) && PGHEX((s)[19]) && \
+                    PGHEX((s)[20]) && PGHEX((s)[21]) && \
+                    PGHEX((s)[22]) && PGHEX((s)[23]) && \
+                    PGHEX((s)[24]) && PGHEX((s)[25]) && \
+                    PGHEX((s)[26]) && PGHEX((s)[27]) && \
+                    PGHEX((s)[28]) && PGHEX((s)[29]) && \
+                    PGHEX((s)[30]) && PGHEX((s)[31]))
+
+        out = o9_string_from_c("");
+        afterAb[0] = 0;
+        afterCd[0] = 0;
+        afterMid[0] = 0;
+        if(u != nil && af != nil && want > 0){
+            if(strcmp(af, "-") == 0 || af[0] == 0){
+                haveAfter = 0;
+            } else if(strlen(af) == 32){
+                for(i = 0; i < 32; i++)
+                    if(!PGHEX(af[i])){
+                        valid = 0;
+                        break;
+                    }
+                if(valid){
+                    haveAfter = 1;
+                    afterAb[0] = af[0]; afterAb[1] = af[1]; afterAb[2] = 0;
+                    afterCd[0] = af[2]; afterCd[1] = af[3]; afterCd[2] = 0;
+                    memmove(afterMid, af, 32);
+                    afterMid[32] = 0;
+                }
+            } else
+                valid = 0;
+
+            if(valid){
+                tfd = open(u, OREAD);
+                if(tfd >= 0){
+                    tn = dirreadall(tfd, &top);
+                    close(tfd);
+                    if(tn > 0 && top != nil){
+                        for(i = 0; i < tn; i++){
+                            nm = top[i].name;
+                            if((top[i].mode & DMDIR) && strlen(nm) == 2 &&
+                               PGHEX(nm[0]) && PGHEX(nm[1])){
+                                if(nab < 256)
+                                    abList[nab++] = nm;
+                            } else if(!(top[i].mode & DMDIR) && strlen(nm) == 36 &&
+                                      strcmp(nm + 32, ".enc") == 0 &&
+                                      PGHEX32(nm)){
+                                flat = 1;
+                            }
+                        }
+                    }
+                    if(flat){
+                        o9_string_release(out);
+                        out = o9_string_from_c("FLAT");
+                    } else {
+                        for(a = 1; a < nab; a++){
+                            tmp = abList[a];
+                            b = a - 1;
+                            while(b >= 0 && strcmp(abList[b], tmp) > 0){
+                                abList[b+1] = abList[b];
+                                b--;
+                            }
+                            abList[b+1] = tmp;
+                        }
+                        i = 0;
+                        if(haveAfter)
+                            while(i < nab && strcmp(abList[i], afterAb) < 0)
+                                i++;
+                        for(; i < nab && total < want; i++){
+                            snprint(p1, sizeof p1, "%s/%s", u, abList[i]);
+                            mfd = open(p1, OREAD);
+                            if(mfd < 0)
+                                continue;
+                            mn = dirreadall(mfd, &mid);
+                            close(mfd);
+                            if(mn <= 0 || mid == nil){
+                                free(mid);
+                                mid = nil;
+                                continue;
+                            }
+                            ncd = 0;
+                            for(j = 0; j < mn; j++){
+                                nm = mid[j].name;
+                                if((mid[j].mode & DMDIR) && strlen(nm) == 2 &&
+                                   PGHEX(nm[0]) && PGHEX(nm[1]) && ncd < 256)
+                                    cdList[ncd++] = nm;
+                            }
+                            for(a = 1; a < ncd; a++){
+                                tmp = cdList[a];
+                                b = a - 1;
+                                while(b >= 0 && strcmp(cdList[b], tmp) > 0){
+                                    cdList[b+1] = cdList[b];
+                                    b--;
+                                }
+                                cdList[b+1] = tmp;
+                            }
+                            j = 0;
+                            if(haveAfter && strcmp(abList[i], afterAb) == 0)
+                                while(j < ncd && strcmp(cdList[j], afterCd) < 0)
+                                    j++;
+                            for(; j < ncd && total < want; j++){
+                                snprint(p2, sizeof p2, "%s/%s", p1, cdList[j]);
+                                lfd = open(p2, OREAD);
+                                if(lfd < 0)
+                                    continue;
+                                ln = dirreadall(lfd, &leaf);
+                                close(lfd);
+                                if(ln <= 0 || leaf == nil){
+                                    free(leaf);
+                                    leaf = nil;
+                                    continue;
+                                }
+                                if(capmids < ln){
+                                    capmids = ln;
+                                    mids = realloc(mids, capmids * sizeof(char*));
+                                    if(mids == nil){
+                                        capmids = 0;
+                                        free(leaf);
+                                        leaf = nil;
+                                        continue;
+                                    }
+                                }
+                                nmids = 0;
+                                for(k = 0; k < ln; k++){
+                                    nm = leaf[k].name;
+                                    if(leaf[k].mode & DMDIR)
+                                        continue;
+                                    if(strlen(nm) != 36 || strcmp(nm + 32, ".enc") != 0)
+                                        continue;
+                                    if(!PGHEX32(nm))
+                                        continue;
+                                    mids[nmids++] = nm;
+                                }
+                                for(a = 1; a < nmids; a++){
+                                    tmp = mids[a];
+                                    b = a - 1;
+                                    while(b >= 0 && strcmp(mids[b], tmp) > 0){
+                                        mids[b+1] = mids[b];
+                                        b--;
+                                    }
+                                    mids[b+1] = tmp;
+                                }
+                                for(k = 0; k < nmids && total < want; k++){
+                                    if(haveAfter &&
+                                       strcmp(abList[i], afterAb) == 0 &&
+                                       strcmp(cdList[j], afterCd) == 0 &&
+                                       strncmp(mids[k], afterMid, 32) <= 0)
+                                        continue;
+                                    if(buf == nil){
+                                        buf = malloc((ulong)want * 33 + 1);
+                                        if(buf == nil)
+                                            break;
+                                    }
+                                    memmove(buf + total * 33, mids[k], 32);
+                                    buf[total * 33 + 32] = '\n';
+                                    total++;
+                                }
+                                free(leaf);
+                                leaf = nil;
+                            }
+                            free(mid);
+                            mid = nil;
+                        }
+                        if(buf != nil && total > 0){
+                            o9_string_release(out);
+                            out = o9_string_new(buf, (vlong)total * 33);
+                        }
+                    }
+                    free(top);
+                    top = nil;
+                }
+            }
+        }
+        if(mids != nil) free(mids);
+        if(buf != nil) free(buf);
+        if(u != nil) free(u);
+        if(af != nil) free(af);
+#undef PGHEX32
+#undef PGHEX
+    }
+    return out;
+}
+
 function MailDirUsageRaw(string path) int64 {
     int64 out;
     c {
@@ -2669,6 +2911,16 @@ class MailDisk {
         return t.await();
     }
 
+    method string pageIds(string userDir, string after, int64 want) {
+        Task<string> t = spawn MailPageIdsRaw(userDir, after, want);
+        return t.await();
+    }
+
+    method int64 parseDec(string value) {
+        Task<int64> t = spawn MailParseDecRaw(value);
+        return t.await();
+    }
+
     method bool hexId(string id) {
         Task<bool> t = spawn MailHexIdRaw(id);
         return t.await();
@@ -2841,6 +3093,9 @@ class MailView {
     private dictionary<string> sealKeys;
     private dictionary<string> dedupKeys;
     private dictionary<int64> dedupRebuilt;
+    private dictionary<string> pageAfter;
+    private dictionary<int64> pageOffset;
+    private dictionary<int64> pageLimit;
     private dictionary<string> outboxTo;
     private dictionary<string> outboxSubject;
     private dictionary<string> outboxBody;
@@ -2874,6 +3129,9 @@ class MailView {
         sealKeys = new dictionary<string>();
         dedupKeys = new dictionary<string>();
         dedupRebuilt = new dictionary<int64>();
+        pageAfter = new dictionary<string>();
+        pageOffset = new dictionary<int64>();
+        pageLimit = new dictionary<int64>();
         outboxTo = new dictionary<string>();
         outboxSubject = new dictionary<string>();
         outboxBody = new dictionary<string>();
@@ -3059,6 +3317,116 @@ class MailView {
         return result;
     }
 
+    private method string pageIdsFor(string principal, string after,
+                                     int64 offset, int64 limit) {
+        int64 want = limit + 1;
+        if(offset >= 0) {
+            string cursor = "-";
+            int64 left = offset;
+            while(left > 0) {
+                int64 chunk = left;
+                if(chunk > 1000) {
+                    chunk = 1000;
+                }
+                string batch = disk.pageIds(userDir(principal), cursor, chunk);
+                if(cmp(batch, "FLAT") == 0) {
+                    return "FLAT";
+                }
+                int64 got = len(batch) / 33;
+                if(got < chunk) {
+                    return "";
+                }
+                String bl = new String(batch);
+                cursor = bl.slice((got - 1) * 33, 32);
+                left = left - got;
+            }
+            return disk.pageIds(userDir(principal), cursor, want);
+        }
+        return disk.pageIds(userDir(principal), after, want);
+    }
+
+    // Only used when legacy flat .enc files still exist.
+    private method string pageFlatIds(string principal, string after,
+                                      int64 offset, int64 limit) {
+        string all = disk.ids(userDir(principal));
+        int64 total = len(all) / 33;
+        int64 start = 0;
+        String lines = new String(all);
+        if(offset >= 0) {
+            start = offset;
+        } else if(after != nil && len(after) == 32) {
+            while(start < total &&
+                  cmp(lines.slice(start * 33, 32), after) <= 0) {
+                start = start + 1;
+            }
+        }
+        int64 want = limit + 1;
+        int64 taken = 0;
+        string out = "";
+        while(start < total && taken < want) {
+            out = cat(out, lines.slice(start * 33, 33));
+            start = start + 1;
+            taken = taken + 1;
+        }
+        return out;
+    }
+
+    private method int64 pageClamp(int64 limit) {
+        if(limit < 1) {
+            return 1;
+        }
+        if(limit > 1000) {
+            return 1000;
+        }
+        return limit;
+    }
+
+    private method string pageTab(string id, string principal) {
+        if(!unlocked(id)) {
+            return nil;
+        }
+        string after = pageAfter.get(id);
+        int64 offset = pageOffset.get(id);
+        int64 limit = pageClamp(pageLimit.get(id));
+        string ids = pageIdsFor(principal, after, offset, limit);
+        if(cmp(ids, "FLAT") == 0) {
+            ids = pageFlatIds(principal, after, offset, limit);
+        }
+        int64 got = len(ids) / 33;
+        int64 rows = got;
+        if(rows > limit) {
+            rows = limit;
+        }
+        tabula t = new tabula("o9mail_index_v1", "kind");
+        String lines = new String(ids);
+        int64 i = 0;
+        while(i < rows) {
+            t.write(lines.slice(i * 33, 32), "kind", "message");
+            i = i + 1;
+        }
+        string result = t.serialize();
+        t.close();
+        return result;
+    }
+
+    private method string pageNext(string id, string principal) {
+        if(!unlocked(id)) {
+            return nil;
+        }
+        string after = pageAfter.get(id);
+        int64 offset = pageOffset.get(id);
+        int64 limit = pageClamp(pageLimit.get(id));
+        string ids = pageIdsFor(principal, after, offset, limit);
+        if(cmp(ids, "FLAT") == 0) {
+            ids = pageFlatIds(principal, after, offset, limit);
+        }
+        if(len(ids) / 33 <= limit) {
+            return "";
+        }
+        String lines = new String(ids);
+        return cat(lines.slice((limit - 1) * 33, 32), "\n");
+    }
+
     private method string account(string session, string principal) {
         if(!unlocked(session)) { return nil; }
         string path = cat(userDir(principal), "/account.enc");
@@ -3224,6 +3592,9 @@ class MailView {
         draftsSubject.set(id, "");
         draftsBody.set(id, "");
         lastSeen.set(id, 0);
+        pageAfter.set(id, "-");
+        pageOffset.set(id, 0);
+        pageLimit.set(id, 100);
         tree.text("principal", caller, false);
         tree.live("status", false);
         tree.live("quota", false);
@@ -3231,6 +3602,9 @@ class MailView {
         tree.live("lock", true);
         tree.dir("inbox");
         tree.live("inbox/index.tab", false);
+        tree.live("inbox/page.ctl", true);
+        tree.live("inbox/page.tab", false);
+        tree.live("inbox/page.next", false);
         tree.live("inbox/select", true);
         tree.live("inbox/message", false);
         tree.text("inbox/origin", "", false);
@@ -4125,6 +4499,12 @@ class MailView {
         if(cmp(path, "inbox/index.tab") == 0) {
             return index(id, principal);
         }
+        if(cmp(path, "inbox/page.tab") == 0) {
+            return pageTab(id, principal);
+        }
+        if(cmp(path, "inbox/page.next") == 0) {
+            return pageNext(id, principal);
+        }
         if(cmp(path, "account/current.tab") == 0) {
             return accountTab(id, principal);
         }
@@ -4190,6 +4570,41 @@ class MailView {
                 stagedSource.set(id, "");
             }
             return 0;
+        }
+        if(cmp(path, "inbox/page.ctl") == 0) {
+            if(offset != 0 || !unlocked(id)) { return -1; }
+            String input = new String(text);
+            string cmd = input.trim();
+            if(len(cmd) == 0) { return -1; }
+            String fields = new String(cmd);
+            string f0 = fields.field(" ", 0);
+            string f1 = fields.field(" ", 1);
+            string f2 = fields.field(" ", 2);
+            string f3 = fields.field(" ", 3);
+            if(cmp(f0, "after") == 0) {
+                if(len(f1) == 0 || len(f2) == 0 || len(f3) != 0) {
+                    return -1;
+                }
+                int64 lim = disk.parseDec(f2);
+                if(lim < 0) { return -1; }
+                string cursor = "-";
+                if(cmp(f1, "-") != 0) {
+                    if(!disk.hexId(f1)) { return -1; }
+                    cursor = f1;
+                }
+                pageAfter.set(id, cursor);
+                pageOffset.set(id, -1);
+                pageLimit.set(id, pageClamp(lim));
+            } else {
+                if(len(f1) == 0 || len(f2) != 0) { return -1; }
+                int64 off = disk.parseDec(f0);
+                int64 lim = disk.parseDec(f1);
+                if(off < 0 || lim < 0) { return -1; }
+                pageAfter.set(id, "");
+                pageOffset.set(id, off);
+                pageLimit.set(id, pageClamp(lim));
+            }
+            return len(text);
         }
         if(offset != 0 && cmp(path, "inbox/append") != 0) { return -1; }
         string principal = owners.get(id);
