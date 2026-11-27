@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""Mailbox scale test: 300 messages, paged listing, dedup, restart recovery.
+
+Boots a disposable 9front image.  Alice commits 290 messages with sources,
+receives five untouched O9SEAL3 messages through real smtpd/smtpout, then
+commits the last five with sources.  The test checks the full index, walks
+the keyset pages, confirms the smtpd files remain O9SEAL3, dedups message 1
+and 300, restarts after deleting dedup/ready, recovers an interrupted
+<mid>.enc.tmp/.done write, migrates a legacy flat file, and reads all 300.
+"""
+
+import importlib.util
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+PROJECT = Path(__file__).resolve().parents[1]
+O9 = Path(os.environ.get("O9_ROOT", PROJECT.parent / "o9c-build-latest")).resolve()
+HALATHA = Path(os.environ.get("HALATHA_ROOT", PROJECT.parent / "halatha")).resolve()
+BUILDER = HALATHA / "extras/9front/kernel/build-kernel.py"
+
+
+def main():
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: test_mailbox_cap_qemu.py /path/to/9front.img")
+    spec = importlib.util.spec_from_file_location("builder", BUILDER)
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+
+    with tempfile.TemporaryDirectory(prefix="o9mail-cap-") as temporary:
+        work = Path(temporary)
+        for name in ("mailfs", "enroll", "respond", "smtpd", "smtpout"):
+            with (work / f"{name}.c").open("w") as output:
+                subprocess.run([str(O9 / "o9c/o9c"), f"{name}.o9"],
+                               cwd=PROJECT, stdout=output, check=True)
+        disk = work / "test.img"
+        subprocess.run(["cp", "--sparse=always", sys.argv[1], disk], check=True)
+        fat = f"{disk}@@{builder.ninefat_offset(disk)}"
+        (work / "plan9.ini").write_text(
+            "bootfile=9pc64\n"
+            "bootargs=local!/dev/sdC0/fs\n"
+            "nobootprompt=local!/dev/sdC0/fs\n"
+            "console=0 b115200\n"
+            "user=glenda\n"
+        )
+        subprocess.run(["mcopy", "-o", "-i", fat, str(work / "plan9.ini"),
+                        "::plan9.ini"], check=True)
+        subprocess.run(["mmd", "-i", fat, "::o9mail"], check=True)
+        subprocess.run(["mmd", "-i", fat, "::o9mlib"], check=True)
+        runtime = ("mkfile", "o9.h", "o9_runtime.c", "o9_filetree.c",
+                   "o9_view.c", "o9_tab_discard.c", "o9_crypto.c",
+                   "monocypher.c", "monocypher.h", "o9_dispatch_amd64.s")
+        for name in ("mailfs.c", "enroll.c", "respond.c", "smtpd.c", "smtpout.c"):
+            subprocess.run(["mcopy", "-i", fat, str(work / name),
+                            f"::o9mail/{name}"], check=True)
+        for name in runtime:
+            subprocess.run(["mcopy", "-i", fat, str(O9 / name),
+                            f"::o9mail/{name}"], check=True)
+        for path in (O9 / "libtab").glob("*.[ch]"):
+            subprocess.run(["mcopy", "-i", fat, str(path),
+                            f"::o9mlib/{path.name}"], check=True)
+
+        qemu = ["qemu-system-x86_64", "-m", "1024", "-display", "none",
+                "-monitor", "none", "-serial", "stdio", "-no-reboot",
+                "-netdev", "user,id=n0", "-device", "e1000,netdev=n0",
+                "-drive", f"file={disk},format=raw,if=ide,index=0"]
+        if os.access("/dev/kvm", os.R_OK | os.W_OK):
+            qemu.insert(1, "-enable-kvm")
+        logpath = work / "serial.log"
+        with logpath.open("w") as log:
+            proc = subprocess.Popen(qemu, stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT)
+            console = builder.Console(proc, log)
+            serial = 0
+
+            def guest(command, timeout=180):
+                nonlocal serial
+                marker = f"CAP{serial:04d}"
+                serial += 1
+                data = (command + "; echo " + marker + "\n").encode()
+                # The emulated 16550 drops characters when a long line is
+                # written at once.  Feed it in small, paced chunks.
+                for off in range(0, len(data), 16):
+                    proc.stdin.write(data[off:off + 16])
+                    proc.stdin.flush()
+                    time.sleep(0.005)
+                if console.expect([marker + "\r\nterm% ", marker + "\nterm% "],
+                                  timeout) is None:
+                    raise RuntimeError(f"guest command timed out: {command}")
+
+            bulk = ("for(i in `{awk 'BEGIN{for(i=%d;i<=%d;i++)"
+                    "printf \"%%03d\\n\", i}'}) { "
+                    "echo 'Subject: cap-msg-'^$i >/tmp/mailmnt/0/view/inbox/append; "
+                    "echo 'cap-src-'^$i >/tmp/mailmnt/0/view/inbox/source; "
+                    "echo save >/tmp/mailmnt/0/view/inbox/commit }")
+            shard_files = ("/tmp/capstore/alice/[0-9a-f][0-9a-f]/"
+                           "[0-9a-f][0-9a-f]/*.enc")
+            smtp_commands = []
+            for i in range(291, 296):
+                smtp_commands.append(
+                    f"echo 'From: sender@cirno' >/tmp/cap-{i}.eml; "
+                    f"echo 'To: alice@cirno' >>/tmp/cap-{i}.eml; "
+                    f"echo 'Subject: cap-msg-{i}' >>/tmp/cap-{i}.eml; "
+                    f"echo '' >>/tmp/cap-{i}.eml; "
+                    f"echo 'smtp body {i}' >>/tmp/cap-{i}.eml")
+                smtp_commands.append(
+                    f"/tmp/mail-smtpout smtpout -s 10.0.2.15 -p 2559 -d cirno "
+                    f"sender@cirno alice@cirno /tmp/cap-{i}.eml")
+
+            try:
+                boot = console.expect(["term% ", "user[glenda]: ", "user% "], 180)
+                if boot is None:
+                    raise RuntimeError("9front prompt unavailable")
+                if boot != "term% ":
+                    console.send("glenda")
+                    after = console.expect(["term% ", "Password: ", "password: "], 30)
+                    if after is None:
+                        raise RuntimeError("login did not reach a shell")
+                    if after != "term% ":
+                        console.send("")
+                        if console.expect(["term% "], 30) is None:
+                            raise RuntimeError("login did not reach a shell")
+
+                commands = [
+                    "9fs 9fat", "ramfs", "mkdir /tmp/o9mail",
+                    "mkdir /tmp/o9mail/libtab",
+                    "cp /n/9fat/o9mail/* /tmp/o9mail",
+                    "cp /n/9fat/o9mlib/* /tmp/o9mail/libtab",
+                    "cd /tmp/o9mail; mk libo9.a",
+                    "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/mailfs.6 /tmp/o9mail/mailfs.c",
+                    "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/enroll.6 /tmp/o9mail/enroll.c",
+                    "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/respond.6 /tmp/o9mail/respond.c",
+                    "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/smtpd.6 /tmp/o9mail/smtpd.c",
+                    "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/smtpout.6 /tmp/o9mail/smtpout.c",
+                    "6l -o /tmp/mailfs /tmp/o9mail/mailfs.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
+                    "6l -o /tmp/mail-enroll /tmp/o9mail/enroll.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
+                    "6l -o /tmp/mail-respond /tmp/o9mail/respond.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
+                    "6l -o /tmp/mail-smtpd /tmp/o9mail/smtpd.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
+                    "6l -o /tmp/mail-smtpout /tmp/o9mail/smtpout.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
+                    "mkdir /tmp/capstore", "chmod 700 /tmp/capstore",
+                    "auth/rsagen -b 2048 -t 'service=appuser app=o9mail appuser=alice hash=sha256' >/tmp/cap-alice.key",
+                    "cat /tmp/cap-alice.key >/mnt/factotum/ctl",
+                    "n=`{awk '{for(i=1;i<=NF;i++)if($i~/^n=/){sub(/^n=/,\"\",$i);print $i}}' /tmp/cap-alice.key}",
+                    "e=`{awk '{for(i=1;i<=NF;i++)if($i~/^ek=/){sub(/^ek=/,\"\",$i);print $i}}' /tmp/cap-alice.key}",
+                    "/tmp/mail-enroll enroll /tmp/keys-alice.tab alice $n $e",
+                    "/tmp/mailfs mailcap /tmp/capstore /tmp/keys-alice.tab </dev/null >/tmp/capfs.log >[2=1] & echo $apid >/tmp/capfs.pid",
+                    "sleep 2", "chmod 666 /srv/mailcap",
+                    "mkdir /tmp/mailmnt", "mount /srv/mailcap /tmp/mailmnt",
+                    "cat /tmp/mailmnt/clone",
+                    "echo auth alice >/tmp/mailmnt/0/ctl",
+                    "/tmp/mail-respond respond alice $n $e /tmp/mailmnt/0/challenge.tab /tmp/cap-resp.tab",
+                    "cat /tmp/cap-resp.tab >/tmp/mailmnt/0/response.tab",
+                    "cat /tmp/mailmnt/0/status.tab",
+                    "cat /tmp/mailmnt/0/view/principal",
+                    "echo correct-passphrase-123 >/tmp/mailmnt/0/view/unlock",
+                    "cat /tmp/mailmnt/0/view/status",
+                    bulk % (1, 290),
+                    "echo CAP-BULK-290",
+                    "cat /tmp/mailmnt/0/view/inbox/index.tab >/tmp/cap-index-290.tab",
+                    "echo cap-count-290 `{grep -c '^id=' /tmp/cap-index-290.tab}",
+                    "ip/ipconfig ether /net/ether0 10.0.2.15 255.255.255.0 10.0.2.2",
+                    "/tmp/mail-smtpd smtpd tcp!*!2559 cirno /tmp/keys-alice.tab /tmp/capstore /tmp/capstore/spool >/tmp/cap-smtpd.log >[2=1] &",
+                    "sleep 3",
+                    *smtp_commands,
+                    "sleep 2",
+                    "for(d in /net/tcp/[0-9]*) { if(test -e $d/local) { "
+                    "st=`{cat $d/status}; if(~ $st(1) Listen) { "
+                    "l=`{cat $d/local}; if(~ $l *!2559) { echo hangup >$d/ctl } } } }",
+                    "cat /tmp/cap-smtpd.log",
+                    "ls /tmp/capstore/spool >[2=1]",
+                    "cat /tmp/mailmnt/0/view/inbox/index.tab >/tmp/cap-index-295.tab",
+                    "echo cap-count-295 `{grep -c '^id=' /tmp/cap-index-295.tab}",
+                    bulk % (296, 300),
+                    "echo CAP-BULK-300",
+                    "cat /tmp/mailmnt/0/view/inbox/index.tab >/tmp/cap-index-300.tab",
+                    "echo cap-count-300 `{grep -c '^id=' /tmp/cap-index-300.tab}",
+                    "echo cap-unique-300 `{awk '/^id=/{sub(/^id=/,\"\");print}' /tmp/cap-index-300.tab | sort -u | wc -l}",
+                    "echo cap-seal3 `{grep -l '^O9SEAL3' " + shard_files + " | wc -l}",
+                    "awk '/^id=/{sub(/^id=/,\"\");print}' /tmp/cap-index-300.tab | sort > /tmp/cap-index-ids",
+                ]
+                for command in commands:
+                    guest(command, 900 if "for(i in `{awk 'BEGIN{for(i=" in command
+                           or "cap-index-300.tab}) {" in command else
+                           300 if "mk libo9" in command else
+                           300 if "mail-smtpd" in command else 180)
+
+                # Keyset page walk, limit 37 (nine pages for 300 rows).
+                def page_walk(prefix, limit, expect_pages):
+                    guest("rm -f /tmp/" + prefix + "-mids")
+                    next_mid = "-"
+                    pages = 0
+                    for _ in range(expect_pages + 3):
+                        guest("echo 'after " + next_mid + " " + str(limit) +
+                              "' >/tmp/mailmnt/0/view/inbox/page.ctl")
+                        guest("cat /tmp/mailmnt/0/view/inbox/page.tab | "
+                              "awk '/^id=/{sub(/^id=/,\"\");print}' >>/tmp/" +
+                              prefix + "-mids")
+                        guest("cat /tmp/mailmnt/0/view/inbox/page.next")
+                        text = logpath.read_text(errors="replace")
+                        found = re.findall(
+                            r"term% cat [^\n]*inbox/page\.next[^\n]*CAP\d+\r?\n"
+                            r"(.*?)CAP\d+\r?\n", text, re.S)
+                        if not found:
+                            raise AssertionError("page.next output missing")
+                        next_mid = found[-1].strip()
+                        pages += 1
+                        if next_mid == "":
+                            break
+                    if next_mid != "":
+                        raise AssertionError(
+                            f"{prefix} did not reach the end after {pages} pages")
+                    guest("echo " + prefix + "-count `{wc -l < /tmp/" +
+                          prefix + "-mids}")
+                    guest("echo " + prefix + "-unique `{sort -u /tmp/" +
+                          prefix + "-mids | wc -l}")
+                    guest("sort /tmp/" + prefix + "-mids > /tmp/" + prefix + "-sorted")
+                    guest("cmp /tmp/" + prefix + "-sorted /tmp/cap-index-ids"
+                          " && echo " + prefix.upper() + "-OK")
+
+                page_walk("cap-page", 37, 9)
+
+                for command in (
+                    "echo '137 5' >/tmp/mailmnt/0/view/inbox/page.ctl",
+                    "cat /tmp/mailmnt/0/view/inbox/page.tab | "
+                    "awk '/^id=/{sub(/^id=/,\"\");print}' >/tmp/cap-offset-ids",
+                    "awk 'NR>=138 && NR<=142' /tmp/cap-index-ids >/tmp/cap-want-offset",
+                    "cmp /tmp/cap-offset-ids /tmp/cap-want-offset && echo CAP-OFFSET-OK",
+                    "echo 'after - 0' >/tmp/mailmnt/0/view/inbox/page.ctl",
+                    "echo cap-clamp-one `{grep -c '^id=' /tmp/mailmnt/0/view/inbox/page.tab}",
+                    "echo 'after bogus 10' >/tmp/mailmnt/0/view/inbox/page.ctl",
+                    "echo CAP-BAD-DONE",
+                    "echo 'Subject: cap-dup-1' >/tmp/mailmnt/0/view/inbox/append",
+                    "echo 'cap-src-001' >/tmp/mailmnt/0/view/inbox/source",
+                    "echo save >/tmp/mailmnt/0/view/inbox/commit",
+                    "cat /tmp/mailmnt/0/view/inbox/last",
+                    "cat /tmp/capfs.log",
+                    "cat /tmp/mailmnt/0/view/inbox/index.tab >/tmp/cap-index-dedup1.tab",
+                    "echo cap-count-dedup1 `{grep -c '^id=' /tmp/cap-index-dedup1.tab}",
+                    "unmount /tmp/mailmnt >[2=1]",
+                    "kill `{cat /tmp/capfs.pid}",
+                    "sleep 2",
+                    "unmount /tmp/mailmnt >[2=1]",
+                    "rm -f /srv/mailcap",
+                    "recid=`{awk '/^id=/{sub(/^id=/,\"\");print;exit}' /tmp/cap-index-300.tab}",
+                    "flatid=`{awk '/^id=/{sub(/^id=/,\"\");print}' /tmp/cap-index-300.tab | sed -n '2p'}",
+                    "rab=`{echo $recid | awk '{print substr($0,1,2)}'}",
+                    "rcd=`{echo $recid | awk '{print substr($0,3,2)}'}",
+                    "rec=/tmp/capstore/alice/$rab/$rcd/$recid.enc",
+                    "fab=`{echo $flatid | awk '{print substr($0,1,2)}'}",
+                    "fcd=`{echo $flatid | awk '{print substr($0,3,2)}'}",
+                    "frec=/tmp/capstore/alice/$fab/$fcd/$flatid.enc",
+                    "flat=/tmp/capstore/alice/$flatid.enc",
+                    "echo cap-interrupted $rec",
+                    "mv $rec $rec.tmp",
+                    "cat /dev/null > $rec.done",
+                    "test ! -e $rec && echo SIMULATED-MISSING",
+                    "echo cap-flat $frec",
+                    "mv $frec $flat",
+                    "test ! -e $frec && echo FLAT-SIMULATED",
+                    "rm -f /tmp/capstore/alice/dedup/ready",
+                    "cat /tmp/capfs.log",
+                    "/tmp/mailfs mailcap /tmp/capstore /tmp/keys-alice.tab </dev/null >/tmp/capfs2.log >[2=1] & echo $apid >/tmp/capfs2.pid",
+                    "sleep 2",
+                    "chmod 666 /srv/mailcap",
+                    "mount /srv/mailcap /tmp/mailmnt",
+                    "cat /tmp/mailmnt/clone",
+                    "echo auth alice >/tmp/mailmnt/0/ctl",
+                    "/tmp/mail-respond respond alice $n $e /tmp/mailmnt/0/challenge.tab /tmp/cap-resp2.tab",
+                    "cat /tmp/cap-resp2.tab >/tmp/mailmnt/0/response.tab",
+                    "cat /tmp/mailmnt/0/status.tab",
+                    "cat /tmp/mailmnt/0/view/principal",
+                    "echo correct-passphrase-123 >/tmp/mailmnt/0/view/unlock",
+                    "cat /tmp/mailmnt/0/view/status",
+                    "test -e $rec && echo RECOVERED",
+                    "test ! -e $flat && test -e $frec && echo FLAT-MIGRATED",
+                    "cat /tmp/capfs2.log",
+                    "cat /tmp/mailmnt/0/view/inbox/index.tab >/tmp/cap-index-restart.tab",
+                    "echo cap-count-restart `{grep -c '^id=' /tmp/cap-index-restart.tab}",
+                    "echo cap-unique-restart `{awk '/^id=/{sub(/^id=/,\"\");print}' /tmp/cap-index-restart.tab | sort -u | wc -l}",
+                    "echo cap-seal3-restart `{grep -l '^O9SEAL3' " + shard_files + " | wc -l}",
+                ):
+                    guest(command, 900 if "view/unlock" in command else
+                          300 if "cap-index-restart.tab" in command else 180)
+
+                page_walk("cap-page-restart", 100, 3)
+
+                for command in (
+                    "echo 'Subject: cap-dup-300' >/tmp/mailmnt/0/view/inbox/append",
+                    "echo 'cap-src-300' >/tmp/mailmnt/0/view/inbox/source",
+                    "echo save >/tmp/mailmnt/0/view/inbox/commit",
+                    "cat /tmp/mailmnt/0/view/inbox/last",
+                    "cat /tmp/capfs2.log",
+                    "cat /tmp/mailmnt/0/view/inbox/index.tab >/tmp/cap-index-dedup300.tab",
+                    "echo cap-count-dedup300 `{grep -c '^id=' /tmp/cap-index-dedup300.tab}",
+                    "pid=`{cat /tmp/capfs2.pid}; ps | grep '[m]ailfs'",
+                    "rm -f /tmp/cap-read2",
+                    "pid=`{cat /tmp/capfs2.pid}; echo cap-mem 0 `{awk '{print $10}' /proc/$pid/status} >[1=2]",
+                    "pid=`{cat /tmp/capfs2.pid}; n=0; for(id in `{awk '/^id=/{sub(/^id=/,\"\");print}' /tmp/cap-index-restart.tab}) { "
+                    "echo $id >/tmp/mailmnt/0/view/inbox/select; "
+                    "cat /tmp/mailmnt/0/view/inbox/message >>/tmp/cap-read2; "
+                    "n=`{awk 'BEGIN{print '$n'+1}'}; "
+                    "if(~ `{awk 'BEGIN{print '$n'%25}'} 0) echo cap-mem $n `{awk '{print $10}' /proc/$pid/status} >[1=2] }",
+                    "grep '^Subject: cap-msg-' /tmp/cap-read2 | "
+                    "awk '{ c=sprintf(\"%c\",13); if(substr($0,length($0),1)==c) "
+                    "print substr($0,1,length($0)-1); else print }' | sort >/tmp/cap-got2",
+                    "awk 'BEGIN{for(i=1;i<=300;i++)printf \"Subject: cap-msg-%03d\\n\", i}' >/tmp/cap-want",
+                    "cmp /tmp/cap-got2 /tmp/cap-want && echo CAP-RESTART-OK",
+                    "echo cap-seal3-after-read `{grep -l '^O9SEAL3' " + shard_files + " | wc -l}",
+                ):
+                    guest(command, 900 if "cap-index-restart.tab}) {" in command else 180)
+
+                log.flush()
+                transcript = logpath.read_text(errors="replace")
+
+                def has_line(text):
+                    return re.search(r"(?m)^" + re.escape(text) + r"\r?$",
+                                     transcript) is not None
+
+                if "state=verified" not in transcript:
+                    raise AssertionError("Alice's AppUser session was not verified")
+                if "principal=alice" not in transcript:
+                    raise AssertionError("Alice's view principal was not alice")
+                if not has_line("unlocked"):
+                    raise AssertionError("Alice's vault did not unlock")
+                if not has_line("CAP-BULK-290"):
+                    raise AssertionError("bulk append through 290 did not finish")
+                if not has_line("cap-count-290 290"):
+                    raise AssertionError("mailfs did not store 290 committed messages")
+                if transcript.count("delivered=1 spooled=0") < 5:
+                    raise AssertionError("smtpd did not deliver all five vault messages")
+                if not has_line("cap-count-295 295"):
+                    raise AssertionError("smtpd delivery did not bring the count to 295")
+                if not has_line("cap-count-300 300"):
+                    raise AssertionError("the last commits did not reach 300 messages")
+                if not has_line("cap-unique-300 300"):
+                    raise AssertionError("the 300-message index was not unique")
+                if not has_line("cap-seal3 5"):
+                    raise AssertionError("smtpd files were not untouched O9SEAL3")
+                if not has_line("CAP-PAGE-OK"):
+                    raise AssertionError("keyset page walk did not match index.tab")
+                if not has_line("cap-page-count 300") or not has_line("cap-page-unique 300"):
+                    raise AssertionError("keyset page walk did not collect 300 unique mids")
+                if not has_line("CAP-OFFSET-OK"):
+                    raise AssertionError("numeric offset page did not match index.tab")
+                if not has_line("cap-clamp-one 1"):
+                    raise AssertionError("limit was not clamped to one row")
+                if "write failed" not in transcript or not has_line("CAP-BAD-DONE"):
+                    raise AssertionError("bad page.ctl input was not rejected")
+                if len(re.findall(r"(?m)^duplicate [0-9a-f]{32}",
+                                  transcript)) < 2:
+                    raise AssertionError("dedup did not report both duplicates")
+                hits = set(re.findall(
+                    r"dedup hit mid=([0-9a-f]{32}) opens=0 unseals=0",
+                    transcript))
+                if len(hits) < 2:
+                    raise AssertionError(
+                        f"dedup zero-unseal hits for distinct mids missing: {sorted(hits)}")
+                if not has_line("cap-count-dedup1 300"):
+                    raise AssertionError("duplicate 1 changed the message count")
+                if not has_line("SIMULATED-MISSING"):
+                    raise AssertionError("the interrupted write was not simulated")
+                if not has_line("FLAT-SIMULATED"):
+                    raise AssertionError("the flat migration was not simulated")
+                if not has_line("RECOVERED"):
+                    raise AssertionError("the interrupted .tmp/.done was not recovered")
+                if not has_line("FLAT-MIGRATED"):
+                    raise AssertionError("the flat file was not migrated to its shard")
+                if not has_line("cap-count-restart 300"):
+                    raise AssertionError("restart did not list all 300 messages")
+                if not has_line("cap-unique-restart 300"):
+                    raise AssertionError("restart index was not unique")
+                if not has_line("cap-seal3-restart 5"):
+                    raise AssertionError("rebuild rewrote untouched O9SEAL3 files")
+                if "dedup rebuild messages=300 tagged=300 indexed=300 skipped=0 opens=300 unseals=300 ready=1" not in transcript:
+                    raise AssertionError("dedup rebuild counts are wrong")
+                if not has_line("CAP-PAGE-RESTART-OK"):
+                    raise AssertionError("paged listing failed after restart")
+                if not has_line("cap-page-restart-count 300") or not has_line("cap-page-restart-unique 300"):
+                    raise AssertionError("restart page walk did not collect 300 unique mids")
+                if not has_line("cap-count-dedup300 300"):
+                    raise AssertionError("duplicate 300 changed the message count")
+                if not has_line("CAP-RESTART-OK"):
+                    raise AssertionError("not every message matched cap-msg-001..300")
+                if not has_line("cap-seal3-after-read 0"):
+                    raise AssertionError("reading did not convert all smtpd files")
+                mem = {int(n): int(kb) for n, kb in re.findall(
+                    r"(?m)^cap-mem (\d+) (\d+)\r?$", transcript)}
+                want_mem = list(range(0, 301, 25))
+                if any(n not in mem for n in want_mem):
+                    raise AssertionError(f"missing cap-mem samples: {sorted(set(want_mem) - set(mem))}")
+                lo = min(mem[n] for n in want_mem)
+                hi = max(mem[n] for n in want_mem)
+                if hi - lo > 4096:
+                    raise AssertionError(
+                        f"mailfs memory did not stay flat across 300 reads: "
+                        f"min={lo}KB max={hi}KB delta={hi-lo}KB")
+
+                for line in transcript.splitlines():
+                    if line.startswith("term% "):
+                        continue
+                    if (line.startswith("CAP-") or line.startswith("cap-") or
+                            line.startswith("RECOVERED") or
+                            line.startswith("SIMULATED-") or
+                            line.startswith("FLAT-") or
+                            line.startswith("duplicate ") or
+                            line.startswith("mailfs:") or
+                            line.startswith("dedup hit") or
+                            "delivered=1 spooled=0" in line or
+                            line.strip().startswith("state=") or
+                            line.strip().startswith("principal=") or line == "unlocked"):
+                        print(line)
+                print("O9MAIL MAILBOX CAP PASS: 300 messages, paged listing, dedup, restart recovery")
+            except Exception:
+                log.flush()
+                print(logpath.read_text(errors="replace")[-26000:])
+                raise
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+
+if __name__ == "__main__":
+    main()

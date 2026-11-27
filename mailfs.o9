@@ -381,6 +381,179 @@ function MailBinToHexRaw(string bin) string {
     return out;
 }
 
+// Stateless string/path helpers.  These replace the per-call String actors
+// (which create a persistent 64 KB thread) in the hot mailbox paths.
+function MailSliceRaw(string s, int64 start, int64 count) string {
+    string out;
+    c {
+        out = o9_string_slice(s, start, count);
+        if(out == nil)
+            out = o9_string_from_c("");
+    }
+    return out;
+}
+
+function MailTrimRaw(string s) string {
+    string out;
+    c {
+        out = o9_string_trim(s);
+        if(out == nil)
+            out = o9_string_from_c("");
+    }
+    return out;
+}
+
+// Same split/field semantics as stdlib StringFieldRaw.
+function MailFieldRaw(string s, string sep, int64 index) string {
+    string out;
+    c {
+        char *sp = o9_string_data(s);
+        char *dp = o9_string_data(sep);
+        vlong sn = o9_string_len(s);
+        vlong dn = o9_string_len(sep);
+        vlong i, start, field;
+
+        out = nil;
+        if(index >= 0){
+            if(dn == 0){
+                if(index == 0)
+                    out = o9_string_new(sp, sn);
+            } else {
+                start = 0;
+                field = 0;
+                for(i = 0; i <= sn - dn; ){
+                    if(memcmp(sp + i, dp, dn) == 0){
+                        if(field == index){
+                            out = o9_string_new(sp + start, i - start);
+                            break;
+                        }
+                        field++;
+                        i += dn;
+                        start = i;
+                    } else
+                        i++;
+                }
+                if(out == nil && field == index)
+                    out = o9_string_new(sp + start, sn - start);
+            }
+        }
+        if(out == nil)
+            out = o9_string_new("", 0);
+    }
+    return out;
+}
+
+function MailBaseNameRaw(string path) string {
+    string out;
+    c {
+        char *p = o9_string_data(path);
+        vlong n = o9_string_len(path);
+        vlong i;
+
+        out = nil;
+        for(i = n; i > 0; i--)
+            if(p[i-1] == '/'){
+                out = o9_string_new(p + i, n - i);
+                break;
+            }
+        if(out == nil)
+            out = o9_string_new(p, n);
+    }
+    return out;
+}
+
+function MailStartsWithRaw(string s, string prefix) bool {
+    bool ok;
+    c {
+        vlong sn = o9_string_len(s);
+        vlong pn = o9_string_len(prefix);
+
+        ok = sn >= pn && memcmp(o9_string_data(s), o9_string_data(prefix), pn) == 0;
+    }
+    return ok;
+}
+
+// 0 unknown, 1 O9SEAL2, 2 O9SEAL3, 3 O9VAULT2, 4 O9VAULT3, 5 O9SEAL1.
+function MailEnvelopeKindRaw(string head) int64 {
+    int64 kind;
+    c {
+        char *p = o9_string_data(head);
+        vlong n = o9_string_len(head);
+
+        kind = 0;
+        if(n >= 8 && memcmp(p, "O9SEAL2\n", 8) == 0)
+            kind = 1;
+        else if(n >= 8 && memcmp(p, "O9SEAL3\n", 8) == 0)
+            kind = 2;
+        else if(n >= 9 && memcmp(p, "O9VAULT2\n", 9) == 0)
+            kind = 3;
+        else if(n >= 9 && memcmp(p, "O9VAULT3\n", 9) == 0)
+            kind = 4;
+        else if(n >= 8 && memcmp(p, "O9SEAL1\n", 8) == 0)
+            kind = 5;
+    }
+    return kind;
+}
+
+function MailShardPathRaw(string userDir, string mid) string {
+    string out;
+    c {
+        char *u = o9_string_cstr(userDir);
+        char *m = o9_string_cstr(mid);
+        char p[1400];
+
+        out = o9_string_from_c("");
+        if(u != nil && m != nil && strlen(m) >= 4){
+            snprint(p, sizeof p, "%s/%.2s/%.2s/%s.enc", u, m, m + 2, m);
+            o9_string_release(out);
+            out = o9_string_from_c(p);
+        }
+        if(u != nil) free(u);
+        if(m != nil) free(m);
+    }
+    return out;
+}
+
+function MailDedupBucketPathRaw(string userDir, string bucket) string {
+    string out;
+    c {
+        char *u = o9_string_cstr(userDir);
+        char *b = o9_string_cstr(bucket);
+        char p[1400];
+
+        out = o9_string_from_c("");
+        if(u != nil && b != nil && strlen(b) >= 4){
+            snprint(p, sizeof p, "%s/dedup/%c%c/%c%c.idx",
+                u, b[0], b[1], b[2], b[3]);
+            o9_string_release(out);
+            out = o9_string_from_c(p);
+        }
+        if(u != nil) free(u);
+        if(b != nil) free(b);
+    }
+    return out;
+}
+
+function MailListHasRaw(string list, string id) bool {
+    bool found;
+    c {
+        char *lp = o9_string_data(list);
+        char *ip = o9_string_data(id);
+        vlong ln = o9_string_len(list);
+        vlong in = o9_string_len(id);
+        vlong i;
+
+        found = 0;
+        if(in == 32)
+            for(i = 0; i + 33 <= ln; i += 33)
+                if(lp[i + 32] == '\n' && memcmp(lp + i, ip, 32) == 0){
+                    found = 1;
+                    break;
+                }
+    }
+    return found;
+}
+
 function MailFileSkipRaw(int64 fd, int64 n) int64 {
     int64 ok;
     c {
@@ -400,7 +573,7 @@ function MailChunkSkipRaw(int64 fd, int64 n, int64 binary) int64 {
         skip = n + 1;
     }
     t = spawn MailFileSkipRaw(fd, skip);
-    return t.await();
+    return t.take();
 }
 
 function MailReadChunkEncodedRaw(int64 fd, int64 n, int64 binary) string {
@@ -410,14 +583,14 @@ function MailReadChunkEncodedRaw(int64 fd, int64 n, int64 binary) string {
     hex = nil;
     if(binary != 0) {
         Task<string> b = spawn MailFileReadNBytesRaw(fd, n);
-        string bytes = b.await();
+        string bytes = b.take();
         if(bytes != nil && len(bytes) == n) {
             Task<string> hx = spawn MailBinToHexRaw(bytes);
-            hex = hx.await();
+            hex = hx.take();
         }
     } else {
         h = spawn MailFileReadNHexRaw(fd, n);
-        hex = h.await();
+        hex = h.take();
     }
     return hex;
 }
@@ -593,34 +766,34 @@ function MailNowRaw() int64 {
 
 function MailSeal2KeyRaw(string path) string {
     Task<int64> openTask = spawn MailFileOpenRaw(path, 0);
-    int64 fd = openTask.await();
+    int64 fd = openTask.take();
     if(fd < 0) {
         return nil;
     }
     Task<string> magicTask = spawn MailFileReadLineRaw(fd, 16);
-    string magic = magicTask.await();
+    string magic = magicTask.take();
     if(magic == nil || (cmp(magic, "O9SEAL2") != 0 && cmp(magic, "O9SEAL3") != 0)) {
         Task<int64> c0 = spawn MailFileCloseRaw(fd);
-        c0.await();
+        c0.take();
         return nil;
     }
     Task<string> totalTask = spawn MailFileReadLineRaw(fd, 32);
-    totalTask.await();
+    totalTask.take();
     Task<string> keyTask = spawn MailFileReadLineRaw(fd, 2048);
-    string key = keyTask.await();
+    string key = keyTask.take();
     Task<int64> closeTask = spawn MailFileCloseRaw(fd);
-    closeTask.await();
+    closeTask.take();
     return key;
 }
 
 function MailSeal2RangeRaw(string key, string path, int64 offset, int64 count) string {
     Task<int64> openTask = spawn MailFileOpenRaw(path, 0);
-    int64 fd = openTask.await();
+    int64 fd = openTask.take();
     if(fd < 0) {
         return nil;
     }
     Task<string> magicTask = spawn MailFileReadLineRaw(fd, 16);
-    string magic = magicTask.await();
+    string magic = magicTask.take();
     bool binary = false;
     int64 binFlag = 0;
     if(magic != nil && cmp(magic, "O9SEAL3") == 0) {
@@ -628,48 +801,47 @@ function MailSeal2RangeRaw(string key, string path, int64 offset, int64 count) s
         binFlag = 1;
     } else if(magic == nil || cmp(magic, "O9SEAL2") != 0) {
         Task<int64> c0 = spawn MailFileCloseRaw(fd);
-        c0.await();
+        c0.take();
         return nil;
     }
     Task<string> totalTask = spawn MailFileReadLineRaw(fd, 32);
-    string totalStr = totalTask.await();
+    string totalStr = totalTask.take();
     Task<int64> totalAtoi = spawn MailAtoiRaw(totalStr);
-    int64 total = totalAtoi.await();
+    int64 total = totalAtoi.take();
     Task<string> sealedTask = spawn MailFileReadLineRaw(fd, 2048);
-    sealedTask.await();
+    sealedTask.take();
 
     Task<string> lineTask = spawn MailFileReadLineRaw(fd, 64);
-    string line = lineTask.await();
+    string line = lineTask.take();
     if(line == nil) {
         Task<int64> c1 = spawn MailFileCloseRaw(fd);
-        c1.await();
+        c1.take();
         return "";
     }
-    String lf = new String(line);
-    string n0s = lf.field(" ", 0);
-    string h0s = lf.field(" ", 1);
+    string n0s = spawn MailFieldRaw(line, " ", 0).take();
+    string h0s = spawn MailFieldRaw(line, " ", 1).take();
     Task<int64> n0t = spawn MailAtoiRaw(n0s);
     int64 n0;
-    n0 = n0t.await();
+    n0 = n0t.take();
     Task<int64> h0t = spawn MailAtoiRaw(h0s);
     int64 h0;
-    h0 = h0t.await();
+    h0 = h0t.take();
     Task<string> hx0 = spawn MailReadChunkEncodedRaw(fd, h0, binFlag);
-    string hex0 = hx0.await();
+    string hex0 = hx0.take();
     string first = decrypt(key, hex0);
     if(first == nil || len(first) < 10) {
         Task<int64> c2 = spawn MailFileCloseRaw(fd);
-        c2.await();
+        c2.take();
         return "";
     }
     Task<int64> b0t = spawn MailByteAtRaw(first, 8);
     Task<int64> b1t = spawn MailByteAtRaw(first, 9);
-    int64 ns = (b0t.await() * 256) + b1t.await();
+    int64 ns = (b0t.take() * 256) + b1t.take();
     int64 rawStart = 10 + ns;
     int64 wantStart = rawStart + offset;
     if(wantStart >= total) {
         Task<int64> c3 = spawn MailFileCloseRaw(fd);
-        c3.await();
+        c3.take();
         return "";
     }
     int64 wantEnd = wantStart + count;
@@ -688,27 +860,26 @@ function MailSeal2RangeRaw(string key, string path, int64 offset, int64 count) s
             n = n0;
         } else {
             Task<string> l2Task = spawn MailFileReadLineRaw(fd, 64);
-            string l2 = l2Task.await();
+            string l2 = l2Task.take();
             if(l2 == nil) {
                 done = true;
             } else {
-                String f2 = new String(l2);
-                string n2s = f2.field(" ", 0);
-                string h2s = f2.field(" ", 1);
+                string n2s = spawn MailFieldRaw(l2, " ", 0).take();
+                string h2s = spawn MailFieldRaw(l2, " ", 1).take();
                 Task<int64> n2t = spawn MailAtoiRaw(n2s);
-                n = n2t.await();
+                n = n2t.take();
                 Task<int64> h2t = spawn MailAtoiRaw(h2s);
-                int64 h = h2t.await();
+                int64 h = h2t.take();
                 if(n <= 0 || h <= 0) {
                     done = true;
                 } else if(plainOff + n <= wantStart) {
                     Task<int64> skipTask = spawn MailChunkSkipRaw(fd, h, binFlag);
-                    if(skipTask.await() < 0) {
+                    if(skipTask.take() < 0) {
                         done = true;
                     }
                 } else {
                     Task<string> hxTask = spawn MailReadChunkEncodedRaw(fd, h, binFlag);
-                    string hex = hxTask.await();
+                    string hex = hxTask.take();
                     part = decrypt(key, hex);
                     if(part == nil) {
                         done = true;
@@ -728,8 +899,7 @@ function MailSeal2RangeRaw(string key, string path, int64 offset, int64 count) s
                     e = wantEnd - plainOff;
                 }
                 if(e > s) {
-                    String ps = new String(part);
-                    out = cat(out, ps.slice(s, e - s));
+                    out = cat(out, spawn MailSliceRaw(part, s, e - s).take());
                 }
             }
             plainOff = chunkEnd;
@@ -740,7 +910,7 @@ function MailSeal2RangeRaw(string key, string path, int64 offset, int64 count) s
         chunkIndex = chunkIndex + 1;
     }
     Task<int64> closeTask = spawn MailFileCloseRaw(fd);
-    closeTask.await();
+    closeTask.take();
     return out;
 }
 
@@ -748,35 +918,35 @@ function MailSeal2RangeRaw(string key, string path, int64 offset, int64 count) s
 // length-prefixed chunk at a time into a preallocated plaintext buffer.
 function MailUnsealFileRaw(string user, string path) string {
     Task<int64> openTask = spawn MailFileOpenRaw(path, 0);
-    int64 fd = openTask.await();
+    int64 fd = openTask.take();
     if(fd < 0) {
         return nil;
     }
     Task<string> magicTask = spawn MailFileReadLineRaw(fd, 16);
-    string magic = magicTask.await();
+    string magic = magicTask.take();
     bool binary = false;
     if(magic != nil && cmp(magic, "O9SEAL3") == 0) {
         binary = true;
     } else if(magic == nil || cmp(magic, "O9SEAL2") != 0) {
         Task<int64> c0 = spawn MailFileCloseRaw(fd);
-        c0.await();
+        c0.take();
         return nil;
     }
     Task<string> totalTask = spawn MailFileReadLineRaw(fd, 32);
-    string totalStr = totalTask.await();
+    string totalStr = totalTask.take();
     Task<int64> totalAtoi = spawn MailAtoiRaw(totalStr);
-    int64 total = totalAtoi.await();
+    int64 total = totalAtoi.take();
     Task<string> keyTask = spawn MailFileReadLineRaw(fd, 2048);
-    string sealedKey = keyTask.await();
+    string sealedKey = keyTask.take();
     Task<string> kTask = spawn MailRsaUnsealKeyRaw(user, sealedKey);
-    string k = kTask.await();
+    string k = kTask.take();
     if(k == nil || len(k) == 0) {
         Task<int64> c1 = spawn MailFileCloseRaw(fd);
-        c1.await();
+        c1.take();
         return nil;
     }
     Task<string> bufTask = spawn MailBufNewRaw(total);
-    string out = bufTask.await();
+    string out = bufTask.take();
     int64 binFlag = 0;
     if(binary) {
         binFlag = 1;
@@ -785,19 +955,18 @@ function MailUnsealFileRaw(string user, string path) string {
     bool ok = true;
     while(off < total && ok) {
         Task<string> nTask = spawn MailFileReadLineRaw(fd, 64);
-        string nStr = nTask.await();
-        String nf = new String(nStr);
-        string plainField = nf.field(" ", 0);
-        string cipherField = nf.field(" ", 1);
+        string nStr = nTask.take();
+        string plainField = spawn MailFieldRaw(nStr, " ", 0).take();
+        string cipherField = spawn MailFieldRaw(nStr, " ", 1).take();
         Task<int64> nAtoi = spawn MailAtoiRaw(plainField);
-        int64 n = nAtoi.await();
+        int64 n = nAtoi.take();
         Task<int64> cAtoi = spawn MailAtoiRaw(cipherField);
-        int64 clen = cAtoi.await();
+        int64 clen = cAtoi.take();
         if(n <= 0 || clen <= 0 || off + n > total) {
             ok = false;
         } else {
             Task<string> hexTask = spawn MailReadChunkEncodedRaw(fd, clen, binFlag);
-            string hex = hexTask.await();
+            string hex = hexTask.take();
             if(hex == nil || len(hex) == 0) {
                 ok = false;
             } else {
@@ -806,7 +975,7 @@ function MailUnsealFileRaw(string user, string path) string {
                     ok = false;
                 } else {
                     Task<int64> cpTask = spawn MailBufCopyRaw(out, off, part);
-                    if(cpTask.await() != n) {
+                    if(cpTask.take() != n) {
                         ok = false;
                     } else {
                         off = off + n;
@@ -816,7 +985,7 @@ function MailUnsealFileRaw(string user, string path) string {
         }
     }
     Task<int64> closeTask = spawn MailFileCloseRaw(fd);
-    closeTask.await();
+    closeTask.take();
     if(!ok || off != total) {
         return nil;
     }
@@ -1779,15 +1948,15 @@ function MailQuotaWriteRaw(string userDir, int64 value) int64 {
 
 function MailQuotaAdjustRaw(string userDir, int64 delta) int64 {
     Task<int64> lockTask = spawn MailLockRaw(userDir);
-    int64 fd = lockTask.await();
+    int64 fd = lockTask.take();
     if(fd < 0) {
         return -1;
     }
     Task<int64> readTask = spawn MailQuotaReadRaw(userDir);
-    int64 used = readTask.await();
+    int64 used = readTask.take();
     if(used < 0) {
         Task<int64> usageTask = spawn MailDirUsageRaw(userDir);
-        used = usageTask.await();
+        used = usageTask.take();
         if(used < 0) {
             used = 0;
         }
@@ -1797,9 +1966,9 @@ function MailQuotaAdjustRaw(string userDir, int64 delta) int64 {
         next = 0;
     }
     Task<int64> writeTask = spawn MailQuotaWriteRaw(userDir, next);
-    int64 ok = writeTask.await();
+    int64 ok = writeTask.take();
     Task<int64> unlockTask = spawn MailUnlockRaw(fd);
-    unlockTask.await();
+    unlockTask.take();
     if(ok != 0) {
         return -1;
     }
@@ -1808,19 +1977,19 @@ function MailQuotaAdjustRaw(string userDir, int64 delta) int64 {
 
 function MailQuotaReconcileRaw(string userDir) int64 {
     Task<int64> lockTask = spawn MailLockRaw(userDir);
-    int64 fd = lockTask.await();
+    int64 fd = lockTask.take();
     if(fd < 0) {
         return -1;
     }
     Task<int64> usageTask = spawn MailDirUsageRaw(userDir);
-    int64 used = usageTask.await();
+    int64 used = usageTask.take();
     if(used < 0) {
         used = 0;
     }
     Task<int64> writeTask = spawn MailQuotaWriteRaw(userDir, used);
-    int64 ok = writeTask.await();
+    int64 ok = writeTask.take();
     Task<int64> unlockTask = spawn MailUnlockRaw(fd);
-    unlockTask.await();
+    unlockTask.take();
     if(ok != 0) {
         return -1;
     }
@@ -1971,11 +2140,11 @@ function MailMigrateCopyRaw(string userDir, string mid) int64 {
 
 function MailMigrateFileRaw(string userDir, string mid) int64 {
     Task<int64> ensureTask = spawn MailEnsureShardRaw(userDir, mid);
-    if(ensureTask.await() != 0) {
+    if(ensureTask.take() != 0) {
         return -2;
     }
     Task<int64> copyTask = spawn MailMigrateCopyRaw(userDir, mid);
-    return copyTask.await();
+    return copyTask.take();
 }
 function MailIdsRaw(string path) string {
     string out;
@@ -2445,26 +2614,16 @@ function MailFlatIdsRaw(string path) string {
 
 function MailRecoverDirPromotedRaw(string path) string {
     Task<string> artTask = spawn MailRecoverArtifactsRaw(path);
-    string out = artTask.await();
-    dictionary<string> seen = new dictionary<string>();
-    int64 n = len(out) / 33;
-    String ol = new String(out);
-    int64 i = 0;
-    while(i < n) {
-        seen.set(ol.slice(i * 33, 32), "1");
-        i = i + 1;
-    }
+    string out = artTask.take();
     Task<string> flatTask = spawn MailFlatIdsRaw(path);
-    string flats = flatTask.await();
+    string flats = flatTask.take();
     int64 total = len(flats) / 33;
-    i = 0;
-    String lines = new String(flats);
+    int64 i = 0;
     while(i < total) {
-        string mid = lines.slice(i * 33, 32);
+        string mid = spawn MailSliceRaw(flats, i * 33, 32).take();
         Task<int64> migTask = spawn MailMigrateFileRaw(path, mid);
-        if(migTask.await() == 0 && !seen.has(mid)) {
+        if(migTask.take() == 0 && !spawn MailListHasRaw(out, mid).take()) {
             out = cat(out, cat(mid, "\n"));
-            seen.set(mid, "1");
         }
         i = i + 1;
     }
@@ -2473,7 +2632,7 @@ function MailRecoverDirPromotedRaw(string path) string {
 
 function MailRecoverDirRaw(string path) int64 {
     Task<string> t = spawn MailRecoverDirPromotedRaw(path);
-    return len(t.await()) / 33;
+    return len(t.take()) / 33;
 }
 
 function MailHexIdRaw(string id) bool {
@@ -2822,253 +2981,253 @@ function MailLocalDomainRaw() string {
 
 function MailDeliverOutboundRaw(string smarthost, int64 port, string localDomain, string sender, string to, string rfc822, string pinFile) string {
     Task<string> t = spawn SmtpDeliverRaw(smarthost, port, localDomain, sender, to, rfc822, "", 0, pinFile);
-    return t.await();
+    return t.take();
 }
 
 class MailDisk {
     method bool privateDir(string path) {
         Task<int64> t = spawn MailPrivateDirRaw(path);
-        return t.await() == 1;
+        return t.take() == 1;
     }
 
     method bool write(string path, string data) {
         Task<int64> t = spawn MailPrivateWriteRaw(path, data);
-        return t.await() == len(data);
+        return t.take() == len(data);
     }
 
     method string read(string path, int64 max) {
         Task<string> t = spawn MailPrivateReadRaw(path, max);
-        return t.await();
+        return t.take();
     }
 
     method string readPrefix(string path, int64 max) {
         Task<string> t = spawn MailReadPrefixRaw(path, max);
-        return t.await();
+        return t.take();
     }
 
     method int64 remove(string path) {
         Task<int64> t = spawn MailPrivateRemoveRaw(path);
-        return t.await();
+        return t.take();
     }
 
     method bool exists(string path) {
         Task<bool> t = spawn MailPrivateExistsRaw(path);
-        return t.await();
+        return t.take();
     }
 
     method string ids(string path) {
         Task<string> t = spawn MailIdsRaw(path);
-        return t.await();
+        return t.take();
     }
 
     method int64 usage(string path) {
         Task<int64> t = spawn MailDirUsageRaw(path);
-        return t.await();
+        return t.take();
     }
 
     method int64 ensureShard(string userDir, string mid) {
         Task<int64> t = spawn MailEnsureShardRaw(userDir, mid);
-        return t.await();
+        return t.take();
     }
 
     method int64 migrate(string userDir, string mid) {
         Task<int64> t = spawn MailMigrateFileRaw(userDir, mid);
-        return t.await();
+        return t.take();
     }
 
     method int64 fileSize(string path) {
         Task<int64> t = spawn MailFileSizeRaw(path);
-        return t.await();
+        return t.take();
     }
 
     method int64 recover(string path) {
         Task<int64> t = spawn MailRecoverDirRaw(path);
-        return t.await();
+        return t.take();
     }
 
     method string dedupTag(string key, string source) {
         Task<string> t = spawn MailDedupTagRaw(key, source);
-        return t.await();
+        return t.take();
     }
 
     method string dedupLoad(string userDir, string bucket) {
         Task<string> t = spawn MailDedupLoadRaw(userDir, bucket);
-        return t.await();
+        return t.take();
     }
 
     method string dedupBuckets(string userDir) {
         Task<string> t = spawn MailDedupBucketsRaw(userDir);
-        return t.await();
+        return t.take();
     }
 
     method int64 atomicWrite(string path, string data) {
         Task<int64> t = spawn MailAtomicWriteRaw(path, data);
-        return t.await();
+        return t.take();
     }
 
     method bool hexLen(string value, int64 n) {
         Task<bool> t = spawn MailHexLenRaw(value, n);
-        return t.await();
+        return t.take();
     }
 
     method string pageIds(string userDir, string after, int64 want) {
         Task<string> t = spawn MailPageIdsRaw(userDir, after, want);
-        return t.await();
+        return t.take();
     }
 
     method int64 parseDec(string value) {
         Task<int64> t = spawn MailParseDecRaw(value);
-        return t.await();
+        return t.take();
     }
 
     method bool hexId(string id) {
         Task<bool> t = spawn MailHexIdRaw(id);
-        return t.await();
+        return t.take();
     }
 
     method string stage(string old, int64 offset, string part) {
         Task<string> t = spawn MailStageRaw(old, offset, part);
-        return t.await();
+        return t.take();
     }
 
     method bool accountField(int64 kind, string value) {
         Task<bool> t = spawn MailAccountFieldRaw(kind, value);
-        return t.await();
+        return t.take();
     }
 
     method bool sourceValid(string value) {
         Task<bool> t = spawn MailSourceValidRaw(value);
-        return t.await();
+        return t.take();
     }
 
     method string envelope(string source, string raw) {
         Task<string> t = spawn MailEnvelopeRaw(source, raw);
-        return t.await();
+        return t.take();
     }
 
     method string envelope3(string source, string folder, string raw) {
         Task<string> t = spawn MailEnvelope3Raw(source, folder, raw);
-        return t.await();
+        return t.take();
     }
 
     method string folder(string envelope) {
         Task<string> t = spawn MailFolderRaw(envelope);
-        return t.await();
+        return t.take();
     }
 
     method string extract(string value) {
         Task<string> t = spawn MailExtractRaw(value);
-        return t.await();
+        return t.take();
     }
 
     method bool sourceMatch(string envelope, string source) {
         Task<bool> t = spawn MailSourceMatchRaw(envelope, source);
-        return t.await();
+        return t.take();
     }
 
     method string origin(string envelope) {
         Task<string> t = spawn MailOriginRaw(envelope);
-        return t.await();
+        return t.take();
     }
 
     method string unsealO9Seal1(string user, string blob) {
         Task<string> t = spawn MailUnsealO9Seal1Raw(user, blob);
-        return t.await();
+        return t.take();
     }
 
     method int64 fileOpen(string path, int64 mode) {
         Task<int64> t = spawn MailFileOpenRaw(path, mode);
-        return t.await();
+        return t.take();
     }
 
     method int64 rename(string path, string newname) {
         Task<int64> t = spawn MailRenameRaw(path, newname);
-        return t.await();
+        return t.take();
     }
 
     method int64 fileClose(int64 fd) {
         Task<int64> t = spawn MailFileCloseRaw(fd);
-        return t.await();
+        return t.take();
     }
 
     method int64 fileAppend(int64 fd, string data) {
         Task<int64> t = spawn MailFileAppendRaw(fd, data);
-        return t.await();
+        return t.take();
     }
 
     method string fileReadLine(int64 fd, int64 max) {
         Task<string> t = spawn MailFileReadLineRaw(fd, max);
-        return t.await();
+        return t.take();
     }
 
     method string fileReadNHex(int64 fd, int64 nchars) {
         Task<string> t = spawn MailFileReadNHexRaw(fd, nchars);
-        return t.await();
+        return t.take();
     }
 
     method string bufNew(int64 n) {
         Task<string> t = spawn MailBufNewRaw(n);
-        return t.await();
+        return t.take();
     }
 
     method int64 fileSeek(int64 fd, int64 off) {
         Task<int64> t = spawn MailFileSeekRaw(fd, off);
-        return t.await();
+        return t.take();
     }
 
     method string fileReadNBytes(int64 fd, int64 n) {
         Task<string> t = spawn MailFileReadNBytesRaw(fd, n);
-        return t.await();
+        return t.take();
     }
 
     method string hexToBin(string hex) {
         Task<string> t = spawn MailHexToBinRaw(hex);
-        return t.await();
+        return t.take();
     }
 
     method string binToHex(string bin) {
         Task<string> t = spawn MailBinToHexRaw(bin);
-        return t.await();
+        return t.take();
     }
 
     method int64 fileSkip(int64 fd, int64 n) {
         Task<int64> t = spawn MailFileSkipRaw(fd, n);
-        return t.await();
+        return t.take();
     }
 
     method int64 byteAt(string s, int64 i) {
         Task<int64> t = spawn MailByteAtRaw(s, i);
-        return t.await();
+        return t.take();
     }
 
     method int64 bufCopy(string buf, int64 off, string part) {
         Task<int64> t = spawn MailBufCopyRaw(buf, off, part);
-        return t.await();
+        return t.take();
     }
 
     method string rsaUnsealKey(string user, string keyHex) {
         Task<string> t = spawn MailRsaUnsealKeyRaw(user, keyHex);
-        return t.await();
+        return t.take();
     }
 
     method string unsealFile(string user, string path) {
         Task<string> t = spawn MailUnsealFileRaw(user, path);
-        return t.await();
+        return t.take();
     }
 
     method string localDomain() {
         Task<string> t = spawn MailLocalDomainRaw();
-        return t.await();
+        return t.take();
     }
 
     method string deliver(string smarthost, int64 port, string localDomain, string sender, string to, string rfc822, string pinFile) {
         Task<string> t = spawn MailDeliverOutboundRaw(smarthost, port, localDomain, sender, to, rfc822, pinFile);
-        return t.await();
+        return t.take();
     }
 
     method int64 toInt(string s) {
         Task<int64> t = spawn MailAtoiRaw(s);
-        return t.await();
+        return t.take();
     }
 }
 
@@ -3143,9 +3302,9 @@ class MailView {
         lastSeen = new dictionary<int64>();
         disk = new MailDisk();
         Task<int64> idleTask = spawn MailEnvIntRaw("O9MAIL_IDLE", 0);
-        idleSeconds = idleTask.await();
+        idleSeconds = idleTask.take();
         Task<int64> quotaTask = spawn MailEnvIntRaw("O9MAIL_QUOTA", 1073741824);
-        quotaBytes = quotaTask.await();
+        quotaBytes = quotaTask.take();
         if(len(domain) == 0) {
             domain = disk.localDomain();
         }
@@ -3156,11 +3315,8 @@ class MailView {
     }
 
     private method string shardPath(string principal, string mid) {
-        String s = new String(mid);
-        string ab = s.slice(0, 2);
-        string cd = s.slice(2, 2);
-        return cat(cat(cat(cat(cat(userDir(principal), "/"), ab), "/"), cd),
-            cat("/", cat(mid, ".enc")));
+        Task<string> t = spawn MailShardPathRaw(userDir(principal), mid);
+        return t.take();
     }
 
     private method string flatPath(string principal, string mid) {
@@ -3175,7 +3331,7 @@ class MailView {
         string fp = flatPath(principal, mid);
         if(disk.exists(fp)) {
             Task<int64> m = spawn MailMigrateFileRaw(userDir(principal), mid);
-            if(m.await() == 0) {
+            if(m.take() == 0) {
                 return sp;
             }
             return fp;
@@ -3185,22 +3341,22 @@ class MailView {
 
     private method bool ensureShard(string principal, string mid) {
         Task<int64> e = spawn MailEnsureShardRaw(userDir(principal), mid);
-        return e.await() == 0;
+        return e.take() == 0;
     }
 
     private method int64 quotaRead(string principal) {
         Task<int64> q = spawn MailQuotaReadRaw(userDir(principal));
-        return q.await();
+        return q.take();
     }
 
     private method int64 quotaReconcile(string principal) {
         Task<int64> q = spawn MailQuotaReconcileRaw(userDir(principal));
-        return q.await();
+        return q.take();
     }
 
     private method int64 quotaAdjust(string principal, int64 delta) {
         Task<int64> q = spawn MailQuotaAdjustRaw(userDir(principal), delta);
-        return q.await();
+        return q.take();
     }
 
     // Charge only the newly stored bytes, replacing the current file size
@@ -3210,10 +3366,10 @@ class MailView {
     // cannot be counted twice or subtracted after it is gone.
     private method int64 quotaEnsure(string principal) {
         Task<int64> q = spawn MailQuotaReadRaw(userDir(principal));
-        int64 used = q.await();
+        int64 used = q.take();
         if(used < 0) {
             Task<int64> r = spawn MailQuotaReconcileRaw(userDir(principal));
-            used = r.await();
+            used = r.take();
         }
         if(used < 0) {
             used = 0;
@@ -3305,9 +3461,8 @@ class MailView {
             string ids = disk.ids(userDir(principal));
             int64 total = len(ids) / 33;
             int64 i = 0;
-            String lines = new String(ids);
             while(i < total) {
-                string id = lines.slice(i * 33, 32);
+                string id = spawn MailSliceRaw(ids, i * 33, 32).take();
                 t.write(id, "kind", "message");
                 i = i + 1;
             }
@@ -3336,8 +3491,7 @@ class MailView {
                 if(got < chunk) {
                     return "";
                 }
-                String bl = new String(batch);
-                cursor = bl.slice((got - 1) * 33, 32);
+                cursor = spawn MailSliceRaw(batch, (got - 1) * 33, 32).take();
                 left = left - got;
             }
             return disk.pageIds(userDir(principal), cursor, want);
@@ -3351,12 +3505,11 @@ class MailView {
         string all = disk.ids(userDir(principal));
         int64 total = len(all) / 33;
         int64 start = 0;
-        String lines = new String(all);
         if(offset >= 0) {
             start = offset;
         } else if(after != nil && len(after) == 32) {
             while(start < total &&
-                  cmp(lines.slice(start * 33, 32), after) <= 0) {
+                  cmp(spawn MailSliceRaw(all, start * 33, 32).take(), after) <= 0) {
                 start = start + 1;
             }
         }
@@ -3364,7 +3517,7 @@ class MailView {
         int64 taken = 0;
         string out = "";
         while(start < total && taken < want) {
-            out = cat(out, lines.slice(start * 33, 33));
+            out = cat(out, spawn MailSliceRaw(all, start * 33, 33).take());
             start = start + 1;
             taken = taken + 1;
         }
@@ -3398,10 +3551,9 @@ class MailView {
             rows = limit;
         }
         tabula t = new tabula("o9mail_index_v1", "kind");
-        String lines = new String(ids);
         int64 i = 0;
         while(i < rows) {
-            t.write(lines.slice(i * 33, 32), "kind", "message");
+            t.write(spawn MailSliceRaw(ids, i * 33, 32).take(), "kind", "message");
             i = i + 1;
         }
         string result = t.serialize();
@@ -3423,8 +3575,7 @@ class MailView {
         if(len(ids) / 33 <= limit) {
             return "";
         }
-        String lines = new String(ids);
-        return cat(lines.slice((limit - 1) * 33, 32), "\n");
+        return cat(spawn MailSliceRaw(ids, (limit - 1) * 33, 32).take(), "\n");
     }
 
     private method string account(string session, string principal) {
@@ -3442,11 +3593,10 @@ class MailView {
         if(record == nil) { return nil; }
         tabula t = new tabula("o9mail_account_v1", "protocol,host,user,folder");
         if(len(record) > 0) {
-            String fields = new String(record);
-            string protocol = fields.field("\n", 0);
-            string host = fields.field("\n", 1);
-            string login = fields.field("\n", 2);
-            string folder = fields.field("\n", 3);
+            string protocol = spawn MailFieldRaw(record, "\n", 0).take();
+            string host = spawn MailFieldRaw(record, "\n", 1).take();
+            string login = spawn MailFieldRaw(record, "\n", 2).take();
+            string folder = spawn MailFieldRaw(record, "\n", 3).take();
             if(!disk.accountField(0, protocol) || !disk.accountField(1, host) ||
                !disk.accountField(2, login) || !disk.accountField(3, folder)) {
                 t.close();
@@ -3485,9 +3635,9 @@ class MailView {
         string subj = draftsSubject.get(id);
         string body = draftsBody.get(id);
         Task<int64> toOkTask = spawn SmtpSingleLineRaw(to);
-        int64 toOk = toOkTask.await();
+        int64 toOk = toOkTask.take();
         Task<int64> subjOkTask = spawn SmtpSingleLineRaw(subj);
-        int64 subjOk = subjOkTask.await();
+        int64 subjOk = subjOkTask.take();
         if(toOk == 0 || subjOk == 0) {
             return false;
         }
@@ -3556,12 +3706,7 @@ class MailView {
             disk.remove(tmp);
             return false;
         }
-        String ps = new String(path);
-        int64 slash = ps.lastIndexOf("/");
-        string base = path;
-        if(slash >= 0) {
-            base = ps.slice(slash + 1, ps.length() - slash - 1);
-        }
+        string base = spawn MailBaseNameRaw(path).take();
         if(disk.rename(tmp, base) != 0) {
             disk.remove(tmp);
             disk.remove(done);
@@ -3652,14 +3797,13 @@ class MailView {
         int64 chunk = 1048576;
         int64 total = len(plain);
         int64 off = 0;
-        String ps = new String(plain);
         bool ok = true;
         while(off < total && ok) {
             int64 n = total - off;
             if(n > chunk) {
                 n = chunk;
             }
-            string part = ps.slice(off, n);
+            string part = spawn MailSliceRaw(plain, off, n).take();
             string sealed = v.seal(part);
             if(sealed == nil || len(sealed) == 0) {
                 ok = false;
@@ -3680,12 +3824,7 @@ class MailView {
         }
         disk.fileClose(fd);
         if(ok) {
-            String ps = new String(path);
-            int64 slash = ps.lastIndexOf("/");
-            string base = path;
-            if(slash >= 0) {
-                base = ps.slice(slash + 1, ps.length() - slash - 1);
-            }
+            string base = spawn MailBaseNameRaw(path).take();
             // dirwstat rename refuses to replace an existing name.  Move the
             // readable copy aside first so a crash cannot lose both it and
             // the completed .tmp, then replace it and drop the backup.
@@ -3693,7 +3832,7 @@ class MailView {
             string oldBase = cat(base, ".old");
             bool movedOld = false;
             Task<int64> existsTask = spawn MailFileExistsRaw(path);
-            int64 pathExists = existsTask.await();
+            int64 pathExists = existsTask.take();
             if(pathExists != 0) {
                 disk.remove(oldPath);
                 if(disk.rename(path, oldBase) == 0) {
@@ -3740,16 +3879,15 @@ class MailView {
         bool ok = true;
         while(off < total && ok) {
             string nStr = disk.fileReadLine(fd, 64);
-            String nf = new String(nStr);
-            string plainField = nf.field(" ", 0);
-            string hexField = nf.field(" ", 1);
+            string plainField = spawn MailFieldRaw(nStr, " ", 0).take();
+            string hexField = spawn MailFieldRaw(nStr, " ", 1).take();
             int64 n = disk.toInt(plainField);
             int64 hexlen = disk.toInt(hexField);
             if(n <= 0 || hexlen <= 0 || off + n > total) {
                 ok = false;
             } else {
                 Task<string> hexTask = spawn MailReadChunkEncodedRaw(fd, hexlen, binFlag);
-                string hex = hexTask.await();
+                string hex = hexTask.take();
                 if(hex == nil || len(hex) == 0) {
                     ok = false;
                 } else {
@@ -3795,15 +3933,14 @@ class MailView {
         int64 rawStart = -1;
         if(first != nil && len(first) >= 10) {
             int64 ns = (disk.byteAt(first, 8) * 256) + disk.byteAt(first, 9);
-            String fs = new String(first);
-            if(fs.startsWith("O9MAIL3\n")) {
+            if(spawn MailStartsWithRaw(first, "O9MAIL3\n").take()) {
                 if(ns >= 0 && ns <= 512 && len(first) >= 12 + ns) {
                     int64 nf = (disk.byteAt(first, 10 + ns) * 256) + disk.byteAt(first, 11 + ns);
                     if(nf >= 0 && nf <= 16 && len(first) >= 12 + ns + nf) {
                         rawStart = 12 + ns + nf;
                     }
                 }
-            } else if(fs.startsWith("O9MAIL2\n")) {
+            } else if(spawn MailStartsWithRaw(first, "O9MAIL2\n").take()) {
                 if(ns >= 0 && ns <= 512 && len(first) >= 10 + ns) {
                     rawStart = 10 + ns;
                 }
@@ -3816,7 +3953,7 @@ class MailView {
 
     private method string seal2Range(string id, string principal, string mid, string path, int64 offset, int64 count) {
         Task<string> keyTask = spawn MailSeal2KeyRaw(path);
-        string sealedKey = keyTask.await();
+        string sealedKey = keyTask.take();
         if(sealedKey == nil || len(sealedKey) == 0) {
             return nil;
         }
@@ -3830,7 +3967,7 @@ class MailView {
             sealKeys.set(ck, key);
         }
         Task<string> rangeTask = spawn MailSeal2RangeRaw(key, path, offset, count);
-        return rangeTask.await();
+        return rangeTask.take();
     }
 
 
@@ -3853,11 +3990,10 @@ class MailView {
         int64 total = disk.toInt(totalStr);
 
         string line = disk.fileReadLine(fd, 64);
-        String lf = new String(line);
-        int64 n0 = disk.toInt(lf.field(" ", 0));
-        int64 h0 = disk.toInt(lf.field(" ", 1));
+        int64 n0 = disk.toInt(spawn MailFieldRaw(line, " ", 0).take());
+        int64 h0 = disk.toInt(spawn MailFieldRaw(line, " ", 1).take());
         Task<string> hex0Task = spawn MailReadChunkEncodedRaw(fd, h0, binFlag);
-        string hex0 = hex0Task.await();
+        string hex0 = hex0Task.take();
         string first = v.open(hex0);
         if(first == nil || len(first) < 10) {
             disk.fileClose(fd);
@@ -3892,19 +4028,18 @@ class MailView {
                 if(l2 == nil) {
                     done = true;
                 } else {
-                    String f2 = new String(l2);
-                    n = disk.toInt(f2.field(" ", 0));
-                    int64 h = disk.toInt(f2.field(" ", 1));
+                    n = disk.toInt(spawn MailFieldRaw(l2, " ", 0).take());
+                    int64 h = disk.toInt(spawn MailFieldRaw(l2, " ", 1).take());
                     if(n <= 0 || h <= 0) {
                         done = true;
                     } else if(plainOff + n <= wantStart) {
                         Task<int64> skipTask = spawn MailChunkSkipRaw(fd, h, binFlag);
-                        if(skipTask.await() < 0) {
+                        if(skipTask.take() < 0) {
                             done = true;
                         }
                     } else {
                         Task<string> hxTask = spawn MailReadChunkEncodedRaw(fd, h, binFlag);
-                        string hex = hxTask.await();
+                        string hex = hxTask.take();
                         part = v.open(hex);
                         if(part == nil) {
                             done = true;
@@ -3924,8 +4059,7 @@ class MailView {
                         e = wantEnd - plainOff;
                     }
                     if(e > s) {
-                        String ps = new String(part);
-                        out = cat(out, ps.slice(s, e - s));
+                        out = cat(out, spawn MailSliceRaw(part, s, e - s).take());
                     }
                 }
                 plainOff = chunkEnd;
@@ -3956,11 +4090,11 @@ class MailView {
         if(head == nil || len(head) == 0) {
             return "";
         }
-        String hs = new String(head);
-        if(hs.startsWith("O9SEAL2\n") || hs.startsWith("O9SEAL3\n")) {
+        int64 kind = spawn MailEnvelopeKindRaw(head).take();
+        if(kind == 1 || kind == 2) {
             return seal2Range(id, principal, mid, encPath, offset, count);
         }
-        if(hs.startsWith("O9VAULT2\n") || hs.startsWith("O9VAULT3\n")) {
+        if(kind == 3 || kind == 4) {
             Vault v = vaults.get(id);
             return vault2Range(v, encPath, offset, count);
         }
@@ -3977,9 +4111,9 @@ class MailView {
             return nil;
         }
         Vault v = vaults.get(session);
-        String s = new String(head);
+        int64 kind = spawn MailEnvelopeKindRaw(head).take();
 
-        if(s.startsWith("O9SEAL2\n") || s.startsWith("O9SEAL3\n")) {
+        if(kind == 1 || kind == 2) {
             string plain = disk.unsealFile(principal, encPath);
             if(plain != nil && len(plain) > 0) {
                 if(vaultSealFile(v, encPath, plain)) {
@@ -3989,7 +4123,7 @@ class MailView {
             return nil;
         }
 
-        if(s.startsWith("O9VAULT2\n") || s.startsWith("O9VAULT3\n")) {
+        if(kind == 3 || kind == 4) {
             return vaultOpenFile(v, encPath);
         }
 
@@ -3997,8 +4131,8 @@ class MailView {
         if(blob == nil || len(blob) == 0) {
             return nil;
         }
-        String bs = new String(blob);
-        if(bs.startsWith("O9SEAL1\n")) {
+        int64 bkind = spawn MailEnvelopeKindRaw(blob).take();
+        if(bkind == 5) {
             string plain = disk.unsealO9Seal1(principal, blob);
             if(plain != nil && len(plain) > 0) {
                 // Re-seal with the user's unlocked symmetric Vault for instant future access
@@ -4026,11 +4160,8 @@ class MailView {
     }
 
     private method string dedupBucketPath(string principal, string bucket) {
-        String bs = new String(bucket);
-        string ab = bs.slice(0, 2);
-        string cd = bs.slice(2, 2);
-        return cat(cat(cat(cat(dedupDir(principal), "/"), ab), "/"),
-            cat(cd, ".idx"));
+        Task<string> t = spawn MailDedupBucketPathRaw(userDir(principal), bucket);
+        return t.take();
     }
 
     private method bool messageExists(string principal, string mid) {
@@ -4055,10 +4186,9 @@ class MailView {
     private method bool dedupAnyCorrupt(string principal) {
         string keys = disk.dedupBuckets(userDir(principal));
         int64 total = len(keys) / 5;
-        String lines = new String(keys);
         int64 i = 0;
         while(i < total) {
-            string bucket = lines.slice(i * 5, 4);
+            string bucket = spawn MailSliceRaw(keys, i * 5, 4).take();
             string raw = disk.dedupLoad(userDir(principal), bucket);
             if(raw != nil && cmp(raw, "CORRUPT") == 0) {
                 print("mailfs: dedup bucket ", bucket, " is corrupt\n");
@@ -4075,8 +4205,7 @@ class MailView {
         if(!disk.privateDir(dir)) {
             return false;
         }
-        String bs = new String(bucket);
-        string ab = bs.slice(0, 2);
+        string ab = spawn MailSliceRaw(bucket, 0, 2).take();
         if(!disk.privateDir(cat(dir, cat("/", ab)))) {
             return false;
         }
@@ -4105,23 +4234,21 @@ class MailView {
         if(tag == nil || len(tag) != 64) {
             return "";
         }
-        String ts = new String(tag);
-        string bucket = ts.slice(0, 4);
+        string bucket = spawn MailSliceRaw(tag, 0, 4).take();
         string raw = disk.dedupLoad(userDir(principal), bucket);
         if(raw == nil || cmp(raw, "CORRUPT") == 0 || len(raw) < 9) {
             return "";
         }
-        String body = new String(raw);
         int64 off = 9;
         bool changed = false;
         bool hit = false;
         string hitMid = "";
         string keep = "O9DEDUP1\n";
         while(off + 98 <= len(raw)) {
-            string ltag = body.slice(off, 64);
-            string lmid = body.slice(off + 65, 32);
+            string ltag = spawn MailSliceRaw(raw, off, 64).take();
+            string lmid = spawn MailSliceRaw(raw, off + 65, 32).take();
             if(messageExists(principal, lmid)) {
-                keep = cat(keep, body.slice(off, 98));
+                keep = cat(keep, spawn MailSliceRaw(raw, off, 98).take());
                 if(!hit && cmp(ltag, tag) == 0) {
                     hit = true;
                     hitMid = lmid;
@@ -4144,8 +4271,7 @@ class MailView {
         if(tag == nil || len(tag) != 64 || !disk.hexId(mid)) {
             return false;
         }
-        String ts = new String(tag);
-        string bucket = ts.slice(0, 4);
+        string bucket = spawn MailSliceRaw(tag, 0, 4).take();
         string raw = disk.dedupLoad(userDir(principal), bucket);
         string contents;
         if(raw == nil) {
@@ -4156,11 +4282,10 @@ class MailView {
         } else {
             contents = raw;
         }
-        String body = new String(contents);
         int64 off = 9;
         while(off + 98 <= len(contents)) {
-            string ltag = body.slice(off, 64);
-            string lmid = body.slice(off + 65, 32);
+            string ltag = spawn MailSliceRaw(contents, off, 64).take();
+            string lmid = spawn MailSliceRaw(contents, off + 65, 32).take();
             if(cmp(ltag, tag) == 0 && cmp(lmid, mid) == 0) {
                 return true;
             }
@@ -4174,23 +4299,21 @@ class MailView {
         if(tag == nil || len(tag) != 64) {
             return false;
         }
-        String ts = new String(tag);
-        string bucket = ts.slice(0, 4);
+        string bucket = spawn MailSliceRaw(tag, 0, 4).take();
         string raw = disk.dedupLoad(userDir(principal), bucket);
         if(raw == nil || cmp(raw, "CORRUPT") == 0 || len(raw) < 9) {
             return false;
         }
-        String body = new String(raw);
         int64 off = 9;
         bool changed = false;
         string keep = "O9DEDUP1\n";
         while(off + 98 <= len(raw)) {
-            string ltag = body.slice(off, 64);
-            string lmid = body.slice(off + 65, 32);
+            string ltag = spawn MailSliceRaw(raw, off, 64).take();
+            string lmid = spawn MailSliceRaw(raw, off + 65, 32).take();
             if(cmp(ltag, tag) == 0 && cmp(lmid, mid) == 0) {
                 changed = true;
             } else if(messageExists(principal, lmid)) {
-                keep = cat(keep, body.slice(off, 98));
+                keep = cat(keep, spawn MailSliceRaw(raw, off, 98).take());
             } else {
                 changed = true;
             }
@@ -4221,14 +4344,14 @@ class MailView {
             return nil;
         }
         Vault v = vaults.get(session);
-        String s = new String(head);
-        if(s.startsWith("O9SEAL2\n") || s.startsWith("O9SEAL3\n")) {
+        int64 kind = spawn MailEnvelopeKindRaw(head).take();
+        if(kind == 1 || kind == 2) {
             return disk.unsealFile(principal, encPath);
         }
-        if(s.startsWith("O9VAULT2\n") || s.startsWith("O9VAULT3\n")) {
+        if(kind == 3 || kind == 4) {
             return vaultOpenFile(v, encPath);
         }
-        if(s.startsWith("O9SEAL1\n")) {
+        if(kind == 5) {
             string blob = disk.read(encPath, 2*26214400 + 65536);
             if(blob == nil || len(blob) == 0) {
                 return nil;
@@ -4251,10 +4374,9 @@ class MailView {
         dedupRemoveArtifacts(cat(dir, "/ready"));
         string keys = disk.dedupBuckets(userDir(principal));
         int64 nkeys = len(keys) / 5;
-        String kl = new String(keys);
         int64 ki = 0;
         while(ki < nkeys) {
-            string bucket = kl.slice(ki * 5, 4);
+            string bucket = spawn MailSliceRaw(keys, ki * 5, 4).take();
             dedupRemoveArtifacts(dedupBucketPath(principal, bucket));
             ki = ki + 1;
         }
@@ -4266,9 +4388,8 @@ class MailView {
         int64 tagged = 0;
         int64 indexed = 0;
         int64 skipped = 0;
-        String lines = new String(ids);
         while(i < total) {
-            string mid = lines.slice(i * 33, 32);
+            string mid = spawn MailSliceRaw(ids, i * 33, 32).take();
             opens = opens + 1;
             string opened = openEnvelopeReadOnly(id, principal, mid);
             if(opened == nil) {
@@ -4322,9 +4443,8 @@ class MailView {
         int64 unseals = 0;
         int64 indexed = 0;
         int64 skipped = 0;
-        String lines = new String(promoted);
         while(i < total) {
-            string mid = lines.slice(i * 33, 32);
+            string mid = spawn MailSliceRaw(promoted, i * 33, 32).take();
             opens = opens + 1;
             string opened = openEnvelopeReadOnly(id, principal, mid);
             if(opened == nil) {
@@ -4412,8 +4532,7 @@ class MailView {
             return explicit;
         }
         string origin = disk.origin(opened);
-        String os = new String(origin);
-        if(os.startsWith("smtp:sent:")) {
+        if(spawn MailStartsWithRaw(origin, "smtp:sent:").take()) {
             return "Sent";
         }
         return "Inbox";
@@ -4422,7 +4541,7 @@ class MailView {
     private method void touch(string id) {
         if(idleSeconds > 0) {
             Task<int64> t = spawn MailNowRaw();
-            lastSeen.set(id, t.await());
+            lastSeen.set(id, t.take());
         }
     }
 
@@ -4435,7 +4554,7 @@ class MailView {
             return false;
         }
         Task<int64> t = spawn MailNowRaw();
-        int64 now = t.await();
+        int64 now = t.take();
         if(now <= 0) {
             return false;
         }
@@ -4483,10 +4602,10 @@ class MailView {
         if(cmp(path, "quota") == 0) {
             if(!unlocked(id)) { return nil; }
             Task<int64> usedTask = spawn MailQuotaReadRaw(userDir(principal));
-            int64 used = usedTask.await();
+            int64 used = usedTask.take();
             if(used < 0) {
                 Task<int64> recTask = spawn MailQuotaReconcileRaw(userDir(principal));
-                used = recTask.await();
+                used = recTask.take();
             }
             if(used < 0) { used = 0; }
             return cat(intstr(used), cat(" ", cat(intstr(quotaBytes), "\n")));
@@ -4573,14 +4692,12 @@ class MailView {
         }
         if(cmp(path, "inbox/page.ctl") == 0) {
             if(offset != 0 || !unlocked(id)) { return -1; }
-            String input = new String(text);
-            string cmd = input.trim();
+            string cmd = spawn MailTrimRaw(text).take();
             if(len(cmd) == 0) { return -1; }
-            String fields = new String(cmd);
-            string f0 = fields.field(" ", 0);
-            string f1 = fields.field(" ", 1);
-            string f2 = fields.field(" ", 2);
-            string f3 = fields.field(" ", 3);
+            string f0 = spawn MailFieldRaw(cmd, " ", 0).take();
+            string f1 = spawn MailFieldRaw(cmd, " ", 1).take();
+            string f2 = spawn MailFieldRaw(cmd, " ", 2).take();
+            string f3 = spawn MailFieldRaw(cmd, " ", 3).take();
             if(cmp(f0, "after") == 0) {
                 if(len(f1) == 0 || len(f2) == 0 || len(f3) != 0) {
                     return -1;
@@ -4609,11 +4726,10 @@ class MailView {
         if(offset != 0 && cmp(path, "inbox/append") != 0) { return -1; }
         string principal = owners.get(id);
         if(cmp(path, "unlock") == 0) {
-            String input = new String(text);
-            string password = input.trim();
+            string password = spawn MailTrimRaw(text).take();
             if(openMailbox(id, principal, password)) {
                 Task<string> rec = spawn MailRecoverDirPromotedRaw(userDir(principal));
-                string promoted = rec.await();
+                string promoted = rec.take();
                 int64 fixed = len(promoted) / 33;
                 if(fixed > 0) {
                     print("mailfs: recovered ", fixed, " promoted message(s)\n");
@@ -4625,10 +4741,14 @@ class MailView {
                     return -1;
                 }
                 dedupKeys.set(id, dedupKey);
-                Task<int64> qr = spawn MailQuotaReadRaw(userDir(principal));
-                if(dedupRebuilt.get(id) != 0 || fixed > 0 || qr.await() < 0) {
+                int64 qv = 0;
+                if(dedupRebuilt.get(id) == 0 && fixed == 0) {
+                    Task<int64> qr = spawn MailQuotaReadRaw(userDir(principal));
+                    qv = qr.take();
+                }
+                if(dedupRebuilt.get(id) != 0 || fixed > 0 || qv < 0) {
                     Task<int64> qrec = spawn MailQuotaReconcileRaw(userDir(principal));
-                    qrec.await();
+                    qrec.take();
                 }
                 touch(id);
                 refreshSelected(id);
@@ -4641,8 +4761,7 @@ class MailView {
            cmp(path, "account/host") == 0 ||
            cmp(path, "account/user") == 0 ||
            cmp(path, "account/folder") == 0) {
-            String input = new String(text);
-            string value = input.trim();
+            string value = spawn MailTrimRaw(text).take();
             if(cmp(path, "account/protocol") == 0) {
                 if(!disk.accountField(0, value)) { return -1; }
                 accountProtocol.set(id, value);
@@ -4663,8 +4782,7 @@ class MailView {
             return len(text);
         }
         if(cmp(path, "inbox/select") == 0) {
-            String input = new String(text);
-            string mid = input.trim();
+            string mid = spawn MailTrimRaw(text).take();
             if(!disk.hexId(mid)) { return -1; }
             selected.set(id, mid);
             refreshSelected(id);
@@ -4678,8 +4796,7 @@ class MailView {
             return len(text);
         }
         if(cmp(path, "inbox/source") == 0) {
-            String input = new String(text);
-            string source = input.trim();
+            string source = spawn MailTrimRaw(text).take();
             if(!disk.sourceValid(source)) { return -1; }
             stagedSource.set(id, source);
             return len(text);
@@ -4734,8 +4851,7 @@ class MailView {
             return len(text);
         }
         if(cmp(path, "inbox/move") == 0) {
-            String input = new String(text);
-            string folder = input.trim();
+            string folder = spawn MailTrimRaw(text).take();
             if(cmp(folder, "Inbox") != 0 && cmp(folder, "Sent") != 0 &&
                cmp(folder, "Drafts") != 0 && cmp(folder, "Trash") != 0 &&
                cmp(folder, "Archive") != 0) {
@@ -4769,8 +4885,7 @@ class MailView {
             string folder = disk.folder(opened);
             if(folder == nil || len(folder) == 0) {
                 string origin = disk.origin(opened);
-                String os = new String(origin);
-                if(os.startsWith("smtp:sent:")) {
+                if(spawn MailStartsWithRaw(origin, "smtp:sent:").take()) {
                     folder = "Sent";
                 } else {
                     folder = "Inbox";
@@ -4802,13 +4917,11 @@ class MailView {
             return len(text);
         }
         if(cmp(path, "drafts/to") == 0) {
-            String t = new String(text);
-            draftsTo.set(id, t.trim());
+            draftsTo.set(id, spawn MailTrimRaw(text).take());
             return len(text);
         }
         if(cmp(path, "drafts/subject") == 0) {
-            String t = new String(text);
-            draftsSubject.set(id, t.trim());
+            draftsSubject.set(id, spawn MailTrimRaw(text).take());
             return len(text);
         }
         if(cmp(path, "drafts/body") == 0) {
@@ -4828,14 +4941,12 @@ class MailView {
             return -1;
         }
         if(cmp(path, "outbox/to") == 0) {
-            String t = new String(text);
-            text = t.trim();
+            text = spawn MailTrimRaw(text).take();
             outboxTo.set(id, text);
             return len(text);
         }
         if(cmp(path, "outbox/subject") == 0) {
-            String t = new String(text);
-            text = t.trim();
+            text = spawn MailTrimRaw(text).take();
             outboxSubject.set(id, text);
             return len(text);
         }
@@ -4858,7 +4969,7 @@ class MailView {
                 return -1;
             }
             Task<int64> toOkTask = spawn SmtpValidListRaw(targetTo);
-            int64 toOk = toOkTask.await();
+            int64 toOk = toOkTask.take();
             if(toOk == 0) {
                 outboxStatus.set(id, "error: invalid recipient address\n");
                 return -1;
@@ -4868,7 +4979,7 @@ class MailView {
             if(len(rawMsg) == 0) {
                 string subj = outboxSubject.get(id);
                 Task<int64> subjOkTask = spawn SmtpSingleLineRaw(subj);
-                int64 subjOk = subjOkTask.await();
+                int64 subjOk = subjOkTask.take();
                 if(subjOk == 0) {
                     outboxStatus.set(id, "error: subject must be a single line\n");
                     return -1;
@@ -4883,9 +4994,9 @@ class MailView {
             }
 
             Task<string> hdrTask = spawn SmtpEnsureHeadersRaw(rawMsg, domain);
-            rawMsg = hdrTask.await();
+            rawMsg = hdrTask.take();
             Task<string> fromTask = spawn SmtpEnforceFromRaw(rawMsg, senderAddr);
-            rawMsg = fromTask.await();
+            rawMsg = fromTask.take();
             if(rawMsg == nil) {
                 outboxStatus.set(id, cat(cat("error: From: must be <", senderAddr), ">\n"));
                 return -1;
@@ -4904,13 +5015,13 @@ class MailView {
             if(len(dkimKey) > 0) {
                 string selector = "2026";
                 Task<string> selTask = spawn DkimSelectorRaw(dkimKey);
-                string s = selTask.await();
+                string s = selTask.take();
                 if(s != nil && len(s) > 0) {
                     selector = s;
                 }
                 print("mailfs: signing outbox message with DKIM (selector: ", selector, ", key: ", dkimKey, ")\n");
                 Task<string> signTask = spawn DkimSignMessage(domain, selector, dkimKey, rawMsg);
-                string signedMsg = signTask.await();
+                string signedMsg = signTask.take();
                 if(signedMsg != nil && len(signedMsg) > 0) {
                     rawMsg = signedMsg;
                 }
@@ -4965,12 +5076,12 @@ main {
     Task<string> portArg = spawn ProcessArgRaw(4);
     Task<string> domArg = spawn ProcessArgRaw(5);
     Task<string> pinArg = spawn ProcessArgRaw(6);
-    string privateRoot = rootArg.await();
-    string enrollment = keysArg.await();
-    string smarthost = smartArg.await();
-    string portStr = portArg.await();
-    string srvDomain = domArg.await();
-    string pinFile = pinArg.await();
+    string privateRoot = rootArg.take();
+    string enrollment = keysArg.take();
+    string smarthost = smartArg.take();
+    string portStr = portArg.take();
+    string srvDomain = domArg.take();
+    string pinFile = pinArg.take();
     MailDisk disk = new MailDisk();
     int64 smtpPort = 25;
     if(len(portStr) > 0) {
