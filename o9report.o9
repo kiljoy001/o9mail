@@ -2,11 +2,19 @@
 //
 // Usage (the runtime hides the 9P attach name):
 //   o9report o9report [auditDir] [outDir] [start] [end] [org] [email]
+//   o9report o9report rotate [auditDir] [days]
 //
 // start/end are epoch seconds; defaults are the previous 24 hours.  For each
 // From domain with an rua= request, writes <domain>-<start>-<end>.xml,
 // .xml.gz, and a base64 MIME .eml ready for smtpout.  The gzip writer uses
 // stored DEFLATE blocks, so no external compressor is required.
+//
+// rotate archives event files whose leading epoch timestamp is older than
+// <days> under <auditDir>/archive/YYYY-MM/: it completes a copy, renames it
+// into place, and then removes the live file.  Report mode reads the live
+// directory plus one archive level and dedupes by time|mid, so archived
+// events still count.  O9REPORT_NOW pins the clock for reproducible reports
+// and rotation tests.
 import "stdlib/process.o9";
 import "stdlib/string.o9";
 import "stdlib/collections.o9";
@@ -163,6 +171,141 @@ function ReportWriteRaw(string path, string data) int64 {
     return ok;
 }
 
+function ReportMkdirRaw(string path) int64 {
+    int64 ok;
+    c {
+        char *p = o9_string_cstr(path);
+        int fd;
+        ok = -1;
+        if(p != nil){
+            fd = create(p, OREAD, DMDIR|0700);
+            if(fd >= 0){
+                close(fd);
+                ok = 0;
+            } else if(access(p, 0) == 0) {
+                ok = 0;
+            }
+            free(p);
+        }
+    }
+    return ok;
+}
+
+function ReportRenameRaw(string path, string newname) int64 {
+    int64 ok;
+    c {
+        char *p = o9_string_cstr(path);
+        char *n = o9_string_cstr(newname);
+        Dir *d;
+        ok = -1;
+        if(p != nil && n != nil){
+            d = dirstat(p);
+            if(d != nil){
+                d->name = n;
+                ok = dirwstat(p, d) >= 0 ? 0 : -1;
+                free(d);
+            }
+        }
+        if(p != nil) free(p);
+        if(n != nil) free(n);
+    }
+    return ok;
+}
+
+// Copy a file byte for byte.  9P has no cross-directory rename, so rotation
+// copies into the archive and removes the source afterwards.
+function ReportCopyRaw(string from, string to) int64 {
+    int64 ok;
+    c {
+        char *p = o9_string_cstr(from);
+        char *q = o9_string_cstr(to);
+        int fd, out;
+        char buf[8192];
+        long n;
+        ok = -1;
+        if(p != nil && q != nil){
+            fd = open(p, OREAD);
+            if(fd >= 0){
+                out = create(q, OWRITE|OTRUNC, 0600);
+                if(out >= 0){
+                    ok = 0;
+                    while((n = read(fd, buf, sizeof buf)) > 0){
+                        if(write(out, buf, n) != n){
+                            ok = -1;
+                            break;
+                        }
+                    }
+                    if(n < 0)
+                        ok = -1;
+                    close(out);
+                    if(ok != 0)
+                        remove(q);
+                }
+                close(fd);
+            }
+        }
+        if(p != nil) free(p);
+        if(q != nil) free(q);
+    }
+    return ok;
+}
+
+// Parse the leading epoch seconds from an audit file name.  Anything that is
+// not a bare leading number (for example a stray editor file) returns -1 and
+// is left in place by rotation.
+function ReportFileTimeRaw(string name) int64 {
+    int64 out;
+    c {
+        char *p = o9_string_cstr(name);
+        char *q;
+        out = -1;
+        if(p != nil){
+            out = 0;
+            q = p;
+            while(*q >= '0' && *q <= '9'){
+                out = out * 10 + (*q - '0');
+                q++;
+            }
+            if(q == p || (*q != '.' && *q != 0))
+                out = -1;
+            free(p);
+        }
+    }
+    return out;
+}
+
+// Civil year and month for an epoch second, without libc localtime.
+function ReportYearMonthRaw(int64 t) string {
+    string out;
+    c {
+        vlong z = t / 86400;
+        vlong era, doe, yoe, doy, mp, y, m;
+        int yy, mm;
+        char buf[8];
+        z += 719468;
+        era = (z >= 0 ? z : z - 146096) / 146097;
+        doe = z - era * 146097;
+        yoe = (doe - doe/1460 + doe/36524 - doe/146096) / 365;
+        y = yoe + era * 400;
+        doy = doe - (365*yoe + yoe/4 - yoe/100);
+        mp = (5*doy + 2)/153;
+        m = mp + (mp < 10 ? 3 : -9);
+        y = y + (m <= 2);
+        yy = (int)y;
+        mm = (int)m;
+        buf[0] = '0' + (yy / 1000) % 10;
+        buf[1] = '0' + (yy / 100) % 10;
+        buf[2] = '0' + (yy / 10) % 10;
+        buf[3] = '0' + yy % 10;
+        buf[4] = '-';
+        buf[5] = '0' + (mm / 10) % 10;
+        buf[6] = '0' + mm % 10;
+        buf[7] = 0;
+        out = o9_string_new(buf, 7);
+    }
+    return out;
+}
+
 class AuditLine {
     prop string value;
 
@@ -250,6 +393,84 @@ class ReportUtil {
         return t.await();
     }
 
+    method int64 mkdir(string path) {
+        Task<int64> t = spawn ReportMkdirRaw(path);
+        return t.await();
+    }
+
+    method int64 rename(string path, string newname) {
+        Task<int64> t = spawn ReportRenameRaw(path, newname);
+        return t.await();
+    }
+
+    method int64 copy(string from, string to) {
+        Task<int64> t = spawn ReportCopyRaw(from, to);
+        return t.await();
+    }
+
+    method int64 fileTime(string name) {
+        Task<int64> t = spawn ReportFileTimeRaw(name);
+        return t.await();
+    }
+
+    method string yearMonth(int64 t) {
+        Task<string> t2 = spawn ReportYearMonthRaw(t);
+        return t2.await();
+    }
+
+    // Top-level event files plus one level of archive subdirectories.  The
+    // archive is audit/archive/YYYY-MM/<event>; a deeper manual tree is not
+    // read.  Dot files are rotation temporaries and are skipped.
+    method string auditNames(string dir) {
+        File f = new File(dir);
+        string top = f.list();
+        String ns = new String(top);
+        string out = "";
+        int64 i = 0;
+        string name = ns.line(0);
+        while(i < 100000 && len(name) > 0) {
+            String sn = new String(name);
+            if(!sn.startsWith(".")) {
+                out = cat(out, cat(name, "\n"));
+                File sub = new File(cat(cat(dir, "/"), name));
+                if(sub.isDir()) {
+                    string inner = sub.list();
+                    String is = new String(inner);
+                    int64 j = 0;
+                    string iname = is.line(0);
+                    while(j < 100000 && len(iname) > 0) {
+                        String sin = new String(iname);
+                        if(!sin.startsWith(".")) {
+                            out = cat(out, cat(cat(name, "/"), cat(iname, "\n")));
+                            File subsub = new File(cat(cat(cat(dir, "/"), name),
+                                cat("/", iname)));
+                            if(subsub.isDir()) {
+                                string leaf = subsub.list();
+                                String ls = new String(leaf);
+                                int64 k = 0;
+                                string lname = ls.line(0);
+                                while(k < 100000 && len(lname) > 0) {
+                                    String sl = new String(lname);
+                                    if(!sl.startsWith(".")) {
+                                        out = cat(out, cat(cat(cat(name, "/"),
+                                            cat(iname, "/")), cat(lname, "\n")));
+                                    }
+                                    k = k + 1;
+                                    lname = ls.line(k);
+                                }
+                            }
+                        }
+                        j = j + 1;
+                        iname = is.line(j);
+                    }
+                }
+            }
+            i = i + 1;
+            name = ns.line(i);
+        }
+        return out;
+    }
+
     method list<string> recipients(string rua) {
         list<string> out = new list<string>();
         String s = new String(rua);
@@ -311,6 +532,15 @@ main {
 
     ReportUtil u = new ReportUtil();
     int64 now = u.now();
+    // O9REPORT_NOW pins the clock for reproducible reports and rotation tests.
+    Task<string> envNowTask = spawn EnvGetRaw("O9REPORT_NOW");
+    string envNow = envNowTask.await();
+    if(len(envNow) > 0) {
+        int64 envValue = u.atoi(envNow);
+        if(envValue > 0) {
+            now = envValue;
+        }
+    }
     int64 start = u.atoi(startStr);
     int64 end = u.atoi(endStr);
     if(start <= 0) {
@@ -332,13 +562,85 @@ main {
         email = cat("postmaster@", org);
     }
 
-    if(end <= start) {
+    if(cmp(auditDir, "rotate") == 0) {
+        // o9report o9report rotate [auditDir] [days]
+        auditDir = outDir;
+        if(len(auditDir) == 0) {
+            auditDir = "/mail/o9mail/audit";
+        }
+        int64 days = u.atoi(startStr);
+        if(days <= 0) {
+            print("o9report: usage: o9report o9report rotate [auditDir] [days]\n");
+        } else {
+            int64 cutoff = now - days * 86400;
+            File af = new File(auditDir);
+            string names = af.list();
+            String ns = new String(names);
+            int64 ni = 0;
+            int64 moved = 0;
+            int64 failed = 0;
+            string name = ns.line(0);
+            while(ni < 1000000 && len(name) > 0) {
+                string full = cat(cat(auditDir, "/"), name);
+                File ent = new File(full);
+                if(!ent.isDir()) {
+                    int64 ft = u.fileTime(name);
+                    if(ft > 0 && ft < cutoff) {
+                        string archiveDir = cat(auditDir, "/archive");
+                        string monthDir = cat(cat(archiveDir, "/"), u.yearMonth(ft));
+                        u.mkdir(archiveDir);
+                        u.mkdir(monthDir);
+                        string finalPath = cat(cat(monthDir, "/"), name);
+                        string tmpPath = cat(cat(monthDir, "/."), cat(name, ".tmp"));
+                        File fin = new File(finalPath);
+                        if(fin.exists()) {
+                            File src = new File(full);
+                            if(src.remove()) {
+                                moved = moved + 1;
+                            } else {
+                                failed = failed + 1;
+                                print("o9report: could not remove ", full, "\n");
+                            }
+                        } else if(u.copy(full, tmpPath) == 0) {
+                            if(u.rename(tmpPath, name) == 0) {
+                                File src = new File(full);
+                                if(src.remove()) {
+                                    moved = moved + 1;
+                                } else {
+                                    moved = moved + 1;
+                                    failed = failed + 1;
+                                    print("o9report: archived but could not remove ", full, "\n");
+                                }
+                            } else {
+                                File tmpf = new File(tmpPath);
+                                tmpf.remove();
+                                failed = failed + 1;
+                                print("o9report: could not place ", full, "\n");
+                            }
+                        } else {
+                            File tmpf = new File(tmpPath);
+                            tmpf.remove();
+                            failed = failed + 1;
+                            print("o9report: could not copy ", full, "\n");
+                        }
+                    }
+                }
+                ni = ni + 1;
+                name = ns.line(ni);
+            }
+            print("o9report: rotated ", intstr(moved), " event(s) older than ",
+                intstr(cutoff), " into ", cat(auditDir, "/archive"), "\n");
+            if(failed > 0) {
+                print("o9report: rotate failures=", intstr(failed), "\n");
+            }
+        }
+    } else if(end <= start) {
         print("o9report: end must be after start\n");
     } else {
-        File af = new File(auditDir);
-        string names = af.list();
+        string names = u.auditNames(auditDir);
         dictionary<ReportRow> rows = new dictionary<ReportRow>();
         dictionary<string> groups = new dictionary<string>();
+        dictionary<string> seen = new dictionary<string>();
         list<string> rowOrder = new list<string>();
         list<string> groupOrder = new list<string>();
         String ns = new String(names);
@@ -376,6 +678,15 @@ main {
                         }
                         if(when > 0 && (when < start || when >= end)) {
                             keep = false;
+                        }
+                        string mid = al.field("mid");
+                        if(keep && len(mid) > 0) {
+                            string dk = cat(tstr, cat("|", mid));
+                            if(seen.has(dk)) {
+                                keep = false;
+                            } else {
+                                seen.set(dk, "");
+                            }
                         }
                         if(keep) {
                             string rk = dom;

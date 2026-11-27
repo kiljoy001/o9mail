@@ -288,6 +288,13 @@ send again. See `docs/DESIGN.md`.
 ### 11. `o9report.o9` (DMARC Aggregate Reporter)
 * Reads the per-message files under `<mailRoot>/audit/` and aggregates by
   policy domain, `rua=`, source IP, disposition, and aligned DKIM/SPF result.
+* **Audit Rotation**: `o9report o9report rotate <auditDir> <days>` (the second
+  `o9report` is the 9P attach name) copies event files older than the cutoff
+  into `<auditDir>/archive/YYYY-MM/`, renames the completed copy into place,
+  and removes the live copy. The event survives in the archive, and report
+  mode reads the live directory plus one archive level, so an archived event
+  still contributes to a later report window. `O9REPORT_NOW` pins the clock
+  for reproducible reports and rotation tests.
 * Emits RFC 7489 Appendix C XML, a gzip file written with stored DEFLATE
   blocks (no external compressor), a base64 MIME message, and a `.rcpt`
   sidecar.
@@ -812,14 +819,15 @@ an external IMAPS/SMTP peer or a disposable 9front VM; they are not part of the
 offline self-tests.
 
 `test/test_mailfs_qemu.py <9front.img>` builds `mailfs`, `enroll`, `respond`,
-and `upas-sync` with `O9_ROOT` (default `../o9c-build-latest`), boots a
-disposable amd64 image (the image must provide `9pc64`), and exercises the
-AppUser handshake, vault reads, view reads, and a UPAS import. It needs
+`upas-sync`, and `o9report` with `O9_ROOT` (default `../o9c-build-latest`),
+boots a disposable amd64 image (the image must provide `9pc64`), and exercises
+the AppUser handshake, vault reads, view reads, and a UPAS import. It needs
 `mtools` and `qemu-system-x86_64`. On an amd64 image it completes the
 AppUser handshake, the vault binary roundtrip, the encrypted account, the
 offline and live IMAPS imports, digest dedup, the interrupted-write recovery
-cases, the quota and Archive view moves, and both headless client modes
-(sample data and a live mounted view).
+cases, the quota and Archive view moves, audit rotation with archived-event
+report replay, and both headless client modes (sample data and a live mounted
+view).
 
 ---
 

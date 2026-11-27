@@ -142,7 +142,15 @@ system needs no zlib or external compressor. It also writes a base64
 `application/gzip` MIME message and a `.rcpt` sidecar, leaving DKIM signing
 and delivery to the existing `smtpout`/`mailq` path. Forensic (`ruf=`)
 reports are deliberately omitted because they would export message content;
-only aggregate metadata leaves the node.
+only aggregate metadata leaves the node. Event files are named by epoch
+seconds; `o9report o9report rotate <auditDir> <days>` copies files older than
+the cutoff into `audit/archive/YYYY-MM/`, renames the completed copy into
+place, and removes the live source. 9P has no cross-directory rename, so the
+copy is completed before the source is removed; if an interrupted removal
+leaves both copies, the report dedupes events by `time` and `mid`.
+Report mode lists the live directory and one archive level, so a rotated event
+still contributes to its reporting window. Files without a leading epoch
+timestamp are left in place.
 
 Inbound mail must carry exactly one parseable `From:` header in the header
 block; missing, duplicate, multi-address, folded-unparseable, or body-only
@@ -211,8 +219,9 @@ covers that range. Reading a large message therefore costs one chunk of
 plaintext plus the record headers, not the whole message.
 
 Before production, add a cached chunk index so a ranged read does not walk
-every preceding record header, message paging, per-user rate limits, cleanup
-of old Trash, and rotation of old audit events. Multiuser isolation and
+every preceding record header, message paging, per-user rate limits, and
+cleanup of old Trash. Audit rotation archives old events by month; an operator
+retention policy for that archive remains. Multiuser isolation and
 interrupted-write recovery are tested on 9front by the disposable VM
 harnesses. Today `mailfs` is an authenticated encrypted mailbox prototype,
 not a general-purpose mail server.

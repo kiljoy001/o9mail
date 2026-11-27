@@ -28,7 +28,7 @@ def main():
         work = Path(temporary)
         imaps = LiveImaps(work / "imaps")
         for name in ("mailfs", "enroll", "respond", "upas-sync",
-                     "test_mailfs_recover", "o9mail"):
+                     "test_mailfs_recover", "o9mail", "o9report"):
             with (work / f"{name}.c").open("w") as output:
                 subprocess.run([str(O9 / "o9c/o9c"), f"{name}.o9"],
                                cwd=PROJECT, stdout=output, check=True)
@@ -55,7 +55,8 @@ def main():
                    "monocypher.c", "monocypher.h", "o9_dispatch_amd64.s")
         for name, path in ((name, work / name) for name in
                            ("mailfs.c", "enroll.c", "respond.c", "upas-sync.c",
-                            "vault-test.c", "test_mailfs_recover.c", "o9mail.c")):
+                            "vault-test.c", "test_mailfs_recover.c", "o9mail.c",
+                            "o9report.c")):
             subprocess.run(["mcopy", "-i", fat, str(path),
                             f"::o9mail/{name}"], check=True)
         for name in runtime:
@@ -117,6 +118,7 @@ def main():
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/vault-test.6 /tmp/o9mail/vault-test.c",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/test_mailfs_recover.6 /tmp/o9mail/test_mailfs_recover.c",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/o9mail.6 /tmp/o9mail/o9mail.c",
+                    "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/o9report.6 /tmp/o9mail/o9report.c",
                     "6l -o /tmp/mailfs /tmp/o9mail/mailfs.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/mail-enroll /tmp/o9mail/enroll.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/mail-respond /tmp/o9mail/respond.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
@@ -124,6 +126,7 @@ def main():
                     "6l -o /tmp/vault-test /tmp/o9mail/vault-test.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/recover-test /tmp/o9mail/test_mailfs_recover.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/o9mail-bin /tmp/o9mail/o9mail.6 /tmp/o9mail/libo9.a /amd64/lib/libdraw.a /amd64/lib/libmemdraw.a /amd64/lib/libmemlayer.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a",
+                    "6l -o /tmp/o9report /tmp/o9mail/o9report.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "/tmp/vault-test vault-test",
                     "/tmp/recover-test recover-test",
                     "/tmp/o9mail-bin o9mail",
@@ -209,6 +212,17 @@ def main():
                     "for(id in `{awk '/^id=/{sub(/^id=/,\"\");print}' /tmp/live-index.tab}) { echo $id >/tmp/mailmnt/0/view/inbox/select; cat /tmp/mailmnt/0/view/inbox/message }",
                     f"/tmp/upas-sync sync /tmp/mailmnt/0/view /mail/fs {IMAP_HOST}",
                     "cat /tmp/mailmnt/0/view/inbox/last",
+                    "mkdir /tmp/rotaudit",
+                    "echo 'time=1000 from=example.com rua=mailto:dmarc@example.net action=accept mid=aaaa dkim=fail spf=fail dmarcdisp=reject dkimaligned=0 spfaligned=0' >/tmp/rotaudit/1000.1",
+                    "echo 'time=150000 from=example.com rua=mailto:dmarc@example.net action=accept mid=bbbb dkim=fail spf=fail dmarcdisp=reject dkimaligned=0 spfaligned=0' >/tmp/rotaudit/150000.2",
+                    "echo 'not an event' >/tmp/rotaudit/notatime",
+                    "O9REPORT_NOW=200000 /tmp/o9report o9report rotate /tmp/rotaudit 1",
+                    "cat /tmp/rotaudit/archive/1970-01/1000.1 >/dev/null && echo ROTATED-OLD",
+                    "cat /tmp/rotaudit/150000.2 >/dev/null && echo KEPT-NEW",
+                    "cat /tmp/rotaudit/notatime >/dev/null && echo KEPT-UNDATED",
+                    "mkdir /tmp/rotreports",
+                    "O9REPORT_NOW=200000 /tmp/o9report o9report /tmp/rotaudit /tmp/rotreports 900 200000 example.com dmarc@example.com",
+                    "echo rotate-count `{grep -c '<count>2</count>' /tmp/rotreports/example.com-900-200000.xml}",
                     "/tmp/o9mail-bin o9mail viewlive /tmp/mailmnt/0/view",
                 ):
                     guest(command, 300 if "mk libo9" in command else
@@ -248,6 +262,16 @@ def main():
                              "s5=E|nil|nil|nil"):
                     if line not in transcript:
                         raise AssertionError(f"recovery check failed: {line}")
+                if "rotated 1 event(s)" not in transcript:
+                    raise AssertionError("audit rotation did not move the old event")
+                if "ROTATED-OLD" not in transcript:
+                    raise AssertionError("rotated event missing from the archive")
+                if "KEPT-NEW" not in transcript:
+                    raise AssertionError("rotation moved a recent event")
+                if "KEPT-UNDATED" not in transcript:
+                    raise AssertionError("rotation moved an undated file")
+                if not re.search(r"rotate-count\s+1\b", transcript):
+                    raise AssertionError("report did not read live and archived events")
                 if "state=verified" not in transcript or "principal=alice" not in transcript:
                     raise AssertionError("AppUser principal not verified")
                 if not re.search(
