@@ -308,6 +308,10 @@ function AdminReadAuditDirRaw(string path, int64 maxLines) string {
                 int r, i, j;
                 while((r = dirread(fd, &d)) > 0){
                     for(i = 0; i < r; i++){
+                        if((d[i].mode & DMDIR) != 0)
+                            continue;
+                        if(d[i].name[0] == '.')
+                            continue;
                         if(total == cap){
                             cap = (cap == 0) ? 64 : cap * 2;
                             names = realloc(names, cap * sizeof(char*));

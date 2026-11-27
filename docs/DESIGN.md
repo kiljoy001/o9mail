@@ -148,8 +148,9 @@ the cutoff into `audit/archive/YYYY-MM/`, renames the completed copy into
 place, and removes the live source. 9P has no cross-directory rename, so the
 copy is completed before the source is removed; if an interrupted removal
 leaves both copies, the report dedupes events by `time` and `mid`.
-Report mode lists the live directory and one archive level, so a rotated event
-still contributes to its reporting window. Files without a leading epoch
+Report mode lists the live directory and the two-level
+`audit/archive/YYYY-MM/` tree, so a rotated event still contributes to its
+reporting window. Files without a leading epoch
 timestamp are left in place.
 
 Inbound mail must carry exactly one parseable `From:` header in the header

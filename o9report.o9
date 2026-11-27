@@ -12,9 +12,9 @@
 // rotate archives event files whose leading epoch timestamp is older than
 // <days> under <auditDir>/archive/YYYY-MM/: it completes a copy, renames it
 // into place, and then removes the live file.  Report mode reads the live
-// directory plus one archive level and dedupes by time|mid, so archived
-// events still count.  O9REPORT_NOW pins the clock for reproducible reports
-// and rotation tests.
+// directory plus the two-level archive tree and dedupes by time|mid, so
+// archived events still count.  O9REPORT_NOW pins the clock for reproducible
+// reports and rotation tests.
 import "stdlib/process.o9";
 import "stdlib/string.o9";
 import "stdlib/collections.o9";
@@ -34,7 +34,7 @@ function ReportAtoiRaw(string s) int64 {
     int64 out;
     c {
         char *p = o9_string_cstr(s);
-        out = (p != nil) ? atoi(p) : 0;
+        out = (p != nil) ? strtoll(p, nil, 10) : 0;
         if(p != nil) free(p);
     }
     return out;
@@ -418,9 +418,9 @@ class ReportUtil {
         return t2.await();
     }
 
-    // Top-level event files plus one level of archive subdirectories.  The
-    // archive is audit/archive/YYYY-MM/<event>; a deeper manual tree is not
-    // read.  Dot files are rotation temporaries and are skipped.
+    // Top-level event files plus the archive tree audit/archive/YYYY-MM/.
+    // Only leaf files are returned: directory names are never appended, and
+    // dot files are rotation temporaries.  A deeper manual tree is not read.
     method string auditNames(string dir) {
         File f = new File(dir);
         string top = f.list();
@@ -431,7 +431,6 @@ class ReportUtil {
         while(i < 100000 && len(name) > 0) {
             String sn = new String(name);
             if(!sn.startsWith(".")) {
-                out = cat(out, cat(name, "\n"));
                 File sub = new File(cat(cat(dir, "/"), name));
                 if(sub.isDir()) {
                     string inner = sub.list();
@@ -441,7 +440,6 @@ class ReportUtil {
                     while(j < 100000 && len(iname) > 0) {
                         String sin = new String(iname);
                         if(!sin.startsWith(".")) {
-                            out = cat(out, cat(cat(name, "/"), cat(iname, "\n")));
                             File subsub = new File(cat(cat(cat(dir, "/"), name),
                                 cat("/", iname)));
                             if(subsub.isDir()) {
@@ -452,17 +450,25 @@ class ReportUtil {
                                 while(k < 100000 && len(lname) > 0) {
                                     String sl = new String(lname);
                                     if(!sl.startsWith(".")) {
-                                        out = cat(out, cat(cat(cat(name, "/"),
-                                            cat(iname, "/")), cat(lname, "\n")));
+                                        File lf = new File(cat(cat(cat(cat(dir, "/"),
+                                            name), cat("/", iname)), cat("/", lname)));
+                                        if(!lf.isDir()) {
+                                            out = cat(out, cat(cat(cat(name, "/"),
+                                                cat(iname, "/")), cat(lname, "\n")));
+                                        }
                                     }
                                     k = k + 1;
                                     lname = ls.line(k);
                                 }
+                            } else {
+                                out = cat(out, cat(cat(name, "/"), cat(iname, "\n")));
                             }
                         }
                         j = j + 1;
                         iname = is.line(j);
                     }
+                } else {
+                    out = cat(out, cat(name, "\n"));
                 }
             }
             i = i + 1;
@@ -529,6 +535,10 @@ main {
     string endStr = a4t.await();
     string org = a5t.await();
     string email = a6t.await();
+    // Rotate mode must see the raw arg2: report-mode defaults would turn an
+    // omitted audit directory into /mail/o9mail/reports.
+    bool rotateMode = (cmp(auditDir, "rotate") == 0);
+    string rotateDir = outDir;
 
     ReportUtil u = new ReportUtil();
     int64 now = u.now();
@@ -562,9 +572,9 @@ main {
         email = cat("postmaster@", org);
     }
 
-    if(cmp(auditDir, "rotate") == 0) {
+    if(rotateMode) {
         // o9report o9report rotate [auditDir] [days]
-        auditDir = outDir;
+        auditDir = rotateDir;
         if(len(auditDir) == 0) {
             auditDir = "/mail/o9mail/audit";
         }
@@ -588,40 +598,42 @@ main {
                     if(ft > 0 && ft < cutoff) {
                         string archiveDir = cat(auditDir, "/archive");
                         string monthDir = cat(cat(archiveDir, "/"), u.yearMonth(ft));
-                        u.mkdir(archiveDir);
-                        u.mkdir(monthDir);
-                        string finalPath = cat(cat(monthDir, "/"), name);
-                        string tmpPath = cat(cat(monthDir, "/."), cat(name, ".tmp"));
-                        File fin = new File(finalPath);
-                        if(fin.exists()) {
-                            File src = new File(full);
-                            if(src.remove()) {
-                                moved = moved + 1;
-                            } else {
-                                failed = failed + 1;
-                                print("o9report: could not remove ", full, "\n");
-                            }
-                        } else if(u.copy(full, tmpPath) == 0) {
-                            if(u.rename(tmpPath, name) == 0) {
+                        if(u.mkdir(archiveDir) != 0 || u.mkdir(monthDir) != 0) {
+                            failed = failed + 1;
+                            print("o9report: could not create archive directory for ", full, "\n");
+                        } else {
+                            string finalPath = cat(cat(monthDir, "/"), name);
+                            string tmpPath = cat(cat(monthDir, "/."), cat(name, ".tmp"));
+                            File fin = new File(finalPath);
+                            if(fin.exists()) {
                                 File src = new File(full);
                                 if(src.remove()) {
                                     moved = moved + 1;
                                 } else {
-                                    moved = moved + 1;
                                     failed = failed + 1;
-                                    print("o9report: archived but could not remove ", full, "\n");
+                                    print("o9report: could not remove ", full, "\n");
+                                }
+                            } else if(u.copy(full, tmpPath) == 0) {
+                                if(u.rename(tmpPath, name) == 0) {
+                                    File src = new File(full);
+                                    if(src.remove()) {
+                                        moved = moved + 1;
+                                    } else {
+                                        failed = failed + 1;
+                                        print("o9report: archived but could not remove ", full, "\n");
+                                    }
+                                } else {
+                                    File tmpf = new File(tmpPath);
+                                    tmpf.remove();
+                                    failed = failed + 1;
+                                    print("o9report: could not place ", full, "\n");
                                 }
                             } else {
                                 File tmpf = new File(tmpPath);
                                 tmpf.remove();
                                 failed = failed + 1;
-                                print("o9report: could not place ", full, "\n");
+                                print("o9report: could not copy ", full, "\n");
                             }
-                        } else {
-                            File tmpf = new File(tmpPath);
-                            tmpf.remove();
-                            failed = failed + 1;
-                            print("o9report: could not copy ", full, "\n");
                         }
                     }
                 }
@@ -648,13 +660,15 @@ main {
         string name = ns.line(0);
         while(ni < 100000 && len(name) > 0) {
             String nm = new String(name);
-            int64 dot = nm.indexOf(".");
+            int64 slash = nm.lastIndexOf("/");
+            string base = name;
+            if(slash >= 0) {
+                base = nm.slice(slash + 1, nm.length() - slash - 1);
+            }
+            int64 ft = u.fileTime(base);
             bool inRange = true;
-            if(dot > 0) {
-                int64 ft = u.atoi(nm.slice(0, dot));
-                if(ft > 0 && (ft < start || ft >= end)) {
-                    inRange = false;
-                }
+            if(ft > 0 && (ft < start || ft >= end)) {
+                inRange = false;
             }
             if(inRange) {
                 string content = readfile(cat(cat(auditDir, "/"), name));
