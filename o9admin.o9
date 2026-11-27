@@ -196,17 +196,23 @@ function AdminVaultStatsRaw(string root, string quota) string {
     c {
         char *r = o9_string_cstr(root);
         char *q = o9_string_cstr(quota);
-        char path[1200], sz[64];
-        Dir *ud = nil, *md = nil;
-        int fd, un, mn, i, j;
+        char path[1200], p2[1300], p3[1400], sz[64];
+        Dir *ud = nil, *ad = nil, *cd = nil, *lf = nil, *dd;
+        int fd, ufd, afd, cfd, un, an, cn, ln, i, j, k, l, hx;
         int users = 0, msgs = 0;
         vlong bytes = 0, qv = 0;
+        char *nm;
 
         out = nil;
         if(q != nil && q[0] != 0)
             qv = atol(q);
         if(qv <= 0)
             qv = 1073741824;
+
+#define ADHEX(ch) (((ch) >= '0' && (ch) <= '9') || ((ch) >= 'a' && (ch) <= 'f'))
+#define ADHEX2(s) (ADHEX((s)[0]) && ADHEX((s)[1]))
+#define ADENC36(s) (strlen(s) == 36 && strcmp((s) + 32, ".enc") == 0)
+
         if(r != nil && r[0] != 0){
             fd = open(r, OREAD);
             if(fd >= 0){
@@ -214,33 +220,94 @@ function AdminVaultStatsRaw(string root, string quota) string {
                     for(i = 0; i < un; i++){
                         if(!(ud[i].mode & DMDIR))
                             continue;
+                        if(strcmp(ud[i].name, "audit") == 0 ||
+                           strcmp(ud[i].name, "spool") == 0)
+                            continue;
                         users++;
                         snprint(path, sizeof path, "%s/%s", r, ud[i].name);
-                        int ufd = open(path, OREAD);
+                        ufd = open(path, OREAD);
                         if(ufd < 0)
                             continue;
-                        while((mn = dirread(ufd, &md)) > 0){
-                            for(j = 0; j < mn; j++){
-                                char *nm = md[j].name;
-                                if(strlen(nm) != 36 || strcmp(nm + 32, ".enc") != 0)
+                        an = dirreadall(ufd, &ad);
+                        close(ufd);
+                        if(an <= 0 || ad == nil){
+                            free(ad);
+                            ad = nil;
+                            continue;
+                        }
+                        for(j = 0; j < an; j++){
+                            nm = ad[j].name;
+                            if((ad[j].mode & DMDIR) && strlen(nm) == 2 && ADHEX2(nm)){
+                                snprint(p2, sizeof p2, "%s/%s", path, nm);
+                                afd = open(p2, OREAD);
+                                if(afd < 0)
                                     continue;
-                                int hx = 1;
-                                for(int k = 0; k < 32; k++){
-                                    char ch = nm[k];
-                                    if(!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))){
+                                cn = dirreadall(afd, &cd);
+                                close(afd);
+                                if(cn <= 0 || cd == nil){
+                                    free(cd);
+                                    cd = nil;
+                                    continue;
+                                }
+                                for(k = 0; k < cn; k++){
+                                    if(!(cd[k].mode & DMDIR) || strlen(cd[k].name) != 2 ||
+                                       !ADHEX2(cd[k].name))
+                                        continue;
+                                    snprint(p3, sizeof p3, "%s/%s", p2, cd[k].name);
+                                    cfd = open(p3, OREAD);
+                                    if(cfd < 0)
+                                        continue;
+                                    ln = dirreadall(cfd, &lf);
+                                    close(cfd);
+                                    if(ln <= 0 || lf == nil){
+                                        free(lf);
+                                        lf = nil;
+                                        continue;
+                                    }
+                                    for(l = 0; l < ln; l++){
+                                        nm = lf[l].name;
+                                        if(lf[l].mode & DMDIR)
+                                            continue;
+                                        if(!ADENC36(nm))
+                                            continue;
+                                        hx = 1;
+                                        for(int z = 0; z < 32; z++)
+                                            if(!ADHEX(nm[z])){
+                                                hx = 0;
+                                                break;
+                                            }
+                                        if(hx){
+                                            msgs++;
+                                            bytes += lf[l].length;
+                                        }
+                                    }
+                                    free(lf);
+                                    lf = nil;
+                                }
+                                free(cd);
+                                cd = nil;
+                            } else if(!(ad[j].mode & DMDIR) && ADENC36(nm)){
+                                hx = 1;
+                                for(l = 0; l < 32; l++)
+                                    if(!ADHEX(nm[l])){
                                         hx = 0;
                                         break;
                                     }
+                                if(hx){
+                                    snprint(p2, sizeof p2, "%s/%.2s/%.2s/%s",
+                                        path, nm, nm + 2, nm);
+                                    dd = dirstat(p2);
+                                    if(dd != nil)
+                                        free(dd);
+                                    else {
+                                        msgs++;
+                                        bytes += ad[j].length;
+                                    }
                                 }
-                                if(!hx)
-                                    continue;
-                                msgs++;
-                                bytes += md[j].length;
                             }
-                            free(md);
-                            md = nil;
                         }
-                        close(ufd);
+                        free(ad);
+                        ad = nil;
                     }
                     free(ud);
                     ud = nil;
@@ -248,6 +315,10 @@ function AdminVaultStatsRaw(string root, string quota) string {
                 close(fd);
             }
         }
+#undef ADENC36
+#undef ADHEX2
+#undef ADHEX
+
         if(bytes >= ((vlong)1 << 30))
             snprint(sz, sizeof sz, "%ldg", (long)(bytes >> 30));
         else if(bytes >= ((vlong)1 << 20))

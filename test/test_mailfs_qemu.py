@@ -156,7 +156,7 @@ def main():
                     "cat /tmp/mailmnt/0/view/inbox/index.tab >/tmp/mail-index.tab",
                     "cat /tmp/mail-index.tab",
                     "ls /tmp/o9mail-private/alice",
-                    "grep secret-owl-5937 /tmp/o9mail-private/alice/*.enc >/tmp/mail-leak",
+                    "grep secret-owl-5937 /tmp/o9mail-private/alice/[0-9a-f][0-9a-f]/[0-9a-f][0-9a-f]/*.enc >/tmp/mail-leak",
                     "wc -c /tmp/mail-leak",
                     "mid=`{awk '/^id=/{sub(/^id=/,\"\");print}' /tmp/mail-index.tab}",
                     "echo $mid >/tmp/mailmnt/0/view/inbox/select",
@@ -197,7 +197,7 @@ def main():
                     "cat /tmp/mailmnt/0/view/inbox/origin",
                     "cat /tmp/mailmnt/0/view/inbox/index.tab",
                     "cat /tmp/mailmnt/0/view/inbox/message",
-                    "ls /tmp/o9mail-private/alice/*.enc | wc -l",
+                    "echo MSGCOUNT `{ls /tmp/o9mail-private/alice/[0-9a-f][0-9a-f]/[0-9a-f][0-9a-f]/*.enc | wc -l}",
                     "ip/ipconfig ether /net/ether0 10.0.2.15 255.255.255.0 10.0.2.2",
                     "mkdir /tmp/o9mail-trust",
                     "cp /n/9fat/o9mail/mail-trust /tmp/o9mail-trust/mail",
@@ -278,6 +278,10 @@ def main():
                              "s5=E|nil|nil|nil"):
                     if line not in transcript:
                         raise AssertionError(f"recovery check failed: {line}")
+                for line in ("s6=SIXTMP|nil|nil|nil", "s7=SEVEN|nil",
+                             "s8=FLATDIFF|SHARDDIFF"):
+                    if not re.search(r"(?m)^" + re.escape(line) + r"\r?$", transcript):
+                        raise AssertionError(f"shard recovery check failed: {line}")
                 if "rotated 1 event(s)" not in transcript:
                     raise AssertionError("audit rotation did not move the old event")
                 if not re.search(r"(?m)^ROTATED-OLD\r?$", transcript):
@@ -325,11 +329,11 @@ def main():
                     raise AssertionError("UPAS import did not deduplicate")
                 if "upas-sync: invalid account or unexpected host" not in transcript:
                     raise AssertionError("UPAS import accepted an unexpected host")
-                if not re.search(
-                    r"term% ls /tmp/o9mail-private/alice/\*\.enc \| wc -l; echo MAILEND\d+\n"
-                    r"\s*4\s*\n", transcript
-                ):
-                    raise AssertionError("duplicate sync changed message count")
+                filecount = re.search(r"(?m)^MSGCOUNT (\d+)\r?$", transcript)
+                if filecount is None or filecount.group(1) != "2":
+                    raise AssertionError(
+                        f"duplicate sync changed message count: "
+                        f"{filecount.group(1) if filecount else None}")
                 if not re.search(
                     r"term% cat /tmp/mailmnt/0/view/inbox/message; echo MAILEND\d+\n"
                     r"Subject: imported-otter-3741",
@@ -354,7 +358,9 @@ def main():
                 for line in transcript.splitlines():
                     if line.startswith("term% "):
                         continue
-                    if ("rotated " in line or "ROTATED-OLD" in line or
+                    if (line.startswith("s6=") or line.startswith("s7=") or
+                            line.startswith("s8=") or
+                            "rotated " in line or "ROTATED-OLD" in line or
                             "KEPT-NEW" in line or "KEPT-UNDATED" in line or
                             "REMOVED-LIVE" in line or "rotate-count" in line or
                             "DEDUP-ROTATED" in line or

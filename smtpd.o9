@@ -716,41 +716,321 @@ function SmtpPrivateDirRaw(string path) int64 {
 }
 
 
-// Message bytes charged to a recipient: 32-hex .enc files only.
+function SmtpEnsureShardRaw(string userDir, string mid) int64 {
+    int64 ok;
+    c {
+        char *u = o9_string_cstr(userDir);
+        char *m = o9_string_cstr(mid);
+        char ab[3], cd[3], p1[1200], p2[1300];
+        Dir *d;
+        int fd, i;
+
+        ok = -1;
+        if(u != nil && m != nil && strlen(m) == 32){
+            for(i = 0; i < 32; i++)
+                if(!((m[i] >= '0' && m[i] <= '9') ||
+                     (m[i] >= 'a' && m[i] <= 'f'))){
+                    ok = -3;
+                    break;
+                }
+            if(ok == -1){
+                ab[0] = m[0]; ab[1] = m[1]; ab[2] = 0;
+                cd[0] = m[2]; cd[1] = m[3]; cd[2] = 0;
+                snprint(p1, sizeof p1, "%s/%s", u, ab);
+                d = dirstat(p1);
+                if(d == nil){
+                    fd = create(p1, OREAD, DMDIR|0700);
+                    if(fd >= 0)
+                        close(fd);
+                    d = dirstat(p1);
+                }
+                if(d == nil || !(d->mode & DMDIR) || (d->mode & 077) != 0 ||
+                   strcmp(d->uid, getuser()) != 0){
+                    if(d != nil) free(d);
+                    ok = -2;
+                } else {
+                    free(d);
+                    snprint(p2, sizeof p2, "%s/%s", p1, cd);
+                    d = dirstat(p2);
+                    if(d == nil){
+                        fd = create(p2, OREAD, DMDIR|0700);
+                        if(fd >= 0)
+                            close(fd);
+                        d = dirstat(p2);
+                    }
+                    if(d == nil || !(d->mode & DMDIR) || (d->mode & 077) != 0 ||
+                       strcmp(d->uid, getuser()) != 0){
+                        if(d != nil) free(d);
+                        ok = -2;
+                    } else {
+                        free(d);
+                        ok = 0;
+                    }
+                }
+            }
+        }
+        if(u != nil) free(u);
+        if(m != nil) free(m);
+    }
+    return ok;
+}
+
+// Message bytes charged to a recipient: 32-hex .enc files only, across
+// sharded <ab>/<cd> leaves plus any unmigrated flat files.
 function SmtpDirUsageRaw(string path) int64 {
     int64 out;
     c {
-        char *p;
-        int fd, n, i, j;
-        Dir *dirs;
+        char *u;
+        char p1[1200], p2[1300];
+        Dir *top = nil, *mid = nil, *leaf = nil, *dd;
+        int tfd, mfd, lfd, tn, mn, ln, i, j, k, hx, l;
+        char *nm;
+        vlong total = 0;
 
-        out = 0;
-        p = o9_string_cstr(path);
-        if(p != nil){
-            fd = open(p, OREAD);
-            free(p);
-            if(fd >= 0){
-                dirs = nil;
-                n = dirreadall(fd, &dirs);
-                close(fd);
-                if(n > 0 && dirs != nil){
-                    for(i = 0; i < n; i++){
-                        p = dirs[i].name;
-                        if(strlen(p) != 36 || strcmp(p + 32, ".enc") != 0)
-                            continue;
-                        for(j = 0; j < 32; j++)
-                            if(!((p[j] >= '0' && p[j] <= '9') ||
-                                 (p[j] >= 'a' && p[j] <= 'f')))
-                                break;
-                        if(j == 32)
-                            out += dirs[i].length;
+        u = o9_string_cstr(path);
+        if(u != nil){
+            tfd = open(u, OREAD);
+            if(tfd >= 0){
+                tn = dirreadall(tfd, &top);
+                close(tfd);
+                if(tn > 0 && top != nil){
+                    for(i = 0; i < tn; i++){
+                        nm = top[i].name;
+                        if((top[i].mode & DMDIR) && strlen(nm) == 2 &&
+                           ((nm[0] >= '0' && nm[0] <= '9') || (nm[0] >= 'a' && nm[0] <= 'f')) &&
+                           ((nm[1] >= '0' && nm[1] <= '9') || (nm[1] >= 'a' && nm[1] <= 'f'))){
+                            snprint(p1, sizeof p1, "%s/%s", u, nm);
+                            mfd = open(p1, OREAD);
+                            if(mfd < 0)
+                                continue;
+                            mn = dirreadall(mfd, &mid);
+                            close(mfd);
+                            if(mn <= 0 || mid == nil){
+                                free(mid);
+                                mid = nil;
+                                continue;
+                            }
+                            for(j = 0; j < mn; j++){
+                                if(!(mid[j].mode & DMDIR) || strlen(mid[j].name) != 2)
+                                    continue;
+                                if(!((mid[j].name[0] >= '0' && mid[j].name[0] <= '9') ||
+                                     (mid[j].name[0] >= 'a' && mid[j].name[0] <= 'f')))
+                                    continue;
+                                if(!((mid[j].name[1] >= '0' && mid[j].name[1] <= '9') ||
+                                     (mid[j].name[1] >= 'a' && mid[j].name[1] <= 'f')))
+                                    continue;
+                                snprint(p2, sizeof p2, "%s/%s", p1, mid[j].name);
+                                lfd = open(p2, OREAD);
+                                if(lfd < 0)
+                                    continue;
+                                ln = dirreadall(lfd, &leaf);
+                                close(lfd);
+                                if(ln <= 0 || leaf == nil){
+                                    free(leaf);
+                                    leaf = nil;
+                                    continue;
+                                }
+                                for(k = 0; k < ln; k++){
+                                    nm = leaf[k].name;
+                                    if(leaf[k].mode & DMDIR)
+                                        continue;
+                                    if(strlen(nm) != 36 || strcmp(nm + 32, ".enc") != 0)
+                                        continue;
+                                    hx = 1;
+                                    for(l = 0; l < 32; l++)
+                                        if(!((nm[l] >= '0' && nm[l] <= '9') ||
+                                             (nm[l] >= 'a' && nm[l] <= 'f'))){
+                                            hx = 0;
+                                            break;
+                                        }
+                                    if(hx)
+                                        total += leaf[k].length;
+                                }
+                                free(leaf);
+                                leaf = nil;
+                            }
+                            free(mid);
+                            mid = nil;
+                        } else if(!(top[i].mode & DMDIR) && strlen(nm) == 36 &&
+                                  strcmp(nm + 32, ".enc") == 0){
+                            hx = 1;
+                            for(l = 0; l < 32; l++)
+                                if(!((nm[l] >= '0' && nm[l] <= '9') ||
+                                     (nm[l] >= 'a' && nm[l] <= 'f'))){
+                                    hx = 0;
+                                    break;
+                                }
+                            if(hx){
+                                snprint(p1, sizeof p1, "%s/%.2s/%.2s/%s",
+                                    u, nm, nm + 2, nm);
+                                dd = dirstat(p1);
+                                if(dd != nil)
+                                    free(dd);
+                                else
+                                    total += top[i].length;
+                            }
+                        }
                     }
                 }
-                free(dirs);
+                free(top);
             }
+            free(u);
+        }
+        out = total;
+    }
+    return out;
+}
+
+function SmtpQuotaReadRaw(string userDir) int64 {
+    int64 out;
+    c {
+        char *u = o9_string_cstr(userDir);
+        char p[1200], buf[64];
+        int fd, i, valid;
+        long n;
+
+        out = -1;
+        if(u != nil){
+            snprint(p, sizeof p, "%s/quota.used", u);
+            fd = open(p, OREAD);
+            if(fd >= 0){
+                n = read(fd, buf, sizeof buf - 1);
+                close(fd);
+                if(n > 0){
+                    buf[n] = 0;
+                    valid = 1;
+                    for(i = 0; i < n && buf[i] != '\n' && buf[i] != ' '; i++)
+                        if(buf[i] < '0' || buf[i] > '9'){
+                            valid = 0;
+                            break;
+                        }
+                    if(valid)
+                        out = strtoll(buf, nil, 10);
+                }
+            }
+            free(u);
         }
     }
     return out;
+}
+
+function SmtpLockRaw(string userDir) int64 {
+    int64 fd;
+    c {
+        char *u = o9_string_cstr(userDir);
+        char p[1200];
+        int f, i;
+
+        fd = -1;
+        if(u != nil){
+            snprint(p, sizeof p, "%s/quota.lock", u);
+            for(i = 0; i < 500; i++){
+                f = open(p, ORDWR);
+                if(f < 0)
+                    f = create(p, ORDWR|OEXCL, DMEXCL|0600);
+                if(f >= 0){
+                    fd = f;
+                    break;
+                }
+                sleep(10);
+            }
+            free(u);
+        }
+    }
+    return fd;
+}
+
+function SmtpUnlockRaw(int64 fd) int64 {
+    int64 ok;
+    c {
+        ok = (fd >= 0) ? close(fd) : -1;
+    }
+    return ok;
+}
+
+function SmtpQuotaWriteRaw(string userDir, int64 value) int64 {
+    int64 ok;
+    c {
+        char *u = o9_string_cstr(userDir);
+        char p[1200], tmp[1300], old[1300], buf[64];
+        Dir *d;
+        int fd, have;
+        long n;
+
+        ok = -1;
+        if(u != nil && value >= 0){
+            snprint(p, sizeof p, "%s/quota.used", u);
+            snprint(tmp, sizeof tmp, "%s.tmp", p);
+            snprint(old, sizeof old, "%s.old", p);
+            n = snprint(buf, sizeof buf, "%lld\n", (vlong)value);
+            fd = create(tmp, OWRITE|OTRUNC, 0600);
+            if(fd >= 0){
+                if(write(fd, buf, n) == n){
+                    close(fd);
+                    d = dirstat(p);
+                    have = d != nil;
+                    if(d != nil) free(d);
+                    if(have){
+                        remove(old);
+                        d = dirstat(p);
+                        if(d != nil){
+                            d->name = "quota.used.old";
+                            if(dirwstat(p, d) < 0)
+                                have = -1;
+                            free(d);
+                        } else
+                            have = -1;
+                    }
+                    if(have != -1){
+                        d = dirstat(tmp);
+                        if(d != nil){
+                            d->name = "quota.used";
+                            if(dirwstat(tmp, d) >= 0){
+                                ok = 0;
+                                if(have)
+                                    remove(old);
+                            }
+                            free(d);
+                        }
+                    }
+                } else
+                    close(fd);
+            }
+            if(ok != 0)
+                remove(tmp);
+            free(u);
+        }
+    }
+    return ok;
+}
+
+function SmtpQuotaAdjustRaw(string userDir, int64 delta) int64 {
+    Task<int64> lockTask = spawn SmtpLockRaw(userDir);
+    int64 fd = lockTask.await();
+    if(fd < 0) {
+        return -1;
+    }
+    Task<int64> readTask = spawn SmtpQuotaReadRaw(userDir);
+    int64 used = readTask.await();
+    if(used < 0) {
+        Task<int64> usageTask = spawn SmtpDirUsageRaw(userDir);
+        used = usageTask.await();
+        if(used < 0) {
+            used = 0;
+        }
+    }
+    int64 next = used + delta;
+    if(next < 0) {
+        next = 0;
+    }
+    Task<int64> writeTask = spawn SmtpQuotaWriteRaw(userDir, next);
+    int64 ok = writeTask.await();
+    Task<int64> unlockTask = spawn SmtpUnlockRaw(fd);
+    unlockTask.await();
+    if(ok != 0) {
+        return -1;
+    }
+    return next;
 }
 
 function SmtpHexToBinRaw(string hex) string {
@@ -1280,8 +1560,16 @@ class SmtpSession {
             return true;
         }
         string userMaildir = cat(cat(mailRoot, "/"), localPart);
-        Task<int64> u = spawn SmtpDirUsageRaw(userMaildir);
-        int64 used = u.await();
+        // Create the mailbox directory before taking its quota lock; an
+        // enrolled recipient would get it on delivery anyway.
+        Task<int64> mkdirTask = spawn SmtpPrivateDirRaw(userMaildir);
+        if(mkdirTask.await() != 1) {
+            return true;
+        }
+        // A zero adjustment serializes on quota.lock, rebuilds a missing
+        // cache, and returns the current total for the check below.
+        Task<int64> q = spawn SmtpQuotaAdjustRaw(userMaildir, 0);
+        int64 used = q.await();
         if(used < 0) {
             used = 0;
         }
@@ -1312,17 +1600,35 @@ class SmtpSession {
             return false;
         }
 
-        // 3. Ensure private 0700 mailbox directory exists
+        // 3. Ensure private 0700 mailbox directory and shard exist
         string userMaildir = cat(cat(mailRoot, "/"), localPart);
         Task<int64> dirTask = spawn SmtpPrivateDirRaw(userMaildir);
         if(dirTask.await() != 1) {
             return false;
         }
+        Task<int64> shardTask = spawn SmtpEnsureShardRaw(userMaildir, mid);
+        if(shardTask.await() != 0) {
+            return false;
+        }
 
         // 4. Stream the envelope and message into O9SEAL2 chunks.
-        string destPath = cat(cat(cat(userMaildir, "/"), mid), ".enc");
+        String ms = new String(mid);
+        string ab = ms.slice(0, 2);
+        string cd = ms.slice(2, 2);
+        string destPath = cat(cat(cat(cat(cat(userMaildir, "/"), ab), "/"), cd),
+            cat("/", cat(mid, ".enc")));
+        // Initialize quota.used before the new file exists, so a first
+        // delivery cannot count its own bytes twice.
+        Task<int64> initQuota = spawn SmtpQuotaAdjustRaw(userMaildir, 0);
+        initQuota.await();
         bool sealed = sealHybridStream(destPath, sealedKey, k, source, prepend, bodyPath, bodyLen);
         if(sealed) {
+            Task<int64> sizeTask = spawn SmtpFileSizeRaw(destPath);
+            int64 sz = sizeTask.await();
+            if(sz > 0) {
+                Task<int64> adjTask = spawn SmtpQuotaAdjustRaw(userMaildir, sz);
+                adjTask.await();
+            }
             print("smtpd: zero-knowledge sealed message ", mid, " stored in ", destPath, " (", bodyLen, " body bytes)\n");
             return true;
         }

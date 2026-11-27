@@ -1,32 +1,67 @@
-// Offline checks for interrupted new-message writes: a completed .tmp with a
-// .done marker is promoted, an old copy is restored, stale artifacts are
-// removed, and a lone .tmp is left alone.
+// Offline checks for interrupted new-message writes and sharded storage:
+// a completed .tmp with a .done marker is promoted, an old copy is restored,
+// stale artifacts are removed, a lone .tmp is left alone, a shard .tmp/.done
+// is promoted, a flat file migrates to its shard, and differing flat/shard
+// copies are both left untouched.
 import "mailfs.o9";
 import "stdlib/file.o9";
 import "stdlib/string.o9";
 
+function pick(string a, string b) string {
+    string v = readfile(a);
+    if(v == nil) {
+        v = readfile(b);
+    }
+    if(v == nil) {
+        v = "nil";
+    }
+    return v;
+}
+
+function shardFile(string rpath, string bname) string {
+    String bs = new String(bname);
+    string ab = bs.slice(0, 2);
+    string cd = bs.slice(2, 2);
+    return cat(cat(cat(cat(cat(rpath, "/"), ab), "/"), cd),
+        cat("/", cat(bname, ".enc")));
+}
+
+function flatFile(string rpath, string bname) string {
+    return cat(cat(cat(rpath, "/"), bname), ".enc");
+}
+
 function recoverState(string rpath, string bname) string {
-    string p = cat(cat(rpath, "/"), cat(bname, ".enc"));
-    string o = cat(p, ".old");
-    string t = cat(p, ".tmp");
-    string d = cat(p, ".done");
-    string a = readfile(p);
-    string b = readfile(o);
-    string c = readfile(t);
-    string e = readfile(d);
-    if(a == nil) {
-        a = "nil";
-    }
-    if(b == nil) {
-        b = "nil";
-    }
-    if(c == nil) {
-        c = "nil";
-    }
-    if(e == nil) {
-        e = "nil";
-    }
+    Task<string> shardTask = spawn shardFile(rpath, bname);
+    string sp = shardTask.await();
+    Task<string> flatTask = spawn flatFile(rpath, bname);
+    string fp = flatTask.await();
+    Task<string> at = spawn pick(sp, fp);
+    Task<string> bt = spawn pick(cat(sp, ".old"), cat(fp, ".old"));
+    Task<string> ct = spawn pick(cat(sp, ".tmp"), cat(fp, ".tmp"));
+    Task<string> et = spawn pick(cat(sp, ".done"), cat(fp, ".done"));
+    string a = at.await();
+    string b = bt.await();
+    string c = ct.await();
+    string e = et.await();
     return cat(cat(cat(cat(cat(a, "|"), b), "|"), cat(c, "|")), e);
+}
+
+function shardContent(string rpath, string bname) string {
+    Task<string> p = spawn shardFile(rpath, bname);
+    string v = readfile(p.await());
+    if(v == nil) {
+        v = "nil";
+    }
+    return v;
+}
+
+function flatContent(string rpath, string bname) string {
+    Task<string> p = spawn flatFile(rpath, bname);
+    string v = readfile(p.await());
+    if(v == nil) {
+        v = "nil";
+    }
+    return v;
 }
 
 main {
@@ -39,12 +74,16 @@ main {
     string b3 = "33333333333333333333333333333333";
     string b4 = "44444444444444444444444444444444";
     string b5 = "55555555555555555555555555555555";
+    string b6 = "66666666666666666666666666666666";
+    string b7 = "77777777777777777777777777777777";
+    string b8 = "88888888888888888888888888888888";
 
     // 1: final present -> remove .old, .tmp, .done
     string d1 = cat(root, "/s1");
     File f1 = new File(d1);
     f1.mkdirAll();
-    string p1 = cat(cat(d1, "/"), cat(b1, ".enc"));
+    Task<string> p1t = spawn flatFile(d1, b1);
+    string p1 = p1t.await();
     wr = writefile(p1, "A");
     wr = writefile(cat(p1, ".old"), "OLDA");
     wr = writefile(cat(p1, ".tmp"), "TMPA");
@@ -58,7 +97,8 @@ main {
     string d2 = cat(root, "/s2");
     File f2 = new File(d2);
     f2.mkdirAll();
-    string p2 = cat(cat(d2, "/"), cat(b2, ".enc"));
+    Task<string> p2t = spawn flatFile(d2, b2);
+    string p2 = p2t.await();
     wr = writefile(cat(p2, ".tmp"), "TMPB");
     wr = writefile(cat(p2, ".done"), "");
     Task<int64> r2 = spawn MailRecoverDirRaw(d2);
@@ -70,7 +110,8 @@ main {
     string d3 = cat(root, "/s3");
     File f3 = new File(d3);
     f3.mkdirAll();
-    string p3 = cat(cat(d3, "/"), cat(b3, ".enc"));
+    Task<string> p3t = spawn flatFile(d3, b3);
+    string p3 = p3t.await();
     wr = writefile(cat(p3, ".old"), "OLDC");
     Task<int64> r3 = spawn MailRecoverDirRaw(d3);
     r3.await();
@@ -81,7 +122,8 @@ main {
     string d4 = cat(root, "/s4");
     File f4 = new File(d4);
     f4.mkdirAll();
-    string p4 = cat(cat(d4, "/"), cat(b4, ".enc"));
+    Task<string> p4t = spawn flatFile(d4, b4);
+    string p4 = p4t.await();
     wr = writefile(cat(p4, ".tmp"), "TMPD");
     Task<int64> r4 = spawn MailRecoverDirRaw(d4);
     r4.await();
@@ -92,11 +134,55 @@ main {
     string d5 = cat(root, "/s5");
     File f5 = new File(d5);
     f5.mkdirAll();
-    string p5 = cat(cat(d5, "/"), cat(b5, ".enc"));
+    Task<string> p5t = spawn flatFile(d5, b5);
+    string p5 = p5t.await();
     wr = writefile(p5, "E");
     wr = writefile(cat(p5, ".done"), "");
     Task<int64> r5 = spawn MailRecoverDirRaw(d5);
     r5.await();
     Task<string> q5 = spawn recoverState(d5, b5);
     print("s5=", q5.await(), "\n");
+
+    // 6: interrupted .tmp/.done inside a shard -> promote in place
+    string d6 = cat(root, "/s6");
+    File f6 = new File(d6);
+    f6.mkdirAll();
+    Task<int64> e6 = spawn MailEnsureShardRaw(d6, b6);
+    e6.await();
+    Task<string> p6t = spawn shardFile(d6, b6);
+    string p6 = p6t.await();
+    wr = writefile(cat(p6, ".tmp"), "SIXTMP");
+    wr = writefile(cat(p6, ".done"), "");
+    Task<int64> r6 = spawn MailRecoverDirRaw(d6);
+    r6.await();
+    Task<string> q6 = spawn recoverState(d6, b6);
+    print("s6=", q6.await(), "\n");
+
+    // 7: legacy flat file -> copy-verified migration to its shard
+    string d7 = cat(root, "/s7");
+    File f7 = new File(d7);
+    f7.mkdirAll();
+    Task<string> p7t = spawn flatFile(d7, b7);
+    wr = writefile(p7t.await(), "SEVEN");
+    Task<int64> r7 = spawn MailRecoverDirRaw(d7);
+    r7.await();
+    Task<string> sc7 = spawn shardContent(d7, b7);
+    Task<string> fc7 = spawn flatContent(d7, b7);
+    print("s7=", sc7.await(), "|", fc7.await(), "\n");
+
+    // 8: flat and shard differ -> leave BOTH untouched
+    string d8 = cat(root, "/s8");
+    File f8 = new File(d8);
+    f8.mkdirAll();
+    Task<int64> e8 = spawn MailEnsureShardRaw(d8, b8);
+    e8.await();
+    Task<string> p8ft = spawn flatFile(d8, b8);
+    Task<string> p8st = spawn shardFile(d8, b8);
+    wr = writefile(p8ft.await(), "FLATDIFF");
+    wr = writefile(p8st.await(), "SHARDDIFF");
+    Task<int64> r8 = spawn MailRecoverDirRaw(d8);
+    r8.await();
+    Task<string> fc8 = spawn flatContent(d8, b8);
+    Task<string> sc8 = spawn shardContent(d8, b8);
+    print("s8=", fc8.await(), "|", sc8.await(), "\n");
 }
