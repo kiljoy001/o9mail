@@ -18,8 +18,9 @@ manages `trusted_keys.tab`, generates DKIM keys and DNS records, and shows
 real audit and vault statistics; its remaining cards are display-only.
 `mailfs` remains an encrypted mailbox prototype: reading sealed mail requires
 the recipient's private key in the factotum that `mailfs` runs under
-(normally the user's own), and quotas, session expiry, multiuser isolation,
-and restart recovery are future work. See `docs/DESIGN.md`.
+(normally the user's own); multiuser isolation and restart recovery remain
+future work. Per-user quotas, idle session locking, persistent Trash/Drafts,
+and real deletion are enforced. See `docs/DESIGN.md`.
 
 ---
 
@@ -92,6 +93,7 @@ and restart recovery are future work. See `docs/DESIGN.md`.
   * Enforces `p=reject` policies immediately at the SMTP wire level (`550 5.7.1 DMARC policy violation for <domain>`), stopping spoofed emails before they reach storage.
 * **RFC 8601 Stamping**: Prepends an authenticated provenance header recording DKIM, SPF, and DMARC results to all accepted mail.
 * **Size handling**: `MAIL FROM ... SIZE=` above the advertised limit (250 MiB default) is rejected immediately with `552`, and DATA is streamed with the same bound.
+* **Mailbox quota**: `O9MAIL_QUOTA` (bytes, default 1 GiB, `0` disables) caps each recipient's stored message bytes. Before delivering a transaction, `smtpd` checks every vault recipient and returns `552 5.2.2 Mailbox full` if any would exceed it, auditing `quota-reject`.
 * **Streaming pipeline**: DKIM body hashing, message sealing, and spool copies read the spool file in bounded chunks, so accepting a large message does not require holding it as one string.
 * **Zero-Knowledge Ingress (`O9SEAL3`)**: Generates an ephemeral 256-bit symmetric key, encrypts each 1 MiB plaintext chunk with **Monocypher XChaCha20-Poly1305**, seals the ephemeral key with the recipient's enrolled RSA-2048 public key via **`libsec` PKCS #1 v1.5**, and persists to disk. Once sealed, the server process cannot read the plaintext back.
 
@@ -178,6 +180,7 @@ and restart recovery are future work. See `docs/DESIGN.md`.
   /<session>/view/outbox/send        write 'send' to sign and dispatch
   /<session>/view/outbox/status      status of last send ('sent <mid>' or error)
   ```
+* **Per-User Quota**: `O9MAIL_QUOTA` (bytes, default one GiB, `0` disables) caps the sum of the user's 32-hex `.enc` message files. Imports, new and updated drafts, and the Sent archive are charged before storage, so a full mailbox refuses the operation instead of overcommitting. Moving a message between folders is not charged again.
 * **Idle Session Lock**: `O9MAIL_IDLE` (seconds, default `0` for never) locks a view after that much inactivity. Reads and writes refresh the timer, while `unlock` always remains available and starts a new interval after a successful unlock.
 * **Outbox DKIM Auto-Signing**: Automatically detects domain DKIM keys in `/mail/o9mail/` or `/tmp/`, signs queued mail before transmission, and saves a sealed copy into the sender's encrypted Sent vault.
 * **Shared SMTP Client**: Outbox dispatch uses the same `smtpclient.o9` as `smtpout` and `mailq`, including multi-recipient transactions, opportunistic STARTTLS, and optional certificate pinning.
@@ -230,7 +233,7 @@ and restart recovery are future work. See `docs/DESIGN.md`.
   * **Card Stack Navigation (`DrawTabBar`)**: 4 primary workspaces (`Services & Engine`, `DKIM & DNS Setup`, `AppUsers & Vaults`, `Ingress Audit Log`).
   * **Status Annunciators (`DrawBadge` & `DrawCard`)**: Color-coded real-time service indicators (`RUNNING`, `STOPPED`, `MOUNTED`, `ENFORCING`).
   * **Master-Detail View (`DrawSplitPane` & `DrawTable`)**: Dual-pane directory inspector for enrolled recipients and vault properties.
-  * **Vault Usage**: The storage card counts `<mailRoot>/<user>/*.enc` message files and their bytes, shows the real message count/size, and fills the progress bar against `O9MAIL_QUOTA`; `salt`, `check`, account, and vault files are not counted.
+  * **Vault Usage**: The storage card counts `<mailRoot>/<user>/*.enc` message files and their bytes, shows the real message count/size, and fills the progress bar against `O9MAIL_QUOTA`; `salt`, `check`, account, and vault files are not counted. The same variable is enforced by `mailfs` and `smtpd`.
   * **Property Sheet Inspector (`DrawPropertySheet`)**: After generating a key, displays the actual DKIM public-key record and SPF/DMARC directives returned by the generator, ready to copy to nameservers.
   * **Ingress Audit Stream**: Prefers the newest event files in `<mailRoot>/audit/` written by `smtpd`; otherwise shows the tail of the configured log (default `/tmp/smtpd.log`, overridden by the second argument after the app name). It never fabricates verdicts.
   * **Direct Action Controls (`DrawButton`, `DrawTextInput`)**: One-click keypair generation, service start/stop, and recipient enrollment.
@@ -468,7 +471,7 @@ The admin controls use these values (defaults in parentheses):
 `O9MAIL_ROOT` (`/mail/o9mail`), `O9MAIL_ADDRESS` (`tcp!*!25`),
 `O9MAIL_SMTP_PORT` (`25`), `O9MAIL_SMARTHOST` (empty, direct MX delivery),
 `O9MAIL_TLS_PIN` (empty), `O9MAIL_TLS_CERT` (empty, no STARTTLS),
-`O9MAIL_QUOTA` (`1073741824`, one GiB, used by the vault progress bar), and
+`O9MAIL_QUOTA` (`1073741824`, one GiB, enforced by `mailfs`/`smtpd` and used by the vault progress bar; `0` disables enforcement), and
 the binaries `O9MAIL_SMTPD` (`smtpd`) and `O9MAIL_MAILFS` (`mailfs`). Binaries
 must be on `$path` or given as absolute paths. Commands are built from
 validated tokens and quoted for `rc`.
@@ -524,7 +527,8 @@ sender omitted them. Unenrolled recipients get one durable spool file each.
 
 Each DATA transaction writes one event file under `<mailRoot>/audit/` (0600 in
 a 0700 directory): time, client, envelope sender, `From` domain, DKIM/SPF/DMARC
-verdicts, action (`accept`, `dmarc-reject`, `from-reject`, `data-reject`),
+verdicts, action (`accept`, `dmarc-reject`, `from-reject`, `data-reject`,
+`quota-reject`),
 mid, bytes, and delivered/spooled counts. Separate files avoid append races
 between forked sessions; the operator removes old events.
 

@@ -171,7 +171,16 @@ covers that range. Reading a large message therefore costs one chunk of
 plaintext plus the record headers, not the whole message.
 
 Before production, add a cached chunk index so a ranged read does not walk
-every preceding record header, message paging, deletion and quota controls,
-per-user rate limits, session expiry and cleanup, and a test of multiuser
-isolation and restart recovery on 9front. Today `mailfs` is an authenticated encrypted mailbox
-prototype, not a general-purpose mail server.
+every preceding record header, message paging, per-user rate limits, cleanup
+of old Trash, and a test of multiuser isolation and restart recovery on
+9front. Today `mailfs` is an authenticated encrypted mailbox prototype, not a
+general-purpose mail server.
+
+Quota accounting sums the 32-hex `.enc` message files in the user's
+directory. `mailfs` charges imports, new drafts, draft updates, and the Sent
+archive before writing; `O9MAIL_QUOTA=0` disables the cap. `smtpd` checks
+every vault recipient before delivering a transaction and returns
+`552 5.2.2` if any would exceed the cap, auditing `quota-reject`. The check is
+per process, so concurrent deliveries can overshoot by one message; a
+per-user lock would make it strict. Moving mail between folders is not
+charged again, only the small change in envelope size.

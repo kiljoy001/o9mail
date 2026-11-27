@@ -986,6 +986,63 @@ function MailIdsRaw(string path) string {
     return out;
 }
 
+// Sum the stored message bytes in a user directory.  Only 32-hex .enc
+// files are messages; salt, check, account, and temporary files are not
+// charged to the quota.
+function MailDirUsageRaw(string path) int64 {
+    int64 out;
+    c {
+        char *p;
+        int fd, n, i, j;
+        Dir *dirs;
+
+        out = 0;
+        p = o9_string_cstr(path);
+        if(p != nil){
+            fd = open(p, OREAD);
+            free(p);
+            if(fd >= 0){
+                dirs = nil;
+                n = dirreadall(fd, &dirs);
+                close(fd);
+                if(n > 0 && dirs != nil){
+                    for(i = 0; i < n; i++){
+                        p = dirs[i].name;
+                        if(strlen(p) != 36 || strcmp(p + 32, ".enc") != 0)
+                            continue;
+                        for(j = 0; j < 32; j++)
+                            if(!((p[j] >= '0' && p[j] <= '9') ||
+                                 (p[j] >= 'a' && p[j] <= 'f')))
+                                break;
+                        if(j == 32)
+                            out += dirs[i].length;
+                    }
+                }
+                free(dirs);
+            }
+        }
+    }
+    return out;
+}
+
+function MailFileSizeRaw(string path) int64 {
+    int64 out;
+    c {
+        char *p = o9_string_cstr(path);
+        Dir *d = nil;
+        out = -1;
+        if(p != nil){
+            d = dirstat(p);
+            if(d != nil){
+                out = d->length;
+                free(d);
+            }
+            free(p);
+        }
+    }
+    return out;
+}
+
 function MailHexIdRaw(string id) bool {
     bool ok;
     c {
@@ -1371,6 +1428,16 @@ class MailDisk {
         return t.await();
     }
 
+    method int64 usage(string path) {
+        Task<int64> t = spawn MailDirUsageRaw(path);
+        return t.await();
+    }
+
+    method int64 fileSize(string path) {
+        Task<int64> t = spawn MailFileSizeRaw(path);
+        return t.await();
+    }
+
     method bool hexId(string id) {
         Task<bool> t = spawn MailHexIdRaw(id);
         return t.await();
@@ -1551,6 +1618,7 @@ class MailView {
     private dictionary<string> draftsBody;
     private dictionary<int64> lastSeen;
     private int64 idleSeconds;
+    private int64 quotaBytes;
     private MailDisk disk;
 
     method MailView(string privateRoot, string relayHost, int64 relayPort, string srvDomain, string tlsPinFile) {
@@ -1583,6 +1651,8 @@ class MailView {
         disk = new MailDisk();
         Task<int64> idleTask = spawn MailEnvIntRaw("O9MAIL_IDLE", 0);
         idleSeconds = idleTask.await();
+        Task<int64> quotaTask = spawn MailEnvIntRaw("O9MAIL_QUOTA", 1073741824);
+        quotaBytes = quotaTask.await();
         if(len(domain) == 0) {
             domain = disk.localDomain();
         }
@@ -1590,6 +1660,29 @@ class MailView {
 
     private method string userDir(string principal) {
         return cat(cat(root, "/"), principal);
+    }
+
+    // Charge only the newly stored bytes, replacing the current file size
+    // when an existing message is rewritten.  quotaBytes=0 disables the cap.
+    private method bool quotaAllows(string principal, int64 add, int64 replace) {
+        if(quotaBytes <= 0) {
+            return true;
+        }
+        Task<int64> u = spawn MailDirUsageRaw(userDir(principal));
+        int64 used = u.await();
+        if(used < 0) {
+            used = 0;
+        }
+        if(replace > 0) {
+            used = used - replace;
+            if(used < 0) {
+                used = 0;
+            }
+        }
+        if(used + add > quotaBytes) {
+            return false;
+        }
+        return true;
     }
 
     private method bool unlocked(string session) {
@@ -1754,6 +1847,9 @@ class MailView {
             string folded = disk.envelope3(source, "Drafts", raw);
             if(folded == nil) { return false; }
             string encPath = cat(cat(cat(userDir(principal), "/"), mid), ".enc");
+            int64 oldSize = disk.fileSize(encPath);
+            if(oldSize < 0) { oldSize = 0; }
+            if(!quotaAllows(principal, len(folded) + 512, oldSize)) { return false; }
             if(!vaultSealFile(v, encPath, folded)) { return false; }
         } else {
             mid = salt();
@@ -1763,6 +1859,7 @@ class MailView {
             if(folded == nil) { return false; }
             string blob = v.seal(folded);
             if(blob == nil || len(blob) == 0) { return false; }
+            if(!quotaAllows(principal, len(blob), 0)) { return false; }
             string pathOnDisk = cat(cat(cat(userDir(principal), "/"), mid), ".enc");
             if(!disk.write(pathOnDisk, blob)) {
                 disk.remove(pathOnDisk);
@@ -2456,6 +2553,10 @@ class MailView {
             if(envelope == nil) { return -1; }
             string blob = v.seal(envelope);
             if(blob == nil) { return -1; }
+            if(!quotaAllows(principal, len(blob), 0)) {
+                lastImport.set(id, "error: quota exceeded");
+                return -1;
+            }
             string pathOnDisk = cat(cat(cat(userDir(principal), "/"), mid), ".enc");
             if(!disk.write(pathOnDisk, blob)) {
                 disk.remove(pathOnDisk);
@@ -2617,20 +2718,27 @@ class MailView {
                 }
             }
 
+            // Build the Sent archive before dispatch so a full mailbox is
+            // reported without sending mail that cannot be archived.
+            string sentMid = salt();
+            Vault v = vaults.get(id);
+            string envelope = disk.envelope(cat("smtp:sent:", targetTo), rawMsg);
+            string sealed = nil;
+            if(envelope != nil && len(envelope) > 0) {
+                sealed = v.seal(envelope);
+                if(sealed != nil && len(sealed) > 0 &&
+                   !quotaAllows(principal, len(sealed), 0)) {
+                    outboxStatus.set(id, "error: mailbox quota exceeded\n");
+                    return -1;
+                }
+            }
             string err = disk.deliver(smarthost, smtpPort, domain, senderAddr, targetTo, rawMsg, pinFile);
             if(err != nil && len(err) > 0) {
                 outboxStatus.set(id, cat("error: ", cat(err, "\n")));
                 return -1;
             }
-            // Save sent message into sender's encrypted vault
-            string sentMid = salt();
-            Vault v = vaults.get(id);
-            string envelope = disk.envelope(cat("smtp:sent:", targetTo), rawMsg);
-            if(envelope != nil && len(envelope) > 0) {
-                string sealed = v.seal(envelope);
-                if(sealed != nil && len(sealed) > 0) {
-                    disk.write(cat(cat(cat(userDir(principal), "/"), sentMid), ".enc"), sealed);
-                }
+            if(sealed != nil && len(sealed) > 0) {
+                disk.write(cat(cat(cat(userDir(principal), "/"), sentMid), ".enc"), sealed);
             }
             outboxStatus.set(id, cat("sent ", cat(sentMid, "\n")));
             outboxTo.set(id, "");

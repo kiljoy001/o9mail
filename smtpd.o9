@@ -597,6 +597,27 @@ function SmtpRSAEncryptRaw(string modulus, string exponent, string keyhex) strin
 
 // O9MAIL2 envelope format: "O9MAIL2\n" + 2-byte big-endian source length + source + raw message.
 
+function SmtpEnvIntRaw(string name, int64 def) int64 {
+    int64 out;
+    c {
+        char *n = o9_string_cstr(name);
+        char *v = nil;
+        out = def;
+        if(n != nil) {
+            v = getenv(n);
+        }
+        if(v != nil && v[0] != 0) {
+            char *e = nil;
+            long x = strtol(v, &e, 10);
+            if(e != v && e != nil && *e == 0 && x >= 0) {
+                out = x;
+            }
+        }
+        if(n != nil) { free(n); }
+    }
+    return out;
+}
+
 function SmtpPrivateDirRaw(string path) int64 {
     int64 ok;
     c {
@@ -625,6 +646,43 @@ function SmtpPrivateDirRaw(string path) int64 {
     return ok;
 }
 
+
+// Message bytes charged to a recipient: 32-hex .enc files only.
+function SmtpDirUsageRaw(string path) int64 {
+    int64 out;
+    c {
+        char *p;
+        int fd, n, i, j;
+        Dir *dirs;
+
+        out = 0;
+        p = o9_string_cstr(path);
+        if(p != nil){
+            fd = open(p, OREAD);
+            free(p);
+            if(fd >= 0){
+                dirs = nil;
+                n = dirreadall(fd, &dirs);
+                close(fd);
+                if(n > 0 && dirs != nil){
+                    for(i = 0; i < n; i++){
+                        p = dirs[i].name;
+                        if(strlen(p) != 36 || strcmp(p + 32, ".enc") != 0)
+                            continue;
+                        for(j = 0; j < 32; j++)
+                            if(!((p[j] >= '0' && p[j] <= '9') ||
+                                 (p[j] >= 'a' && p[j] <= 'f')))
+                                break;
+                        if(j == 32)
+                            out += dirs[i].length;
+                    }
+                }
+                free(dirs);
+            }
+        }
+    }
+    return out;
+}
 
 function SmtpHexToBinRaw(string hex) string {
     string out;
@@ -849,6 +907,7 @@ class SmtpSession {
     private string certPath;
     private bool tlsActive;
     private int64 maxBytes;
+    private int64 quotaBytes;
     private int64 sessionState;
     private string heloName;
     private string sender;
@@ -865,6 +924,8 @@ class SmtpSession {
         spoolDir = spool;
         certPath = tlsCert;
         maxBytes = maxSize;
+        Task<int64> quotaTask = spawn SmtpEnvIntRaw("O9MAIL_QUOTA", 1073741824);
+        quotaBytes = quotaTask.await();
         tlsActive = false;
         sessionState = 0; // 0 = GREET, 1 = READY, 2 = MAIL, 3 = RCPT
         heloName = "";
@@ -1080,6 +1141,35 @@ class SmtpSession {
         return ok;
     }
 
+    // A recipient with a vault key is subject to the per-user quota; a
+    // recipient without one falls back to the shared spool and is not
+    // charged against a mailbox that does not exist yet.
+    private method bool recipientQuotaOk(string localPart, int64 estimate) {
+        if(quotaBytes <= 0) {
+            return true;
+        }
+        if(len(keysPath) == 0) {
+            return true;
+        }
+        tabula keys = new tabula(keysPath);
+        string mod = keys.value(localPart, "modulus");
+        string exp = keys.value(localPart, "exponent");
+        keys.close();
+        if(len(mod) < 128 || len(exp) == 0) {
+            return true;
+        }
+        string userMaildir = cat(cat(mailRoot, "/"), localPart);
+        Task<int64> u = spawn SmtpDirUsageRaw(userMaildir);
+        int64 used = u.await();
+        if(used < 0) {
+            used = 0;
+        }
+        if(used + estimate > quotaBytes) {
+            return false;
+        }
+        return true;
+    }
+
     private method bool deliverHybrid(string mid, string localPart, string source, string prepend, string bodyPath, int64 bodyLen) {
         if(len(keysPath) == 0 || len(mailRoot) == 0) {
             return false;
@@ -1284,6 +1374,29 @@ class SmtpSession {
             }
             if(authHeader != nil && len(authHeader) > 0) {
                 prepend = cat(prepend, authHeader);
+            }
+
+            if(quotaBytes > 0) {
+                int64 estimate = bodyLen + len(prepend) + 4096;
+                int64 qi = 0;
+                bool quotaFull = false;
+                while(qi < recipients.length()) {
+                    if(!recipientQuotaOk(extractLocalPart(recipients.get(qi)), estimate)) {
+                        quotaFull = true;
+                    }
+                    qi = qi + 1;
+                }
+                if(quotaFull) {
+                    Task<int64> rmQuota = spawn SmtpTempRemoveRaw(tmpPath);
+                    rmQuota.await();
+                    audit("quota-reject", queueid, bodyLen, dkimRes, dmarcRes, fromDomain, 0, 0);
+                    print("smtpd: mailbox quota exceeded for message ", queueid, "\n");
+                    write("552 5.2.2 Mailbox full");
+                    sessionState = 1;
+                    sender = "";
+                    recipients.clear();
+                    return true;
+                }
             }
 
             int64 deliveredCount = 0;
@@ -1786,6 +1899,13 @@ main {
     }
     print("o9mail smtpd: raw spool directory is ", spoolDir, "\n");
     print("o9mail smtpd: maximum message size is ", maxSize, " bytes\n");
+    Task<int64> quotaTask = spawn SmtpEnvIntRaw("O9MAIL_QUOTA", 1073741824);
+    int64 quotaBytes = quotaTask.await();
+    if(quotaBytes > 0) {
+        print("o9mail smtpd: per-mailbox quota is ", quotaBytes, " bytes\n");
+    } else {
+        print("o9mail smtpd: per-mailbox quota is disabled\n");
+    }
     if(len(certPath) > 0) {
         print("o9mail smtpd: STARTTLS certificate ", certPath, "\n");
     } else {
