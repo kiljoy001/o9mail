@@ -913,6 +913,17 @@ class SmtpSession {
     private string sender;
     private string senderDomain;
     private string spfResult;
+    private string dkimDomain;
+    private string dkimSelector;
+    private string dmarcRua;
+    private string dmarcAdkim;
+    private string dmarcAspf;
+    private string dmarcPublished;
+    private string dmarcSp;
+    private string dmarcPct;
+    private string dmarcSpfAligned;
+    private string dmarcDkimAligned;
+    private string dmarcFo;
     private list<string> recipients;
 
     method SmtpSession(int64 connFd, string cip, string srvDomain, string trustedKeys, string mailBoxRoot, string spool, string tlsCert, int64 maxSize) {
@@ -932,6 +943,17 @@ class SmtpSession {
         sender = "";
         senderDomain = "";
         spfResult = "none";
+        dkimDomain = "";
+        dkimSelector = "";
+        dmarcRua = "";
+        dmarcAdkim = "r";
+        dmarcAspf = "r";
+        dmarcPublished = "none";
+        dmarcSp = "";
+        dmarcPct = "100";
+        dmarcSpfAligned = "0";
+        dmarcDkimAligned = "0";
+        dmarcFo = "0";
         recipients = new list<string>();
     }
 
@@ -962,6 +984,36 @@ class SmtpSession {
         ev = cat(ev, intstr(delivered));
         ev = cat(ev, " spooled=");
         ev = cat(ev, intstr(spooled));
+        ev = cat(ev, " dkimdom=");
+        ev = cat(ev, dkimDomain);
+        ev = cat(ev, " dkimsel=");
+        ev = cat(ev, dkimSelector);
+        ev = cat(ev, " spfdom=");
+        ev = cat(ev, senderDomain);
+        ev = cat(ev, " rua=");
+        ev = cat(ev, dmarcRua);
+        ev = cat(ev, " adkim=");
+        ev = cat(ev, dmarcAdkim);
+        ev = cat(ev, " aspf=");
+        ev = cat(ev, dmarcAspf);
+        ev = cat(ev, " p=");
+        ev = cat(ev, dmarcPublished);
+        ev = cat(ev, " sp=");
+        ev = cat(ev, dmarcSp);
+        ev = cat(ev, " pct=");
+        ev = cat(ev, dmarcPct);
+        ev = cat(ev, " spfaligned=");
+        ev = cat(ev, dmarcSpfAligned);
+        ev = cat(ev, " dkimaligned=");
+        ev = cat(ev, dmarcDkimAligned);
+        ev = cat(ev, " fo=");
+        ev = cat(ev, dmarcFo);
+        string disp = "none";
+        if(cmp(action, "dmarc-reject") == 0) {
+            disp = "reject";
+        }
+        ev = cat(ev, " dmarcdisp=");
+        ev = cat(ev, disp);
         Task<int64> a = spawn SmtpAuditRaw(mailRoot, ev);
         a.await();
     }
@@ -1210,6 +1262,17 @@ class SmtpSession {
     }
 
     private method bool handleData() {
+        dkimDomain = "";
+        dkimSelector = "";
+        dmarcRua = "";
+        dmarcAdkim = "r";
+        dmarcAspf = "r";
+        dmarcPublished = "none";
+        dmarcSp = "";
+        dmarcPct = "100";
+        dmarcSpfAligned = "0";
+        dmarcDkimAligned = "0";
+        dmarcFo = "0";
         if(!write("354 Start mail input; end with <CRLF>.<CRLF>")) {
             return false;
         }
@@ -1295,6 +1358,8 @@ class SmtpSession {
                     dkimRes = "none";
                 }
             }
+            dkimDomain = dkimDom;
+            dkimSelector = dkimSel;
             print("smtpd: dkim result: ", dkimRes, " domain: ", dkimDom, " selector: ", dkimSel, " reason: ", dkimReason, "\n");
 
             // 2. Evaluate DMARC
@@ -1328,6 +1393,22 @@ class SmtpSession {
                 if(len(dmarcAct) == 0) {
                     dmarcAct = "accept";
                 }
+                dmarcRua = dmr.line(4);
+                dmarcAdkim = dmr.line(5);
+                dmarcAspf = dmr.line(6);
+                dmarcPublished = dmr.line(7);
+                dmarcSp = dmr.line(8);
+                dmarcPct = dmr.line(9);
+                dmarcSpfAligned = dmr.line(10);
+                dmarcDkimAligned = dmr.line(11);
+                dmarcFo = dmr.line(12);
+                if(len(dmarcAdkim) == 0) { dmarcAdkim = "r"; }
+                if(len(dmarcAspf) == 0) { dmarcAspf = "r"; }
+                if(len(dmarcPublished) == 0) { dmarcPublished = "none"; }
+                if(len(dmarcPct) == 0) { dmarcPct = "100"; }
+                if(len(dmarcSpfAligned) == 0) { dmarcSpfAligned = "0"; }
+                if(len(dmarcDkimAligned) == 0) { dmarcDkimAligned = "0"; }
+                if(len(dmarcFo) == 0) { dmarcFo = "0"; }
             }
             print("smtpd: dmarc result: ", dmarcRes, " policy: ", dmarcPol, " action: ", dmarcAct, "\n");
 

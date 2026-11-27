@@ -27,6 +27,23 @@ function action(string rec, string f, string sd, string sres, string dd, string 
     return s.line(2);
 }
 
+function part(string rec, string f, string sd, string sres, string dd, string dres, int64 sr, int64 dr, string pd, int64 idx) string {
+    Task<string> t = spawn DmarcParseRaw(rec, f, sd, sres, dd, dres, sr, dr, pd);
+    string r = t.await();
+    if(r == nil) {
+        return "nil";
+    }
+    String s = new String(r);
+    if(idx >= s.length()) {
+        return "empty";
+    }
+    string v = s.line(idx);
+    if(len(v) == 0) {
+        return "empty";
+    }
+    return v;
+}
+
 function evalr(string f, string sd, string sr, string dd, string dr) string {
     Task<string> t = spawn DmarcEvaluatePolicy(f, sd, sr, dd, dr);
     string r = t.await();
@@ -70,6 +87,17 @@ main {
     print("parse-pct-bad=", spawn action("v=DMARC1; p=reject; pct=abc;", "example.com", "other.com", "fail", "other.com", "fail", 0, 0, "example.com").await(), "\n");
     print("parse-none=", spawn action("v=DMARC1; p=none;", "example.com", "other.com", "fail", "other.com", "fail", 0, 0, "example.com").await(), "\n");
     print("parse-nop=", spawn action("v=DMARC1; sp=reject;", "sub.example.com", "other.com", "fail", "other.com", "fail", 0, 0, "example.com").await(), "\n");
+
+    string rep = "v=DMARC1; p=reject; sp=quarantine; adkim=s; aspf=s; pct=50; rua=mailto:a@b,mailto:c@d; fo=1";
+    print("report-rua=", spawn part(rep, "example.com", "example.com", "pass", "example.com", "fail", 1, 0, "example.com", 4).await(), "\n");
+    print("report-adkim=", spawn part(rep, "example.com", "example.com", "pass", "example.com", "fail", 1, 0, "example.com", 5).await(), "\n");
+    print("report-aspf=", spawn part(rep, "example.com", "example.com", "pass", "example.com", "fail", 1, 0, "example.com", 6).await(), "\n");
+    print("report-p=", spawn part(rep, "example.com", "example.com", "pass", "example.com", "fail", 1, 0, "example.com", 7).await(), "\n");
+    print("report-sp=", spawn part(rep, "example.com", "example.com", "pass", "example.com", "fail", 1, 0, "example.com", 8).await(), "\n");
+    print("report-pct=", spawn part(rep, "example.com", "example.com", "pass", "example.com", "fail", 1, 0, "example.com", 9).await(), "\n");
+    print("report-spfaligned=", spawn part(rep, "example.com", "example.com", "pass", "example.com", "fail", 1, 0, "example.com", 10).await(), "\n");
+    print("report-dkimaligned=", spawn part(rep, "example.com", "example.com", "pass", "example.com", "fail", 1, 0, "example.com", 11).await(), "\n");
+    print("report-fo=", spawn part(rep, "example.com", "example.com", "pass", "example.com", "fail", 1, 0, "example.com", 12).await(), "\n");
 
     // Live DNS: example.com publishes sp=reject and strict alignment;
     // bbc.co.uk is found only through the organizational domain; gov.uk

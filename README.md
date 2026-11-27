@@ -152,6 +152,11 @@ enforced. See `docs/DESIGN.md`.
     intermediate value samples per message. A malformed `pct=` keeps the
     strict 100 default. Multiple or malformed `v=DMARC1` records yield
     `none`.
+  * Aggregate reporting: `o9report` groups the audit events by policy domain
+    and `rua=`, then writes RFC 7489 XML, a stored-block gzip file, a base64
+    MIME message, and a `.rcpt` sidecar for `smtpout`. Forensic (`ruf=`)
+    reports are deliberately not generated because they export message
+    content.
 * **Authentication-Results (RFC 8601)**:
   * Produces standardized authentication headers recording all provenance verdicts.
 * **Dynamic Local Domain (`SmtpLocalDomainRaw`)**:
@@ -274,6 +279,16 @@ enforced. See `docs/DESIGN.md`.
   * **Global Status Anchor (`DrawStatusBar`)**: Real-time annunciator displaying host node (`dev9p`), AppUser principal, vault unsealed state, and message counts.
   * **Responsive Dynamic Layout**: Introspective `resize(w, h)` supporting seamless Rio window adjustments (`eresized(1)` / `getwindow`) without layout drift.
 
+### 11. `o9report.o9` (DMARC Aggregate Reporter)
+* Reads the per-message files under `<mailRoot>/audit/` and aggregates by
+  policy domain, `rua=`, source IP, disposition, and aligned DKIM/SPF result.
+* Emits RFC 7489 Appendix C XML, a gzip file written with stored DEFLATE
+  blocks (no external compressor), a base64 MIME message, and a `.rcpt`
+  sidecar.
+* The MIME message is ready for `smtpout`/`mailq`, which can DKIM-sign it with
+  the reporting domain's key.
+* Forensic reports (`ruf=`) are intentionally not generated.
+
 ---
 
 ## 9P View and Factotum Protocol Specification
@@ -391,6 +406,7 @@ Requires `o9c` (Objective-9c compiler) on Linux or Plan 9.
 /path/to/o9c -I/path/to/o9mail enroll.o9 > enroll.c
 /path/to/o9c -I/path/to/o9mail respond.o9 > respond.c
 /path/to/o9c -I/path/to/o9mail upas-sync.o9 > upas-sync.c
+/path/to/o9c -I/path/to/o9mail o9report.o9 > o9report.c
 ```
 
 ### Step 2: Build on 9front
@@ -426,6 +442,9 @@ same `feature/latest-appuser` tree:
 
 6c -FV -I/usr/scott/include -o upas-sync.6 upas-sync.c
 6l -o upas-sync upas-sync.6 /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
+
+6c -FV -I/usr/scott/include -o o9report.6 o9report.c
+6l -o o9report o9report.6 /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
 ```
 `mk all` builds the same set; `mk install` copies it to `$BIN`.
 DMARC organizational-domain lookup reads the Public Suffix List from
@@ -530,9 +549,10 @@ sender omitted them. Unenrolled recipients get one durable spool file each.
 Each DATA transaction writes one event file under `<mailRoot>/audit/` (0600 in
 a 0700 directory): time, client, envelope sender, `From` domain, DKIM/SPF/DMARC
 verdicts, action (`accept`, `dmarc-reject`, `from-reject`, `data-reject`,
-`quota-reject`),
-mid, bytes, and delivered/spooled counts. Separate files avoid append races
-between forked sessions; the operator removes old events.
+`quota-reject`), mid, bytes, delivered/spooled counts, and the DMARC report
+fields (`dkimdom`, `dkimsel`, `spfdom`, `rua`, `adkim`, `aspf`, `p`, `sp`,
+`pct`, `spfaligned`, `dkimaligned`, `fo`, `dmarcdisp`). Separate files avoid
+append races between forked sessions; the operator removes old events.
 
 The DATA payload is streamed to a temporary spool file (250 MiB default, the
 limit advertised in `EHLO`), so large messages are not copied line by line;
@@ -696,6 +716,32 @@ o9admin o9admin -i
 # Run automated headless verification suite
 o9admin o9admin
 ```
+
+### 9. Generate DMARC Aggregate Reports
+`smtpd` records the evaluated DMARC policy and aligned results in each audit
+event. `o9report` turns the previous 24 hours into per-domain reports:
+```rc
+# auditDir outDir [start end org email]
+o9report o9report /mail/o9mail/audit /mail/o9mail/reports \
+    1700000000 1700086400 example.com dmarc@example.com
+```
+Omit the range to use the previous 24 hours. Each domain produces
+`<domain>-<start>-<end>.xml`, `.xml.gz`, `.eml`, and `.rcpt`. The XML follows
+RFC 7489 Appendix C, and the gzip writer uses stored DEFLATE blocks, so no
+external compressor is needed. Send the prepared message through the existing
+outbound path:
+```rc
+for(f in reports/*.eml) {
+    base=`{echo $f | sed 's/\.eml$//'}
+    to=`{cat $base.rcpt}
+    smtpout smtpout -s smtp.example.com -p 25 -d example.com \
+        -k /mail/o9mail/dkim_example.com.key -sel 2026 \
+        dmarc@example.com $to $f
+}
+```
+Run it from the site's scheduler. Audit files stay available to the admin
+console. Forensic (`ruf=`) reports are not generated because they export
+message headers and content; aggregate reports carry only metadata.
 
 ---
 

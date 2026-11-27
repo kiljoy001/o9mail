@@ -112,6 +112,18 @@ Each ingress verdict is also written as a separate one-line file under
 file and a crash cannot truncate earlier events. The admin console reads the
 newest files; old ones are removed by the operator.
 
+DMARC aggregate reporting reads the same audit events that the admin console
+displays. Each event carries the evaluated policy (`p`, `sp`, `adkim`, `aspf`,
+`pct`, `fo`), the `rua` request, the aligned SPF/DKIM results and their
+domains/selectors, the source IP, both From identities, and the applied
+disposition. `o9report` groups them by policy domain and `rua`, emits RFC 7489
+Appendix C XML, and compresses it with a stored-block gzip writer so the
+system needs no zlib or external compressor. It also writes a base64
+`application/gzip` MIME message and a `.rcpt` sidecar, leaving DKIM signing
+and delivery to the existing `smtpout`/`mailq` path. Forensic (`ruf=`)
+reports are deliberately omitted because they would export message content;
+only aggregate metadata leaves the node.
+
 Inbound mail must carry exactly one parseable `From:` header in the header
 block; missing, duplicate, multi-address, folded-unparseable, or body-only
 `From:` lines are rejected with `550 5.6.0`, and DMARC never falls back to the

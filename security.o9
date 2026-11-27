@@ -3528,6 +3528,8 @@ function DmarcParseRaw(string record, string fromDomain, string spfDomain, strin
         char *pdom = o9_string_cstr(policyDomain);
         char policy[16] = "none";
         char spol[16] = "";
+        char rua[512] = "";
+        char fo[32] = "0";
         int adkim_s = 0, aspf_s = 0, pct = 100, have_p = 0;
         char *report = nil;
 
@@ -3553,6 +3555,24 @@ function DmarcParseRaw(string record, string fromDomain, string spfDomain, strin
                 adkim_s = (q[6] == 's' || q[6] == 'S');
             } else if(strncmp(q, "aspf=", 5) == 0){
                 aspf_s = (q[5] == 's' || q[5] == 'S');
+            } else if(strncmp(q, "rua=", 4) == 0){
+                char *v = q + 4;
+                int rl = 0;
+                while(*v != 0 && *v != ';' && rl < (int)sizeof(rua) - 1){
+                    if((uchar)*v > 0x20 && (uchar)*v != 0x7f)
+                        rua[rl++] = *v;
+                    v++;
+                }
+                rua[rl] = 0;
+            } else if(strncmp(q, "fo=", 3) == 0){
+                char *v = q + 3;
+                int fl = 0;
+                while(*v != 0 && *v != ';' && fl < (int)sizeof(fo) - 1){
+                    if((uchar)*v > 0x20 && (uchar)*v != 0x7f)
+                        fo[fl++] = *v;
+                    v++;
+                }
+                fo[fl] = 0;
             } else if(strncmp(q, "pct=", 4) == 0){
                 char *v = q + 4;
                 int n = 0, nd = 0;
@@ -3617,7 +3637,15 @@ function DmarcParseRaw(string record, string fromDomain, string spfDomain, strin
             }
         }
 
-        report = smprint("%s\n%s\n%s\n%s", res, active, action, fdom);
+        char adkimv[2] = "r";
+        char aspfv[2] = "r";
+        if(adkim_s)
+            adkimv[0] = 's';
+        if(aspf_s)
+            aspfv[0] = 's';
+        report = smprint("%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%d\n%d\n%d\n%s",
+            res, active, action, fdom, rua, adkimv, aspfv, policy, spol,
+            pct, spf_aligned, dkim_aligned, fo);
 
     dmarc_parse_done:
         if(rec != nil) free(rec);
@@ -3654,7 +3682,8 @@ function DmarcEvaluatePolicy(string fromDomain, string spfDomain, string spfResu
         }
     }
     if(rec == nil || len(rec) == 0 || cmp(rec, "__MULTIPLE__") == 0) {
-        return cat("none\nnone\naccept\n", fromDomain);
+        return cat("none\nnone\naccept\n", cat(fromDomain,
+            "\n\nr\nr\nnone\n\n100\n0\n0\n0"));
     }
     Task<string> pt = spawn DmarcParseRaw(rec, fromDomain, spfDomain, spfResult,
         dkimDomain, dkimResult, spfRelaxed, dkimRelaxed, pdom);

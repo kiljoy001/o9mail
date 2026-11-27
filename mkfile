@@ -13,6 +13,7 @@ TARG=\
 	enroll\
 	respond\
 	upas-sync\
+	o9report\
 
 all:V: $TARG
 
@@ -44,6 +45,9 @@ respond: respond.$O
 	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
 
 upas-sync: upas-sync.$O
+	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
+
+o9report: o9report.$O
 	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
 
 test_sec: test_sec.$O

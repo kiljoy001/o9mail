@@ -1,0 +1,567 @@
+// o9report: generate DMARC aggregate reports from smtpd audit events.
+//
+// Usage (the runtime hides the 9P attach name):
+//   o9report o9report [auditDir] [outDir] [start] [end] [org] [email]
+//
+// start/end are epoch seconds; defaults are the previous 24 hours.  For each
+// From domain with an rua= request, writes <domain>-<start>-<end>.xml,
+// .xml.gz, and a base64 MIME .eml ready for smtpout.  The gzip writer uses
+// stored DEFLATE blocks, so no external compressor is required.
+import "stdlib/process.o9";
+import "stdlib/string.o9";
+import "stdlib/collections.o9";
+import "stdlib/file.o9";
+import "security.o9";
+import "smtpclient.o9";
+
+function ReportNowRaw() int64 {
+    int64 out;
+    c {
+        out = time(nil);
+    }
+    return out;
+}
+
+function ReportAtoiRaw(string s) int64 {
+    int64 out;
+    c {
+        char *p = o9_string_cstr(s);
+        out = (p != nil) ? atoi(p) : 0;
+        if(p != nil) free(p);
+    }
+    return out;
+}
+
+function ReportXmlRaw(string s) string {
+    string out;
+    c {
+        vlong n = o9_string_len(s);
+        vlong i, o = 0;
+        uchar *p = (uchar*)o9_string_data(s);
+        char *buf = malloc(n * 6 + 1);
+        out = nil;
+        if(buf != nil){
+            for(i = 0; i < n; i++){
+                switch(p[i]){
+                case '&': memmove(buf+o, "&amp;", 5); o += 5; break;
+                case '<': memmove(buf+o, "&lt;", 4); o += 4; break;
+                case '>': memmove(buf+o, "&gt;", 4); o += 4; break;
+                case '"': memmove(buf+o, "&quot;", 6); o += 6; break;
+                case '\'': memmove(buf+o, "&apos;", 6); o += 6; break;
+                default: buf[o++] = p[i]; break;
+                }
+            }
+            out = o9_string_new(buf, o);
+            free(buf);
+        }
+    }
+    return out;
+}
+
+function ReportBase64Raw(string data) string {
+    string out;
+    c {
+        static char *tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        vlong n = o9_string_len(data);
+        vlong i, o = 0;
+        uchar *p = (uchar*)o9_string_data(data);
+        char *buf = malloc(((n + 2) / 3) * 4 + 1);
+        out = nil;
+        if(buf != nil){
+            for(i = 0; i < n; i += 3){
+                int b0 = p[i];
+                int b1 = (i + 1 < n) ? p[i+1] : 0;
+                int b2 = (i + 2 < n) ? p[i+2] : 0;
+                buf[o++] = tbl[b0 >> 2];
+                buf[o++] = tbl[((b0 & 3) << 4) | (b1 >> 4)];
+                buf[o++] = (i + 1 < n) ? tbl[((b1 & 15) << 2) | (b2 >> 6)] : '=';
+                buf[o++] = (i + 2 < n) ? tbl[b2 & 63] : '=';
+            }
+            out = o9_string_new(buf, o);
+            free(buf);
+        }
+    }
+    return out;
+}
+
+// A valid gzip stream made of stored DEFLATE blocks (no compression).
+function ReportGzipRaw(string data) string {
+    string out;
+    c {
+        vlong n = o9_string_len(data);
+        vlong i, k, off, o = 0, cap;
+        uchar *src = (uchar*)o9_string_data(data);
+        uchar *buf;
+        ulong crc, isz;
+
+        cap = n + (n / 65535 + 2) * 5 + 32;
+        buf = malloc(cap);
+        out = nil;
+        if(buf != nil){
+            buf[o++] = 0x1f; buf[o++] = 0x8b; buf[o++] = 0x08;
+            buf[o++] = 0x00;
+            buf[o++] = 0; buf[o++] = 0; buf[o++] = 0; buf[o++] = 0;
+            buf[o++] = 0x00; buf[o++] = 0xff;
+            if(n == 0){
+                buf[o++] = 1;
+                buf[o++] = 0; buf[o++] = 0;
+                buf[o++] = 0xff; buf[o++] = 0xff;
+            }
+            off = 0;
+            while(off < n){
+                int len = (n - off > 65535) ? 65535 : (int)(n - off);
+                int final = (off + len >= n) ? 1 : 0;
+                buf[o++] = final;
+                buf[o++] = len & 0xff;
+                buf[o++] = (len >> 8) & 0xff;
+                buf[o++] = (~len) & 0xff;
+                buf[o++] = ((~len) >> 8) & 0xff;
+                memmove(buf + o, src + off, len);
+                o += len;
+                off += len;
+            }
+            crc = 0xffffffff;
+            for(i = 0; i < n; i++){
+                crc ^= src[i];
+                for(k = 0; k < 8; k++)
+                    crc = (crc >> 1) ^ (0xedb88320 & -(crc & 1));
+            }
+            crc ^= 0xffffffff;
+            buf[o++] = crc & 0xff;
+            buf[o++] = (crc >> 8) & 0xff;
+            buf[o++] = (crc >> 16) & 0xff;
+            buf[o++] = (crc >> 24) & 0xff;
+            isz = n & 0xffffffff;
+            buf[o++] = isz & 0xff;
+            buf[o++] = (isz >> 8) & 0xff;
+            buf[o++] = (isz >> 16) & 0xff;
+            buf[o++] = (isz >> 24) & 0xff;
+            out = o9_string_new((char*)buf, o);
+            free(buf);
+        }
+    }
+    return out;
+}
+
+function ReportWriteRaw(string path, string data) int64 {
+    int64 ok;
+    c {
+        char *p = o9_string_cstr(path);
+        int fd;
+        vlong n = o9_string_len(data);
+        ok = -1;
+        if(p != nil){
+            fd = create(p, OWRITE, 0600);
+            if(fd >= 0){
+                if(write(fd, o9_string_data(data), n) == n)
+                    ok = n;
+                close(fd);
+            }
+            free(p);
+        }
+    }
+    return ok;
+}
+
+class AuditLine {
+    prop string value;
+
+    method AuditLine(string line) {
+        value = line;
+    }
+
+    method string field(string key) {
+        String s = new String(value);
+        string pref = cat(key, "=");
+        string needle = cat(" ", pref);
+        int64 p = s.indexOf(needle);
+        int64 st = 0;
+        if(p >= 0) {
+            st = p + len(needle);
+        } else if(s.startsWith(pref)) {
+            st = len(pref);
+        } else {
+            return "";
+        }
+        string rest = s.slice(st, s.length() - st);
+        String r = new String(rest);
+        int64 sp = r.indexOf(" ");
+        if(sp >= 0) {
+            return r.slice(0, sp);
+        }
+        return rest;
+    }
+}
+
+class ReportRow {
+    prop int64 count;
+    prop string rua;
+    prop string domain;
+    prop string ip;
+    prop string disposition;
+    prop string dkimAligned;
+    prop string spfAligned;
+    prop string dkimResult;
+    prop string spfResult;
+    prop string dkimDomain;
+    prop string spfDomain;
+    prop string dkimSelector;
+    prop string envelopeFrom;
+    prop string adkim;
+    prop string aspf;
+    prop string policy;
+    prop string sp;
+    prop string pct;
+    prop string fo;
+
+    method ReportRow() {
+        count = 0;
+    }
+}
+
+class ReportUtil {
+    method int64 now() {
+        Task<int64> t = spawn ReportNowRaw();
+        return t.await();
+    }
+
+    method int64 atoi(string s) {
+        Task<int64> t = spawn ReportAtoiRaw(s);
+        return t.await();
+    }
+
+    method string xml(string s) {
+        Task<string> t = spawn ReportXmlRaw(s);
+        return t.await();
+    }
+
+    method string gzip(string s) {
+        Task<string> t = spawn ReportGzipRaw(s);
+        return t.await();
+    }
+
+    method string base64(string s) {
+        Task<string> t = spawn ReportBase64Raw(s);
+        return t.await();
+    }
+
+    method int64 write(string path, string data) {
+        Task<int64> t = spawn ReportWriteRaw(path, data);
+        return t.await();
+    }
+
+    method list<string> recipients(string rua) {
+        list<string> out = new list<string>();
+        String s = new String(rua);
+        int64 i = 0;
+        bool done = false;
+        while(i < 32 && !done) {
+            string item = s.field(",", i);
+            if(len(item) == 0) {
+                done = true;
+            } else {
+                String it = new String(item);
+                if(it.startsWith("mailto:")) {
+                    item = it.slice(7, len(item) - 7);
+                    it = new String(item);
+                }
+                int64 bang = it.indexOf("!");
+                if(bang >= 0) {
+                    item = it.slice(0, bang);
+                }
+                if(len(item) > 0) {
+                    out.add(item);
+                }
+                i = i + 1;
+            }
+        }
+        return out;
+    }
+
+    method string wrap76(string s) {
+        String v = new String(s);
+        string out = "";
+        int64 i = 0;
+        while(i < v.length()) {
+            int64 n = 76;
+            if(i + n > v.length()) {
+                n = v.length() - i;
+            }
+            out = cat(out, v.slice(i, n));
+            out = cat(out, "\n");
+            i = i + 76;
+        }
+        return out;
+    }
+}
+
+main {
+    Task<string> a1t = spawn ProcessArgRaw(1);
+    Task<string> a2t = spawn ProcessArgRaw(2);
+    Task<string> a3t = spawn ProcessArgRaw(3);
+    Task<string> a4t = spawn ProcessArgRaw(4);
+    Task<string> a5t = spawn ProcessArgRaw(5);
+    Task<string> a6t = spawn ProcessArgRaw(6);
+    string auditDir = a1t.await();
+    string outDir = a2t.await();
+    string startStr = a3t.await();
+    string endStr = a4t.await();
+    string org = a5t.await();
+    string email = a6t.await();
+
+    ReportUtil u = new ReportUtil();
+    int64 now = u.now();
+    int64 start = u.atoi(startStr);
+    int64 end = u.atoi(endStr);
+    if(start <= 0) {
+        start = now - 86400;
+    }
+    if(end <= 0) {
+        end = now;
+    }
+    if(len(auditDir) == 0) {
+        auditDir = "/mail/o9mail/audit";
+    }
+    if(len(outDir) == 0) {
+        outDir = "/mail/o9mail/reports";
+    }
+    if(len(org) == 0) {
+        org = "o9mail";
+    }
+    if(len(email) == 0) {
+        email = cat("postmaster@", org);
+    }
+
+    if(end <= start) {
+        print("o9report: end must be after start\n");
+    } else {
+        File af = new File(auditDir);
+        string names = af.list();
+        dictionary<ReportRow> rows = new dictionary<ReportRow>();
+        dictionary<string> groups = new dictionary<string>();
+        list<string> rowOrder = new list<string>();
+        list<string> groupOrder = new list<string>();
+        String ns = new String(names);
+        int64 ni = 0;
+        string name = ns.line(0);
+        while(ni < 100000 && len(name) > 0) {
+            String nm = new String(name);
+            int64 dot = nm.indexOf(".");
+            bool inRange = true;
+            if(dot > 0) {
+                int64 ft = u.atoi(nm.slice(0, dot));
+                if(ft > 0 && (ft < start || ft >= end)) {
+                    inRange = false;
+                }
+            }
+            if(inRange) {
+                string content = readfile(cat(cat(auditDir, "/"), name));
+                if(content != nil && len(content) > 0) {
+                    String ls = new String(content);
+                    int64 li = 0;
+                    string line = ls.line(0);
+                    while(li < 128 && len(line) > 0) {
+                        AuditLine al = new AuditLine(line);
+                        string action = al.field("action");
+                        string rua = al.field("rua");
+                        string dom = al.field("from");
+                        string tstr = al.field("time");
+                        int64 when = u.atoi(tstr);
+                        bool keep = true;
+                        if(cmp(action, "from-reject") == 0 || cmp(action, "data-reject") == 0) {
+                            keep = false;
+                        }
+                        if(len(rua) == 0 || len(dom) == 0) {
+                            keep = false;
+                        }
+                        if(when > 0 && (when < start || when >= end)) {
+                            keep = false;
+                        }
+                        if(keep) {
+                            string rk = dom;
+                            rk = cat(rk, cat("|", cat(rua, cat("|", al.field("client")))));
+                            rk = cat(rk, cat("|", cat(al.field("dmarcdisp"), cat("|", al.field("dkimaligned")))));
+                            rk = cat(rk, cat("|", cat(al.field("spfaligned"), cat("|", al.field("dkim")))));
+                            rk = cat(rk, cat("|", cat(al.field("spf"), cat("|", al.field("dkimdom")))));
+                            rk = cat(rk, cat("|", cat(al.field("spfdom"), cat("|", al.field("dkimsel")))));
+                            rk = cat(rk, cat("|", al.field("sender")));
+                            string gk = cat(dom, cat("|", rua));
+                            if(!rows.has(rk)) {
+                                ReportRow r = new ReportRow();
+                                r.rua = rua;
+                                r.domain = dom;
+                                r.ip = al.field("client");
+                                r.disposition = al.field("dmarcdisp");
+                                r.dkimAligned = al.field("dkimaligned");
+                                r.spfAligned = al.field("spfaligned");
+                                r.dkimResult = al.field("dkim");
+                                r.spfResult = al.field("spf");
+                                r.dkimDomain = al.field("dkimdom");
+                                r.spfDomain = al.field("spfdom");
+                                r.dkimSelector = al.field("dkimsel");
+                                r.envelopeFrom = al.field("sender");
+                                r.adkim = al.field("adkim");
+                                r.aspf = al.field("aspf");
+                                r.policy = al.field("p");
+                                r.sp = al.field("sp");
+                                r.pct = al.field("pct");
+                                r.fo = al.field("fo");
+                                r.count = 0;
+                                rows.set(rk, r);
+                                rowOrder.add(rk);
+                                string grp = groups.get(gk);
+                                if(len(grp) == 0) {
+                                    groups.set(gk, "");
+                                    groupOrder.add(gk);
+                                }
+                                groups.set(gk, cat(grp, cat(rk, "\n")));
+                            }
+                            ReportRow inc = rows.get(rk);
+                            inc.count = inc.count + 1;
+                        }
+                        li = li + 1;
+                        line = ls.line(li);
+                    }
+                }
+            }
+            ni = ni + 1;
+            name = ns.line(ni);
+        }
+
+        File od = new File(outDir);
+        od.mkdirAll();
+        int64 gi = 0;
+        while(gi < groupOrder.length()) {
+            string gk = groupOrder.get(gi);
+            String gl = new String(groups.get(gk));
+            ReportRow first = rows.get(gl.line(0));
+            string domain = first.domain;
+            string rua = first.rua;
+            string rid = cat(domain, cat(".", cat(intstr(start), cat(".",
+                cat(intstr(end), cat(".", salt()))))));
+            string base = cat(domain, cat("-", cat(intstr(start), cat("-", intstr(end)))));
+            string spv = first.sp;
+            if(len(spv) == 0) {
+                spv = first.policy;
+            }
+            string pv = first.policy;
+            if(len(pv) == 0) {
+                pv = "none";
+            }
+            list<string> x = new list<string>();
+            x.add("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+            x.add("<feedback>");
+            x.add("  <report_metadata>");
+            x.add(cat("    <org_name>", cat(u.xml(org), "</org_name>")));
+            x.add(cat("    <email>", cat(u.xml(email), "</email>")));
+            x.add(cat("    <report_id>", cat(u.xml(rid), "</report_id>")));
+            x.add("    <date_range>");
+            x.add(cat("      <begin>", cat(intstr(start), "</begin>")));
+            x.add(cat("      <end>", cat(intstr(end), "</end>")));
+            x.add("    </date_range>");
+            x.add("  </report_metadata>");
+            x.add("  <policy_published>");
+            x.add(cat("    <domain>", cat(u.xml(domain), "</domain>")));
+            x.add(cat("    <adkim>", cat(u.xml(first.adkim), "</adkim>")));
+            x.add(cat("    <aspf>", cat(u.xml(first.aspf), "</aspf>")));
+            x.add(cat("    <p>", cat(u.xml(pv), "</p>")));
+            x.add(cat("    <sp>", cat(u.xml(spv), "</sp>")));
+            x.add(cat("    <pct>", cat(u.xml(first.pct), "</pct>")));
+            x.add(cat("    <fo>", cat(u.xml(first.fo), "</fo>")));
+            x.add("  </policy_published>");
+            int64 ri = 0;
+            int64 nrec = gl.count("\n");
+            while(ri < nrec) {
+                ReportRow r = rows.get(gl.line(ri));
+                string dk = "fail";
+                if(cmp(r.dkimAligned, "1") == 0) {
+                    dk = "pass";
+                }
+                string sk = "fail";
+                if(cmp(r.spfAligned, "1") == 0) {
+                    sk = "pass";
+                }
+                string dres = r.dkimResult;
+                if(len(dres) == 0) {
+                    dres = "none";
+                }
+                string sres = r.spfResult;
+                if(len(sres) == 0) {
+                    sres = "none";
+                }
+                string disp = r.disposition;
+                if(len(disp) == 0) {
+                    disp = "none";
+                }
+                x.add("  <record>");
+                x.add("    <row>");
+                x.add(cat("      <source_ip>", cat(u.xml(r.ip), "</source_ip>")));
+                x.add(cat("      <count>", cat(intstr(r.count), "</count>")));
+                x.add("      <policy_evaluated>");
+                x.add(cat("        <disposition>", cat(u.xml(disp), "</disposition>")));
+                x.add(cat("        <dkim>", cat(dk, "</dkim>")));
+                x.add(cat("        <spf>", cat(sk, "</spf>")));
+                x.add("      </policy_evaluated>");
+                x.add("    </row>");
+                x.add("    <identifiers>");
+                x.add(cat("      <header_from>", cat(u.xml(r.domain), "</header_from>")));
+                x.add(cat("      <envelope_from>", cat(u.xml(r.envelopeFrom), "</envelope_from>")));
+                x.add("    </identifiers>");
+                x.add("    <auth_results>");
+                x.add(cat("      <dkim><domain>", cat(u.xml(r.dkimDomain), cat("</domain><selector>",
+                    cat(u.xml(r.dkimSelector), cat("</selector><result>", cat(u.xml(dres), "</result></dkim>")))))));
+                x.add(cat("      <spf><domain>", cat(u.xml(r.spfDomain), cat("</domain><result>",
+                    cat(u.xml(sres), "</result></spf>")))));
+                x.add("    </auth_results>");
+                x.add("  </record>");
+                ri = ri + 1;
+            }
+            x.add("</feedback>");
+            string xml = "";
+            int64 xi = 0;
+            while(xi < x.length()) {
+                xml = cat(xml, cat(x.get(xi), "\n"));
+                xi = xi + 1;
+            }
+            string xmlPath = cat(cat(outDir, "/"), cat(base, ".xml"));
+            string gzPath = cat(cat(outDir, "/"), cat(base, ".xml.gz"));
+            string gz = u.gzip(xml);
+            u.write(xmlPath, xml);
+            u.write(gzPath, gz);
+            list<string> rcpts = u.recipients(rua);
+            string to = "";
+            int64 ci = 0;
+            while(ci < rcpts.length()) {
+                if(ci > 0) {
+                    to = cat(to, ", ");
+                }
+                to = cat(to, rcpts.get(ci));
+                ci = ci + 1;
+            }
+            if(len(to) > 0) {
+                Task<string> dtask = spawn SmtpDateRaw();
+                string date = dtask.await();
+                string mime = cat("From: DMARC Reports <", cat(email, ">\n"));
+                mime = cat(mime, cat("To: ", cat(to, "\n")));
+                mime = cat(mime, cat("Subject: Report Domain: ", cat(domain, cat(" Submitter: ",
+                    cat(org, cat(" Report-ID: ", cat(rid, "\n")))))));
+                mime = cat(mime, cat("Date: ", cat(date, "\n")));
+                mime = cat(mime, cat("Message-ID: <", cat(rid, cat("@", cat(domain, ">\n")))));
+                mime = cat(mime, "MIME-Version: 1.0\n");
+                mime = cat(mime, cat("Content-Type: application/gzip; name=\"", cat(base, ".xml.gz\"\n")));
+                mime = cat(mime, "Content-Transfer-Encoding: base64\n");
+                mime = cat(mime, cat("Content-Disposition: attachment; filename=\"", cat(base, ".xml.gz\"\n")));
+                mime = cat(mime, "\n");
+                mime = cat(mime, u.wrap76(u.base64(gz)));
+                u.write(cat(cat(outDir, "/"), cat(base, ".eml")), mime);
+                u.write(cat(cat(outDir, "/"), cat(base, ".rcpt")), cat(to, "\n"));
+            }
+            print("o9report: ", domain, " records=", intstr(nrec),
+                " -> ", xmlPath, "\n");
+            gi = gi + 1;
+        }
+        print("o9report: rows=", intstr(rowOrder.length()), " groups=",
+            intstr(groupOrder.length()), " range=", intstr(start), "-",
+            intstr(end), "\n");
+    }
+}
