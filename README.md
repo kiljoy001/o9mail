@@ -178,6 +178,7 @@ and restart recovery are future work. See `docs/DESIGN.md`.
   /<session>/view/outbox/send        write 'send' to sign and dispatch
   /<session>/view/outbox/status      status of last send ('sent <mid>' or error)
   ```
+* **Idle Session Lock**: `O9MAIL_IDLE` (seconds, default `0` for never) locks a view after that much inactivity. Reads and writes refresh the timer, while `unlock` always remains available and starts a new interval after a successful unlock.
 * **Outbox DKIM Auto-Signing**: Automatically detects domain DKIM keys in `/mail/o9mail/` or `/tmp/`, signs queued mail before transmission, and saves a sealed copy into the sender's encrypted Sent vault.
 * **Shared SMTP Client**: Outbox dispatch uses the same `smtpclient.o9` as `smtpout` and `mailq`, including multi-recipient transactions, opportunistic STARTTLS, and optional certificate pinning.
 
@@ -318,6 +319,11 @@ Upon successful verification, the session's private view tree is unlocked.
 /<session>/view/account/{protocol,host,user,folder}  staged IMAPS settings
 /<session>/view/account/save       save and encrypt staged account settings
 ```
+
+With `O9MAIL_IDLE=<seconds>` set for `mailfs`, a locked view is reported by
+`status` after that much inactivity, and message reads/writes fail until the
+client unlocks again. Without it (the default) the view stays unlocked until
+`lock` is written.
 
 ---
 

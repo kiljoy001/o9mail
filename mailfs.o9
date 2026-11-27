@@ -583,6 +583,14 @@ function MailAtoiRaw(string s) int64 {
     return out;
 }
 
+function MailNowRaw() int64 {
+    int64 out;
+    c {
+        out = time(nil);
+    }
+    return out;
+}
+
 function MailSeal2KeyRaw(string path) string {
     Task<int64> openTask = spawn MailFileOpenRaw(path, 0);
     int64 fd = openTask.await();
@@ -1247,6 +1255,27 @@ function MailFolderRaw(string envelope) string {
     return out;
 }
 
+function MailEnvIntRaw(string name, int64 def) int64 {
+    int64 out;
+    c {
+        char *n = o9_string_cstr(name);
+        char *v = nil;
+        out = def;
+        if(n != nil) {
+            v = getenv(n);
+        }
+        if(v != nil && v[0] != 0) {
+            char *e = nil;
+            long x = strtol(v, &e, 10);
+            if(e != v && e != nil && *e == 0 && x >= 0) {
+                out = x;
+            }
+        }
+        if(n != nil) { free(n); }
+    }
+    return out;
+}
+
 function MailLocalDomainRaw() string {
     string out;
     c {
@@ -1520,6 +1549,8 @@ class MailView {
     private dictionary<string> draftsTo;
     private dictionary<string> draftsSubject;
     private dictionary<string> draftsBody;
+    private dictionary<int64> lastSeen;
+    private int64 idleSeconds;
     private MailDisk disk;
 
     method MailView(string privateRoot, string relayHost, int64 relayPort, string srvDomain, string tlsPinFile) {
@@ -1548,7 +1579,10 @@ class MailView {
         draftsTo = new dictionary<string>();
         draftsSubject = new dictionary<string>();
         draftsBody = new dictionary<string>();
+        lastSeen = new dictionary<int64>();
         disk = new MailDisk();
+        Task<int64> idleTask = spawn MailEnvIntRaw("O9MAIL_IDLE", 0);
+        idleSeconds = idleTask.await();
         if(len(domain) == 0) {
             domain = disk.localDomain();
         }
@@ -1763,6 +1797,7 @@ class MailView {
         draftsTo.set(id, "");
         draftsSubject.set(id, "");
         draftsBody.set(id, "");
+        lastSeen.set(id, 0);
         tree.text("principal", caller, false);
         tree.live("status", false);
         tree.live("unlock", true);
@@ -2197,15 +2232,70 @@ class MailView {
         return "Inbox";
     }
 
+    private method void touch(string id) {
+        if(idleSeconds > 0) {
+            Task<int64> t = spawn MailNowRaw();
+            lastSeen.set(id, t.await());
+        }
+    }
+
+    private method bool idleExpired(string id) {
+        if(idleSeconds <= 0) {
+            return false;
+        }
+        int64 last = lastSeen.get(id);
+        if(last <= 0) {
+            return false;
+        }
+        Task<int64> t = spawn MailNowRaw();
+        int64 now = t.await();
+        if(now <= 0) {
+            return false;
+        }
+        if(now - last > idleSeconds) {
+            return true;
+        }
+        return false;
+    }
+
+    private method void lockSession(string id) {
+        if(vaults.has(id)) {
+            Vault v = vaults.get(id);
+            v.close();
+            vaults.remove(id);
+        }
+        staged.set(id, "");
+        stagedSource.set(id, "");
+        selected.set(id, "");
+        accountProtocol.set(id, "");
+        accountHost.set(id, "");
+        accountUser.set(id, "");
+        accountFolder.set(id, "");
+        draftsTo.set(id, "");
+        draftsSubject.set(id, "");
+        draftsBody.set(id, "");
+        sealKeys.remove(id);
+        lastSeen.set(id, 0);
+        refreshSelected(id);
+    }
+
     internal method string readText(string id, string path) {
         if(!owners.has(id)) {
             return nil;
         }
         string principal = owners.get(id);
         if(cmp(path, "status") == 0) {
+            if(idleExpired(id)) {
+                lockSession(id);
+            }
             if(unlocked(id)) { return "unlocked\n"; }
             return "locked\n";
         }
+        if(idleExpired(id)) {
+            lockSession(id);
+            return nil;
+        }
+        touch(id);
         if(cmp(path, "inbox/index.tab") == 0) {
             return index(id, principal);
         }
@@ -2257,6 +2347,17 @@ class MailView {
 
     internal method int64 writeText(string id, string path, int64 offset, string text, bool truncate) {
         if(!owners.has(id)) { return -1; }
+        if(cmp(path, "lock") == 0) {
+            lockSession(id);
+            return len(text);
+        }
+        if(cmp(path, "unlock") != 0) {
+            if(idleExpired(id)) {
+                lockSession(id);
+                return -1;
+            }
+            touch(id);
+        }
         if(truncate && len(text) == 0) {
             if(cmp(path, "inbox/append") == 0) {
                 staged.set(id, "");
@@ -2270,30 +2371,11 @@ class MailView {
             String input = new String(text);
             string password = input.trim();
             if(openMailbox(id, principal, password)) {
+                touch(id);
                 refreshSelected(id);
                 return len(text);
             }
             return -1;
-        }
-        if(cmp(path, "lock") == 0) {
-            if(vaults.has(id)) {
-                Vault v = vaults.get(id);
-                v.close();
-                vaults.remove(id);
-            }
-            staged.set(id, "");
-            stagedSource.set(id, "");
-            selected.set(id, "");
-            accountProtocol.set(id, "");
-            accountHost.set(id, "");
-            accountUser.set(id, "");
-            accountFolder.set(id, "");
-            draftsTo.set(id, "");
-            draftsSubject.set(id, "");
-            draftsBody.set(id, "");
-            sealKeys.remove(id);
-            refreshSelected(id);
-            return len(text);
         }
         if(!unlocked(id)) { return -1; }
         if(cmp(path, "account/protocol") == 0 ||

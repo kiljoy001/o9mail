@@ -127,6 +127,13 @@ come from `<mailRoot>/dkim_<domain>.key`; `/tmp` is never consulted. A scheduled
 IMAPS worker still needs per-user polling, backoff, and a way to handle locked
 mailboxes.
 
+Each view records the last activity time. With `O9MAIL_IDLE` set to a positive
+number of seconds, a read or write after that interval closes the vault and
+clears staged state before the operation runs; `status` reports `locked`.
+`unlock` is exempt from the idle check and starts a new interval, so a client
+can recover without restarting mailfs. `O9MAIL_IDLE` defaults to `0`, which
+keeps the explicit `lock` behavior.
+
 The GUI will follow the Evolution pattern: account list, folder tree, message
 list, message view, composer, and a setup dialog. It will consume only the
 mounted service files. The wire data is `.tab` where structured data fits;
