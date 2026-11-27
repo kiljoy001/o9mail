@@ -18,10 +18,12 @@ manages `trusted_keys.tab`, generates DKIM keys and DNS records, and shows
 real audit and vault statistics; its remaining cards are display-only.
 `mailfs` remains an encrypted mailbox prototype: reading sealed mail requires
 the recipient's private key in the factotum that `mailfs` runs under
-(normally the user's own); multiuser isolation and recovery of in-flight
-staging remain future work. Per-user quotas, idle session locking,
-persistent Trash/Drafts, real deletion, and interrupted-write recovery are
-enforced. See `docs/DESIGN.md`.
+(normally the user's own). The supported multiuser layout is one factotum and
+one `mailfs` per user; a shared process is an escrow deployment. Per-user
+quotas, idle session locking, persistent Trash/Drafts, real deletion, Archive,
+atomic new-message writes, and interrupted-write recovery are enforced; a crash
+before `inbox/commit` loses only uncommitted staged bytes, which the client can
+send again. See `docs/DESIGN.md`.
 
 ---
 

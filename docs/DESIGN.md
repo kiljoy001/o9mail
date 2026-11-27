@@ -212,9 +212,10 @@ plaintext plus the record headers, not the whole message.
 
 Before production, add a cached chunk index so a ranged read does not walk
 every preceding record header, message paging, per-user rate limits, cleanup
-of old Trash, and a test of multiuser isolation and in-flight staging
-recovery on 9front. Today `mailfs` is an authenticated encrypted mailbox prototype, not a
-general-purpose mail server.
+of old Trash, and rotation of old audit events. Multiuser isolation and
+interrupted-write recovery are tested on 9front by the disposable VM
+harnesses. Today `mailfs` is an authenticated encrypted mailbox prototype,
+not a general-purpose mail server.
 
 Quota accounting sums the 32-hex `.enc` message files in the user's
 directory. `mailfs` charges imports, new drafts, draft updates, and the Sent
