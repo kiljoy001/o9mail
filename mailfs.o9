@@ -985,6 +985,329 @@ function MailEnsureShardRaw(string userDir, string mid) int64 {
     return ok;
 }
 
+// 64-hex or N-hex validation for keys and tags.
+function MailHexLenRaw(string s, int64 n) bool {
+    bool ok;
+    c {
+        vlong i, len;
+        char *p;
+
+        ok = 0;
+        len = o9_string_len(s);
+        if(s != nil && n > 0 && len == n){
+            p = o9_string_data(s);
+            ok = 1;
+            for(i = 0; i < len; i++)
+                if(!((p[i] >= '0' && p[i] <= '9') ||
+                     (p[i] >= 'a' && p[i] <= 'f'))){
+                    ok = 0;
+                    break;
+                }
+        }
+    }
+    return ok;
+}
+
+// tag = HMAC-SHA256(key, source), 64 lowercase hex characters.
+function MailDedupTagRaw(string keyHex, string source) string {
+    string out;
+    c {
+        static char *hexd = "0123456789abcdef";
+        char *kh;
+        uchar key[32], digest[32];
+        char *o;
+        vlong i;
+        int hi, lo, ok;
+
+        out = nil;
+        kh = o9_string_cstr(keyHex);
+        ok = kh != nil && strlen(kh) == 64;
+        if(ok){
+            for(i = 0; i < 64; i += 2){
+                hi = kh[i];
+                lo = kh[i+1];
+                if(hi >= '0' && hi <= '9') hi -= '0';
+                else if(hi >= 'a' && hi <= 'f') hi = hi - 'a' + 10;
+                else hi = -1;
+                if(lo >= '0' && lo <= '9') lo -= '0';
+                else if(lo >= 'a' && lo <= 'f') lo = lo - 'a' + 10;
+                else lo = -1;
+                if(hi < 0 || lo < 0){
+                    ok = 0;
+                    break;
+                }
+                key[i/2] = (hi << 4) | lo;
+            }
+        }
+        if(ok){
+            hmac_sha2_256((uchar*)o9_string_data(source),
+                o9_string_len(source), key, 32, digest, nil);
+            out = o9_string_new(nil, 64);
+            if(out != nil){
+                o = o9_string_data(out);
+                for(i = 0; i < 32; i++){
+                    o[2*i] = hexd[(digest[i] >> 4) & 0xf];
+                    o[2*i+1] = hexd[digest[i] & 0xf];
+                }
+            }
+        }
+        if(kh != nil) free(kh);
+    }
+    return out;
+}
+
+// Return nil for a missing bucket, "CORRUPT" for a malformed one, or the
+// complete O9DEDUP1 bucket contents for a valid one.
+function MailDedupLoadRaw(string userDir, string bucket) string {
+    string out;
+    c {
+        char *u = o9_string_cstr(userDir);
+        char *b = o9_string_cstr(bucket);
+        char p[1400];
+        uchar *data = nil;
+        long cap, n, r;
+        int fd, i, valid;
+        vlong k;
+
+        out = nil;
+        if(u != nil && b != nil && strlen(b) == 4 &&
+           ((b[0] >= '0' && b[0] <= '9') || (b[0] >= 'a' && b[0] <= 'f')) &&
+           ((b[1] >= '0' && b[1] <= '9') || (b[1] >= 'a' && b[1] <= 'f')) &&
+           ((b[2] >= '0' && b[2] <= '9') || (b[2] >= 'a' && b[2] <= 'f')) &&
+           ((b[3] >= '0' && b[3] <= '9') || (b[3] >= 'a' && b[3] <= 'f'))){
+            snprint(p, sizeof p, "%s/dedup/%c%c/%c%c.idx",
+                u, b[0], b[1], b[2], b[3]);
+            fd = open(p, OREAD);
+            if(fd >= 0){
+                cap = 4096;
+                n = 0;
+                data = malloc(cap + 1);
+                while(data != nil){
+                    if(n == cap){
+                        if(cap >= 1048576)
+                            break;
+                        cap *= 2;
+                        data = realloc(data, cap + 1);
+                        if(data == nil)
+                            break;
+                    }
+                    r = read(fd, data + n, cap - n);
+                    if(r < 0){
+                        n = -1;
+                        break;
+                    }
+                    if(r == 0)
+                        break;
+                    n += r;
+                }
+                close(fd);
+                if(data != nil && n >= 0 && n <= cap){
+                    data[n] = 0;
+                    valid = n >= 9 && memcmp(data, "O9DEDUP1\n", 9) == 0 &&
+                        (n - 9) % 98 == 0;
+                    for(k = 9; valid && k < n; k += 98){
+                        for(i = 0; i < 64; i++)
+                            if(!((data[k+i] >= '0' && data[k+i] <= '9') ||
+                                 (data[k+i] >= 'a' && data[k+i] <= 'f'))){
+                                valid = 0;
+                                break;
+                            }
+                        if(valid && data[k+64] != ' ')
+                            valid = 0;
+                        if(valid)
+                            for(i = 0; i < 32; i++)
+                                if(!((data[k+65+i] >= '0' && data[k+65+i] <= '9') ||
+                                     (data[k+65+i] >= 'a' && data[k+65+i] <= 'f'))){
+                                    valid = 0;
+                                    break;
+                                }
+                        if(valid && data[k+97] != '\n')
+                            valid = 0;
+                    }
+                    if(valid)
+                        out = o9_string_new((char*)data, n);
+                    else
+                        out = o9_string_from_c("CORRUPT");
+                } else if(data != nil){
+                    out = o9_string_from_c("CORRUPT");
+                }
+                if(data != nil)
+                    free(data);
+            }
+        }
+        if(u != nil) free(u);
+        if(b != nil) free(b);
+    }
+    return out;
+}
+
+// Newline list of all existing 4-hex bucket names, without .idx.
+function MailDedupBucketsRaw(string userDir) string {
+    string out;
+    c {
+        char *u = o9_string_cstr(userDir);
+        char p[1400];
+        Dir *top = nil, *leaf = nil;
+        int tfd, lfd, tn, ln, i, j;
+        char *nm, *buf = nil;
+        char ab[3];
+        vlong len = 0, cap = 0;
+
+        out = o9_string_from_c("");
+        if(u != nil){
+            snprint(p, sizeof p, "%s/dedup", u);
+            tfd = open(p, OREAD);
+            if(tfd >= 0){
+                tn = dirreadall(tfd, &top);
+                close(tfd);
+                if(tn > 0 && top != nil){
+                    for(i = 0; i < tn; i++){
+                        nm = top[i].name;
+                        if(!(top[i].mode & DMDIR) || strlen(nm) != 2)
+                            continue;
+                        if(!((nm[0] >= '0' && nm[0] <= '9') ||
+                             (nm[0] >= 'a' && nm[0] <= 'f')) ||
+                           !((nm[1] >= '0' && nm[1] <= '9') ||
+                             (nm[1] >= 'a' && nm[1] <= 'f')))
+                            continue;
+                        ab[0] = nm[0]; ab[1] = nm[1]; ab[2] = 0;
+                        snprint(p, sizeof p, "%s/dedup/%s", u, ab);
+                        lfd = open(p, OREAD);
+                        if(lfd < 0)
+                            continue;
+                        ln = dirreadall(lfd, &leaf);
+                        close(lfd);
+                        if(ln <= 0 || leaf == nil){
+                            free(leaf);
+                            leaf = nil;
+                            continue;
+                        }
+                        for(j = 0; j < ln; j++){
+                            nm = leaf[j].name;
+                            if(leaf[j].mode & DMDIR)
+                                continue;
+                            if(strlen(nm) != 6 || strcmp(nm + 2, ".idx") != 0)
+                                continue;
+                            if(!((nm[0] >= '0' && nm[0] <= '9') ||
+                                 (nm[0] >= 'a' && nm[0] <= 'f')) ||
+                               !((nm[1] >= '0' && nm[1] <= '9') ||
+                                 (nm[1] >= 'a' && nm[1] <= 'f')))
+                                continue;
+                            if(len + 5 > cap){
+                                cap = cap ? cap * 2 : 256;
+                                buf = realloc(buf, cap);
+                                if(buf == nil)
+                                    break;
+                            }
+                            memmove(buf + len, ab, 2);
+                            memmove(buf + len + 2, nm, 2);
+                            buf[len + 4] = '\n';
+                            len += 5;
+                        }
+                        free(leaf);
+                        leaf = nil;
+                    }
+                }
+                free(top);
+            }
+            free(u);
+        }
+        if(buf != nil && len > 0){
+            o9_string_release(out);
+            out = o9_string_new(buf, len);
+        }
+        if(buf != nil)
+            free(buf);
+    }
+    return out;
+}
+
+// Crash-safe replacement through .tmp, .done, and .old, matching the
+// message and bucket recovery rules.
+function MailAtomicWriteRaw(string path, string data) int64 {
+    int64 ok;
+    c {
+        char *p = o9_string_cstr(path);
+        char tmp[1500], done[1500], old[1500], base[160], oldbase[200];
+        Dir *d;
+        char *bn;
+        int fd, have;
+        vlong n;
+
+        ok = -1;
+        if(p != nil && data != nil){
+            snprint(tmp, sizeof tmp, "%s.tmp", p);
+            snprint(done, sizeof done, "%s.done", p);
+            snprint(old, sizeof old, "%s.old", p);
+            bn = strrchr(p, '/');
+            bn = bn ? bn + 1 : p;
+            snprint(base, sizeof base, "%s", bn);
+            snprint(oldbase, sizeof oldbase, "%s.old", base);
+            fd = create(tmp, OWRITE|OTRUNC, 0600);
+            if(fd >= 0){
+                n = o9_string_len(data);
+                if(write(fd, o9_string_data(data), n) == n){
+                    close(fd);
+                    fd = create(done, OWRITE, 0600);
+                    if(fd >= 0){
+                        close(fd);
+                        ok = 0;
+                        have = 0;
+                        d = dirstat(p);
+                        if(d != nil){
+                            have = 1;
+                            free(d);
+                        }
+                        if(have){
+                            remove(old);
+                            d = dirstat(p);
+                            if(d != nil){
+                                d->name = oldbase;
+                                if(dirwstat(p, d) < 0)
+                                    ok = -1;
+                                free(d);
+                            } else
+                                ok = -1;
+                        }
+                        if(ok == 0){
+                            d = dirstat(tmp);
+                            if(d != nil){
+                                d->name = base;
+                                if(dirwstat(tmp, d) < 0)
+                                    ok = -1;
+                                free(d);
+                            } else
+                                ok = -1;
+                        }
+                        if(ok == 0){
+                            remove(done);
+                            remove(old);
+                        } else {
+                            d = dirstat(p);
+                            if(d == nil && have){
+                                d = dirstat(old);
+                                if(d != nil){
+                                    d->name = base;
+                                    dirwstat(old, d);
+                                    free(d);
+                                }
+                            } else if(d != nil)
+                                free(d);
+                        }
+                    }
+                } else
+                    close(fd);
+            }
+            if(ok != 0){
+                remove(tmp);
+                remove(done);
+            }
+            free(p);
+        }
+    }
+    return ok;
+}
+
 function MailDirUsageRaw(string path) int64 {
     int64 out;
     c {
@@ -1594,16 +1917,32 @@ function MailFileSizeRaw(string path) int64 {
 }
 
 // Recover .tmp/.done/.old artifacts for messages, metadata, and dedup buckets.
-function MailRecoverArtifactsRaw(string path) int64 {
-    int64 recovered;
+function MailRecoverArtifactsRaw(string path) string {
+    string out;
     c {
         char *u = o9_string_cstr(path);
         char p1[1200], p2[1300], p3[1400], base[64];
         Dir *top = nil, *mid = nil, *leaf = nil;
         int tfd, mfd, lfd, tn, mn, ln, i, j, k, hx, l;
         char *nm;
+        char *prom = nil;
+        vlong plen = 0, pcap = 0;
 
-        recovered = 0;
+        out = o9_string_from_c("");
+
+#define MLPROMOTE(B) do { \
+            if((B) != nil && strlen(B) >= 36 && strcmp((B) + 32, ".enc") == 0){ \
+                if(plen + 33 > pcap){ \
+                    pcap = pcap ? pcap * 2 : 256; \
+                    prom = realloc(prom, pcap); \
+                } \
+                if(prom != nil){ \
+                    memmove(prom + plen, (B), 32); \
+                    prom[plen + 32] = '\n'; \
+                    plen += 33; \
+                } \
+            } \
+        } while(0)
 
 #define MLREC(D, B) do { \
             char _p[1400], _t[1500], _o[1500], _d[1500]; \
@@ -1621,13 +1960,12 @@ function MailRecoverArtifactsRaw(string path) int64 {
                 if(_ht) remove(_t); \
                 if(_hd) remove(_d); \
                 if(_ho) remove(_o); \
-                if(_ht || _hd || _ho) recovered++; \
             } else if(_ht && _hd){ \
                 _dp = dirstat(_t); \
                 if(_dp != nil){ \
                     _dp->name = (B); \
                     if(dirwstat(_t, _dp) >= 0){ \
-                        recovered++; \
+                        MLPROMOTE(B); \
                         remove(_d); \
                         if(_ho) remove(_o); \
                     } \
@@ -1637,12 +1975,11 @@ function MailRecoverArtifactsRaw(string path) int64 {
                 _dp = dirstat(_o); \
                 if(_dp != nil){ \
                     _dp->name = (B); \
-                    if(dirwstat(_o, _dp) >= 0) recovered++; \
+                    if(dirwstat(_o, _dp) >= 0) MLPROMOTE(B); \
                     free(_dp); \
                 } \
             } else if(_hd){ \
                 remove(_d); \
-                recovered++; \
             } \
         } while(0)
 
@@ -1752,17 +2089,17 @@ function MailRecoverArtifactsRaw(string path) int64 {
                                     nm = leaf[k].name;
                                     if(leaf[k].mode & DMDIR)
                                         continue;
-                                    if(strlen(nm) < 8 || strncmp(nm + 4, ".idx", 4) != 0)
+                                    if(strlen(nm) < 6 || strncmp(nm + 2, ".idx", 4) != 0)
                                         continue;
                                     hx = 1;
-                                    for(l = 0; l < 4; l++)
+                                    for(l = 0; l < 2; l++)
                                         if(!((nm[l] >= '0' && nm[l] <= '9') ||
                                              (nm[l] >= 'a' && nm[l] <= 'f'))){
                                             hx = 0;
                                             break;
                                         }
                                     if(hx){
-                                        snprint(base, sizeof base, "%.8s", nm);
+                                        snprint(base, sizeof base, "%.6s", nm);
                                         MLREC(p2, base);
                                     }
                                 }
@@ -1791,9 +2128,15 @@ function MailRecoverArtifactsRaw(string path) int64 {
             }
             free(u);
         }
+        if(prom != nil && plen > 0){
+            o9_string_release(out);
+            out = o9_string_new(prom, plen);
+        }
+        if(prom != nil) free(prom);
+#undef MLPROMOTE
 #undef MLREC
     }
-    return recovered;
+    return out;
 }
 
 function MailFlatIdsRaw(string path) string {
@@ -1858,23 +2201,37 @@ function MailFlatIdsRaw(string path) string {
     return out;
 }
 
-function MailRecoverDirRaw(string path) int64 {
-    Task<int64> artTask = spawn MailRecoverArtifactsRaw(path);
-    int64 recovered = artTask.await();
+function MailRecoverDirPromotedRaw(string path) string {
+    Task<string> artTask = spawn MailRecoverArtifactsRaw(path);
+    string out = artTask.await();
+    dictionary<string> seen = new dictionary<string>();
+    int64 n = len(out) / 33;
+    String ol = new String(out);
+    int64 i = 0;
+    while(i < n) {
+        seen.set(ol.slice(i * 33, 32), "1");
+        i = i + 1;
+    }
     Task<string> flatTask = spawn MailFlatIdsRaw(path);
     string flats = flatTask.await();
     int64 total = len(flats) / 33;
-    int64 i = 0;
+    i = 0;
     String lines = new String(flats);
     while(i < total) {
         string mid = lines.slice(i * 33, 32);
         Task<int64> migTask = spawn MailMigrateFileRaw(path, mid);
-        if(migTask.await() == 0) {
-            recovered = recovered + 1;
+        if(migTask.await() == 0 && !seen.has(mid)) {
+            out = cat(out, cat(mid, "\n"));
+            seen.set(mid, "1");
         }
         i = i + 1;
     }
-    return recovered;
+    return out;
+}
+
+function MailRecoverDirRaw(string path) int64 {
+    Task<string> t = spawn MailRecoverDirPromotedRaw(path);
+    return len(t.await()) / 33;
 }
 
 function MailHexIdRaw(string id) bool {
@@ -2287,6 +2644,31 @@ class MailDisk {
         return t.await();
     }
 
+    method string dedupTag(string key, string source) {
+        Task<string> t = spawn MailDedupTagRaw(key, source);
+        return t.await();
+    }
+
+    method string dedupLoad(string userDir, string bucket) {
+        Task<string> t = spawn MailDedupLoadRaw(userDir, bucket);
+        return t.await();
+    }
+
+    method string dedupBuckets(string userDir) {
+        Task<string> t = spawn MailDedupBucketsRaw(userDir);
+        return t.await();
+    }
+
+    method int64 atomicWrite(string path, string data) {
+        Task<int64> t = spawn MailAtomicWriteRaw(path, data);
+        return t.await();
+    }
+
+    method bool hexLen(string value, int64 n) {
+        Task<bool> t = spawn MailHexLenRaw(value, n);
+        return t.await();
+    }
+
     method bool hexId(string id) {
         Task<bool> t = spawn MailHexIdRaw(id);
         return t.await();
@@ -2457,6 +2839,8 @@ class MailView {
     private dictionary<Vault> vaults;
     private dictionary<FileTree> trees;
     private dictionary<string> sealKeys;
+    private dictionary<string> dedupKeys;
+    private dictionary<int64> dedupRebuilt;
     private dictionary<string> outboxTo;
     private dictionary<string> outboxSubject;
     private dictionary<string> outboxBody;
@@ -2488,6 +2872,8 @@ class MailView {
         vaults = new dictionary<Vault>();
         trees = new dictionary<FileTree>();
         sealKeys = new dictionary<string>();
+        dedupKeys = new dictionary<string>();
+        dedupRebuilt = new dictionary<int64>();
         outboxTo = new dictionary<string>();
         outboxSubject = new dictionary<string>();
         outboxBody = new dictionary<string>();
@@ -3253,6 +3639,392 @@ class MailView {
         return v.open(blob);
     }
 
+    private method string dedupDir(string principal) {
+        return cat(userDir(principal), "/dedup");
+    }
+
+    private method string dedupKeyPath(string principal) {
+        return cat(userDir(principal), "/dedup.key.enc");
+    }
+
+    private method string dedupReadyPath(string principal) {
+        return cat(dedupDir(principal), "/ready");
+    }
+
+    private method string dedupBucketPath(string principal, string bucket) {
+        String bs = new String(bucket);
+        string ab = bs.slice(0, 2);
+        string cd = bs.slice(2, 2);
+        return cat(cat(cat(cat(dedupDir(principal), "/"), ab), "/"),
+            cat(cd, ".idx"));
+    }
+
+    private method bool messageExists(string principal, string mid) {
+        if(!disk.hexId(mid)) {
+            return false;
+        }
+        if(disk.exists(shardPath(principal, mid))) {
+            return true;
+        }
+        return disk.exists(flatPath(principal, mid));
+    }
+
+    private method bool dedupReadyOk(string principal) {
+        string path = dedupReadyPath(principal);
+        if(!disk.exists(path)) {
+            return false;
+        }
+        string data = disk.read(path, 16);
+        return data != nil && cmp(data, "O9DEDUP1\n") == 0;
+    }
+
+    private method bool dedupAnyCorrupt(string principal) {
+        string keys = disk.dedupBuckets(userDir(principal));
+        int64 total = len(keys) / 5;
+        String lines = new String(keys);
+        int64 i = 0;
+        while(i < total) {
+            string bucket = lines.slice(i * 5, 4);
+            string raw = disk.dedupLoad(userDir(principal), bucket);
+            if(raw != nil && cmp(raw, "CORRUPT") == 0) {
+                print("mailfs: dedup bucket ", bucket, " is corrupt\n");
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    private method bool dedupWriteBucket(string principal, string bucket,
+                                        string data) {
+        string dir = dedupDir(principal);
+        if(!disk.privateDir(dir)) {
+            return false;
+        }
+        String bs = new String(bucket);
+        string ab = bs.slice(0, 2);
+        if(!disk.privateDir(cat(dir, cat("/", ab)))) {
+            return false;
+        }
+        return disk.atomicWrite(dedupBucketPath(principal, bucket), data) == 0;
+    }
+
+    private method bool dedupWriteReady(string principal) {
+        string dir = dedupDir(principal);
+        if(!disk.privateDir(dir)) {
+            return false;
+        }
+        return disk.atomicWrite(cat(dir, "/ready"), "O9DEDUP1\n") == 0;
+    }
+
+    private method void dedupRemoveArtifacts(string path) {
+        disk.remove(path);
+        disk.remove(cat(path, ".tmp"));
+        disk.remove(cat(path, ".done"));
+        disk.remove(cat(path, ".old"));
+    }
+
+    // One bucket read, no envelope opens.  Live entries are kept; entries
+    // whose message is gone are pruned.  Returns the live mid for this tag,
+    // or "" when the tag is absent or stale.
+    private method string dedupLookup(string principal, string tag) {
+        if(tag == nil || len(tag) != 64) {
+            return "";
+        }
+        String ts = new String(tag);
+        string bucket = ts.slice(0, 4);
+        string raw = disk.dedupLoad(userDir(principal), bucket);
+        if(raw == nil || cmp(raw, "CORRUPT") == 0 || len(raw) < 9) {
+            return "";
+        }
+        String body = new String(raw);
+        int64 off = 9;
+        bool changed = false;
+        bool hit = false;
+        string hitMid = "";
+        string keep = "O9DEDUP1\n";
+        while(off + 98 <= len(raw)) {
+            string ltag = body.slice(off, 64);
+            string lmid = body.slice(off + 65, 32);
+            if(messageExists(principal, lmid)) {
+                keep = cat(keep, body.slice(off, 98));
+                if(!hit && cmp(ltag, tag) == 0) {
+                    hit = true;
+                    hitMid = lmid;
+                }
+            } else {
+                changed = true;
+            }
+            off = off + 98;
+        }
+        if(changed) {
+            dedupWriteBucket(principal, bucket, keep);
+        }
+        if(hit) {
+            return hitMid;
+        }
+        return "";
+    }
+
+    private method bool dedupAdd(string principal, string tag, string mid) {
+        if(tag == nil || len(tag) != 64 || !disk.hexId(mid)) {
+            return false;
+        }
+        String ts = new String(tag);
+        string bucket = ts.slice(0, 4);
+        string raw = disk.dedupLoad(userDir(principal), bucket);
+        string contents;
+        if(raw == nil) {
+            contents = "O9DEDUP1\n";
+        } else if(cmp(raw, "CORRUPT") == 0) {
+            print("mailfs: dedup bucket ", bucket, " corrupt; insert skipped\n");
+            return false;
+        } else {
+            contents = raw;
+        }
+        String body = new String(contents);
+        int64 off = 9;
+        while(off + 98 <= len(contents)) {
+            string ltag = body.slice(off, 64);
+            string lmid = body.slice(off + 65, 32);
+            if(cmp(ltag, tag) == 0 && cmp(lmid, mid) == 0) {
+                return true;
+            }
+            off = off + 98;
+        }
+        contents = cat(contents, cat(tag, cat(" ", cat(mid, "\n"))));
+        return dedupWriteBucket(principal, bucket, contents);
+    }
+
+    private method bool dedupRemove(string principal, string tag, string mid) {
+        if(tag == nil || len(tag) != 64) {
+            return false;
+        }
+        String ts = new String(tag);
+        string bucket = ts.slice(0, 4);
+        string raw = disk.dedupLoad(userDir(principal), bucket);
+        if(raw == nil || cmp(raw, "CORRUPT") == 0 || len(raw) < 9) {
+            return false;
+        }
+        String body = new String(raw);
+        int64 off = 9;
+        bool changed = false;
+        string keep = "O9DEDUP1\n";
+        while(off + 98 <= len(raw)) {
+            string ltag = body.slice(off, 64);
+            string lmid = body.slice(off + 65, 32);
+            if(cmp(ltag, tag) == 0 && cmp(lmid, mid) == 0) {
+                changed = true;
+            } else if(messageExists(principal, lmid)) {
+                keep = cat(keep, body.slice(off, 98));
+            } else {
+                changed = true;
+            }
+            off = off + 98;
+        }
+        if(!changed) {
+            return true;
+        }
+        return dedupWriteBucket(principal, bucket, keep);
+    }
+
+    // Unseal without rewriting an O9SEAL3 file or migrating a flat copy.
+    private method string openEnvelopeReadOnly(string session, string principal,
+                                               string mid) {
+        if(!unlocked(session) || !disk.hexId(mid)) {
+            return nil;
+        }
+        string encPath = shardPath(principal, mid);
+        if(!disk.exists(encPath)) {
+            string fp = flatPath(principal, mid);
+            if(!disk.exists(fp)) {
+                return nil;
+            }
+            encPath = fp;
+        }
+        string head = disk.readPrefix(encPath, 16);
+        if(head == nil || len(head) == 0) {
+            return nil;
+        }
+        Vault v = vaults.get(session);
+        String s = new String(head);
+        if(s.startsWith("O9SEAL2\n") || s.startsWith("O9SEAL3\n")) {
+            return disk.unsealFile(principal, encPath);
+        }
+        if(s.startsWith("O9VAULT2\n") || s.startsWith("O9VAULT3\n")) {
+            return vaultOpenFile(v, encPath);
+        }
+        if(s.startsWith("O9SEAL1\n")) {
+            string blob = disk.read(encPath, 2*26214400 + 65536);
+            if(blob == nil || len(blob) == 0) {
+                return nil;
+            }
+            return disk.unsealO9Seal1(principal, blob);
+        }
+        // inbox/commit writes a bare Vault ciphertext, not an O9VAULT file.
+        string blob = disk.read(encPath, 2*26214400 + 65536);
+        if(blob == nil || len(blob) == 0) {
+            return nil;
+        }
+        return v.open(blob);
+    }
+
+    // Full read-only rebuild: clear buckets and ready, walk every message,
+    // unseal without rewriting, tag each non-empty source, then publish ready.
+    private method int64 dedupRebuild(string id, string principal, string key) {
+        string dir = dedupDir(principal);
+        disk.privateDir(dir);
+        dedupRemoveArtifacts(cat(dir, "/ready"));
+        string keys = disk.dedupBuckets(userDir(principal));
+        int64 nkeys = len(keys) / 5;
+        String kl = new String(keys);
+        int64 ki = 0;
+        while(ki < nkeys) {
+            string bucket = kl.slice(ki * 5, 4);
+            dedupRemoveArtifacts(dedupBucketPath(principal, bucket));
+            ki = ki + 1;
+        }
+        string ids = disk.ids(userDir(principal));
+        int64 total = len(ids) / 33;
+        int64 i = 0;
+        int64 opens = 0;
+        int64 unseals = 0;
+        int64 tagged = 0;
+        int64 indexed = 0;
+        int64 skipped = 0;
+        String lines = new String(ids);
+        while(i < total) {
+            string mid = lines.slice(i * 33, 32);
+            opens = opens + 1;
+            string opened = openEnvelopeReadOnly(id, principal, mid);
+            if(opened == nil) {
+                skipped = skipped + 1;
+            } else {
+                unseals = unseals + 1;
+                string source = disk.origin(opened);
+                if(source == nil || len(source) == 0) {
+                    skipped = skipped + 1;
+                } else {
+                    string tag = disk.dedupTag(key, source);
+                    if(tag == nil) {
+                        skipped = skipped + 1;
+                    } else {
+                        tagged = tagged + 1;
+                        if(dedupAdd(principal, tag, mid)) {
+                            indexed = indexed + 1;
+                        } else {
+                            skipped = skipped + 1;
+                        }
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        bool ready = dedupWriteReady(principal);
+        string rs = "0";
+        if(ready) {
+            rs = "1";
+        }
+        print("mailfs: dedup rebuild messages=", intstr(total),
+            " tagged=", intstr(tagged), " indexed=", intstr(indexed),
+            " skipped=", intstr(skipped), " opens=", intstr(opens),
+            " unseals=", intstr(unseals), " ready=", rs, "\n");
+        if(!ready) {
+            return -1;
+        }
+        return indexed;
+    }
+
+    // Recovery promoted a few files while ready stayed intact: unseal only
+    // those messages and add their tags to the existing buckets.
+    private method int64 dedupIndexPromoted(string id, string principal,
+                                            string key, string promoted) {
+        int64 total = len(promoted) / 33;
+        if(total <= 0) {
+            return 0;
+        }
+        int64 i = 0;
+        int64 opens = 0;
+        int64 unseals = 0;
+        int64 indexed = 0;
+        int64 skipped = 0;
+        String lines = new String(promoted);
+        while(i < total) {
+            string mid = lines.slice(i * 33, 32);
+            opens = opens + 1;
+            string opened = openEnvelopeReadOnly(id, principal, mid);
+            if(opened == nil) {
+                skipped = skipped + 1;
+            } else {
+                unseals = unseals + 1;
+                string source = disk.origin(opened);
+                if(source == nil || len(source) == 0) {
+                    skipped = skipped + 1;
+                } else {
+                    string tag = disk.dedupTag(key, source);
+                    if(tag == nil) {
+                        skipped = skipped + 1;
+                    } else if(dedupAdd(principal, tag, mid)) {
+                        indexed = indexed + 1;
+                    } else {
+                        skipped = skipped + 1;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        print("mailfs: dedup promoted messages=", intstr(total),
+            " indexed=", intstr(indexed), " skipped=", intstr(skipped),
+            " opens=", intstr(opens), " unseals=", intstr(unseals), "\n");
+        return indexed;
+    }
+
+    // Load or create the sealed HMAC key, then rebuild, incrementally index
+    // recovered files, or do nothing when ready and all buckets are intact.
+    private method string dedupSetup(string id, string principal,
+                                     string promoted) {
+        if(!vaults.has(id)) {
+            return nil;
+        }
+        Vault v = vaults.get(id);
+        string keyPath = dedupKeyPath(principal);
+        string key = nil;
+        bool created = false;
+        if(disk.exists(keyPath)) {
+            key = vaultOpenFile(v, keyPath);
+            if(key == nil || !disk.hexLen(key, 64)) {
+                print("mailfs: dedup key unreadable; regenerating\n");
+                key = nil;
+            }
+        }
+        if(key == nil) {
+            key = keygen();
+            if(key == nil || !disk.hexLen(key, 64)) {
+                return nil;
+            }
+            if(!vaultSealFile(v, keyPath, key)) {
+                return nil;
+            }
+            created = true;
+        }
+        bool ready = dedupReadyOk(principal);
+        bool corrupt = false;
+        if(!created && ready) {
+            corrupt = dedupAnyCorrupt(principal);
+        }
+        dedupRebuilt.set(id, 0);
+        if(created || !ready || corrupt) {
+            int64 n = dedupRebuild(id, principal, key);
+            if(n < 0) {
+                return nil;
+            }
+            dedupRebuilt.set(id, 1);
+        } else {
+            dedupIndexPromoted(id, principal, key, promoted);
+        }
+        return key;
+    }
+
     private method string folderOf(string session, string principal, string mid) {
         if(!unlocked(session) || !disk.hexId(mid)) {
             return "";
@@ -3316,6 +4088,8 @@ class MailView {
         draftsSubject.set(id, "");
         draftsBody.set(id, "");
         sealKeys.remove(id);
+        dedupKeys.remove(id);
+        dedupRebuilt.set(id, 0);
         lastSeen.set(id, 0);
         refreshSelected(id);
     }
@@ -3423,13 +4197,21 @@ class MailView {
             String input = new String(text);
             string password = input.trim();
             if(openMailbox(id, principal, password)) {
-                Task<int64> rec = spawn MailRecoverDirRaw(userDir(principal));
-                int64 fixed = rec.await();
+                Task<string> rec = spawn MailRecoverDirPromotedRaw(userDir(principal));
+                string promoted = rec.await();
+                int64 fixed = len(promoted) / 33;
                 if(fixed > 0) {
-                    print("mailfs: recovered ", fixed, " interrupted write artifact(s)\n");
+                    print("mailfs: recovered ", fixed, " promoted message(s)\n");
                 }
+                string dedupKey = dedupSetup(id, principal, promoted);
+                if(dedupKey == nil) {
+                    print("mailfs: dedup initialisation failed\n");
+                    lockSession(id);
+                    return -1;
+                }
+                dedupKeys.set(id, dedupKey);
                 Task<int64> qr = spawn MailQuotaReadRaw(userDir(principal));
-                if(fixed > 0 || qr.await() < 0) {
+                if(dedupRebuilt.get(id) != 0 || fixed > 0 || qr.await() < 0) {
                     Task<int64> qrec = spawn MailQuotaReconcileRaw(userDir(principal));
                     qrec.await();
                 }
@@ -3490,25 +4272,24 @@ class MailView {
         if(cmp(path, "inbox/commit") == 0) {
             string draft = staged.get(id);
             if(len(draft) == 0 || len(draft) > 104857600) { return -1; }
-            string existing = disk.ids(userDir(principal));
             string source = stagedSource.get(id);
             Vault v = vaults.get(id);
+            string dtag = nil;
             if(len(source) > 0) {
-                String lines = new String(existing);
-                int64 total = len(existing) / 33;
-                int64 i = 0;
-                while(i < total) {
-                    string candidate = lines.slice(i * 33, 32);
-                    string opened = openEnvelope(id, principal, candidate);
-                    if(opened == nil) { return -1; }
-                    if(disk.sourceMatch(opened, source)) {
-                        selected.set(id, candidate);
+                string dk = dedupKeys.get(id);
+                if(len(dk) == 64) {
+                    dtag = disk.dedupTag(dk, source);
+                }
+                if(dtag != nil) {
+                    string dup = dedupLookup(principal, dtag);
+                    if(len(dup) > 0) {
+                        print("dedup hit mid=", dup, " opens=0 unseals=0\n");
+                        selected.set(id, dup);
                         staged.set(id, "");
                         stagedSource.set(id, "");
-                        lastImport.set(id, cat("duplicate ", candidate));
+                        lastImport.set(id, cat("duplicate ", dup));
                         return len(text);
                     }
-                    i = i + 1;
                 }
             }
             string mid = salt();
@@ -3528,6 +4309,9 @@ class MailView {
                 return -1;
             }
             quotaAdjust(principal, len(blob));
+            if(dtag != nil && !dedupAdd(principal, dtag, mid)) {
+                print("mailfs: dedup insert failed for ", mid, "\n");
+            }
             selected.set(id, mid);
             staged.set(id, "");
             stagedSource.set(id, "");
@@ -3565,13 +4349,35 @@ class MailView {
         if(cmp(path, "inbox/delete") == 0) {
             string mid = selected.get(id);
             if(!disk.hexId(mid)) { return -1; }
-            if(cmp(folderOf(id, principal, mid), "Trash") != 0) { return -1; }
+            string opened = openEnvelope(id, principal, mid);
+            if(opened == nil) { return -1; }
+            string folder = disk.folder(opened);
+            if(folder == nil || len(folder) == 0) {
+                string origin = disk.origin(opened);
+                String os = new String(origin);
+                if(os.startsWith("smtp:sent:")) {
+                    folder = "Sent";
+                } else {
+                    folder = "Inbox";
+                }
+            }
+            if(cmp(folder, "Trash") != 0) { return -1; }
+            string source = disk.origin(opened);
             string encPath = resolveMsgPath(principal, mid);
             int64 oldSize = disk.fileSize(encPath);
             if(oldSize < 0) { oldSize = 0; }
             quotaEnsure(principal);
             if(disk.remove(encPath) != 0) { return -1; }
             quotaAdjust(principal, -oldSize);
+            if(source != nil && len(source) > 0) {
+                string dk = dedupKeys.get(id);
+                if(len(dk) == 64) {
+                    string tag = disk.dedupTag(dk, source);
+                    if(tag != nil) {
+                        dedupRemove(principal, tag, mid);
+                    }
+                }
+            }
             string ck = cat(id, cat(":", mid));
             if(sealKeys.has(ck)) {
                 sealKeys.remove(ck);

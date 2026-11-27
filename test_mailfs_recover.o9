@@ -64,6 +64,36 @@ function flatContent(string rpath, string bname) string {
     return v;
 }
 
+function bucketState(string root) string {
+    string p = cat(root, "/dedup/a1/b2.idx");
+    string a = readfile(p);
+    string b = readfile(cat(p, ".old"));
+    string c = readfile(cat(p, ".tmp"));
+    string e = readfile(cat(p, ".done"));
+    string st = "nil";
+    if(a != nil) {
+        String as = new String(a);
+        if(len(a) == 107 && as.startsWith("O9DEDUP1\n")) {
+            st = "promoted";
+        } else {
+            st = "bad";
+        }
+    }
+    string fb = "nil";
+    if(b != nil) {
+        fb = "present";
+    }
+    string fc = "nil";
+    if(c != nil) {
+        fc = "present";
+    }
+    string fe = "nil";
+    if(e != nil) {
+        fe = "present";
+    }
+    return cat(cat(cat(cat(cat(st, "|"), fb), "|"), cat(fc, "|")), fe);
+}
+
 main {
     int64 wr = 0;
     string root = "/tmp/o9recover";
@@ -185,4 +215,18 @@ main {
     Task<string> fc8 = spawn flatContent(d8, b8);
     Task<string> sc8 = spawn shardContent(d8, b8);
     print("s8=", fc8.await(), "|", sc8.await(), "\n");
+
+    // 9: dedup bucket .tmp/.done -> promote to b2.idx
+    string d9 = cat(root, "/s9");
+    File f9 = new File(cat(d9, "/dedup/a1"));
+    f9.mkdirAll();
+    string p9 = cat(d9, "/dedup/a1/b2.idx");
+    string tag9 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    string body9 = cat(cat("O9DEDUP1\n", cat(tag9, " ")), cat(b1, "\n"));
+    wr = writefile(cat(p9, ".tmp"), body9);
+    wr = writefile(cat(p9, ".done"), "");
+    Task<int64> r9 = spawn MailRecoverDirRaw(d9);
+    r9.await();
+    Task<string> q9 = spawn bucketState(d9);
+    print("s9=", q9.await(), "\n");
 }

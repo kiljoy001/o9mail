@@ -194,10 +194,13 @@ def main():
                     "cat /tmp/mailmnt/0/view/inbox/message",
                     "/tmp/upas-sync sync /tmp/mailmnt/0/view /tmp/fakeupas mail.example.test fixture",
                     "cat /tmp/mailmnt/0/view/inbox/last",
+                    "awk '{print $2}' /tmp/mailmnt/0/view/inbox/last >/tmp/fixture-mid",
+                    "cat /tmp/fixture-mid",
                     "cat /tmp/mailmnt/0/view/inbox/origin",
                     "cat /tmp/mailmnt/0/view/inbox/index.tab",
                     "cat /tmp/mailmnt/0/view/inbox/message",
                     "echo MSGCOUNT `{ls /tmp/o9mail-private/alice/[0-9a-f][0-9a-f]/[0-9a-f][0-9a-f]/*.enc | wc -l}",
+                    "cat /tmp/mailfs.log",
                     "ip/ipconfig ether /net/ether0 10.0.2.15 255.255.255.0 10.0.2.2",
                     "mkdir /tmp/o9mail-trust",
                     "cp /n/9fat/o9mail/mail-trust /tmp/o9mail-trust/mail",
@@ -240,6 +243,23 @@ def main():
                     "echo 'time=150000 action=accept' >/tmp/rotroot/audit/150000.2",
                     "O9MAIL_ROOT=/tmp/rotroot /tmp/o9admin o9admin",
                     "/tmp/o9mail-bin o9mail viewlive /tmp/mailmnt/0/view",
+                    "rm /tmp/o9mail-private/alice/dedup/ready",
+                    "echo lock >/tmp/mailmnt/0/view/lock",
+                    "echo correct-passphrase-123 >/tmp/mailmnt/0/view/unlock",
+                    "cat /tmp/mailfs.log",
+                    "echo imaps >/tmp/mailmnt/0/view/account/protocol",
+                    "echo mail.example.test >/tmp/mailmnt/0/view/account/host",
+                    "echo alice@example.test >/tmp/mailmnt/0/view/account/user",
+                    "echo INBOX >/tmp/mailmnt/0/view/account/folder",
+                    "echo save >/tmp/mailmnt/0/view/account/save",
+                    "/tmp/upas-sync sync /tmp/mailmnt/0/view /tmp/fakeupas mail.example.test fixture",
+                    "echo POSTREBUILD `{cat /tmp/mailmnt/0/view/inbox/last}",
+                    "did=`{cat /tmp/fixture-mid}",
+                    "echo $did >/tmp/mailmnt/0/view/inbox/select",
+                    "echo Trash >/tmp/mailmnt/0/view/inbox/move",
+                    "echo delete >/tmp/mailmnt/0/view/inbox/delete",
+                    "/tmp/upas-sync sync /tmp/mailmnt/0/view /tmp/fakeupas mail.example.test fixture",
+                    "echo POSTDEL `{cat /tmp/mailmnt/0/view/inbox/last}",
                 ):
                     guest(command, 300 if "mk libo9" in command else
                           60 if "upas-sync sync" in command and "/mail/fs" in command else 180)
@@ -279,7 +299,8 @@ def main():
                     if line not in transcript:
                         raise AssertionError(f"recovery check failed: {line}")
                 for line in ("s6=SIXTMP|nil|nil|nil", "s7=SEVEN|nil",
-                             "s8=FLATDIFF|SHARDDIFF"):
+                             "s8=FLATDIFF|SHARDDIFF",
+                             "s9=promoted|nil|nil|nil"):
                     if not re.search(r"(?m)^" + re.escape(line) + r"\r?$", transcript):
                         raise AssertionError(f"shard recovery check failed: {line}")
                 if "rotated 1 event(s)" not in transcript:
@@ -327,6 +348,16 @@ def main():
                     raise AssertionError("encrypted account did not round trip")
                 if "stored " not in transcript or "duplicate " not in transcript:
                     raise AssertionError("UPAS import did not deduplicate")
+                if not re.search(r"dedup hit mid=[0-9a-f]{32} opens=0 unseals=0", transcript):
+                    raise AssertionError("dedup hit did not report zero opens/unseals")
+                if not re.search(
+                    r"dedup rebuild messages=4 tagged=3 indexed=3 skipped=1 "
+                    r"opens=4 unseals=4 ready=1", transcript):
+                    raise AssertionError("dedup rebuild counts are wrong")
+                if not re.search(r"(?m)^POSTREBUILD duplicate [0-9a-f]{32}\r?$", transcript):
+                    raise AssertionError("rebuilt dedup index did not detect the duplicate")
+                if not re.search(r"(?m)^POSTDEL stored [0-9a-f]{32}\r?$", transcript):
+                    raise AssertionError("delete did not clear the dedup entry")
                 if "upas-sync: invalid account or unexpected host" not in transcript:
                     raise AssertionError("UPAS import accepted an unexpected host")
                 filecount = re.search(r"(?m)^MSGCOUNT (\d+)\r?$", transcript)
@@ -359,7 +390,7 @@ def main():
                     if line.startswith("term% "):
                         continue
                     if (line.startswith("s6=") or line.startswith("s7=") or
-                            line.startswith("s8=") or
+                            line.startswith("s8=") or line.startswith("s9=") or
                             "rotated " in line or "ROTATED-OLD" in line or
                             "KEPT-NEW" in line or "KEPT-UNDATED" in line or
                             "REMOVED-LIVE" in line or "rotate-count" in line or
