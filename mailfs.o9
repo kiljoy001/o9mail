@@ -554,6 +554,197 @@ function MailListHasRaw(string list, string id) bool {
     return found;
 }
 
+// Serialize 32-hex records from a 33-byte list as an o9mail_index_v1 page.
+// One call builds the whole page, avoiding a String/task per row.
+// One-shot read snapshots for generated listing files.  A single C entry
+// point owns the fixed slot table so put/read/drop share state.
+function MailSnapRaw(string key, string data, int64 offset, int64 count, int64 mode) string {
+    string out;
+    c {
+        typedef struct Snap Snap;
+        struct Snap {
+            char *key;
+            char *data;
+            vlong len;
+        };
+        static Snap snaps[16];
+        static QLock snapLock;
+        char *k = o9_string_cstr(key);
+        char *p = o9_string_data(data);
+        vlong n = o9_string_len(data);
+        vlong start, end;
+        int i, slot, countout;
+
+        out = o9_string_from_c("");
+        if(k == nil){
+            if(k != nil) free(k);
+        } else if(mode == 2){
+            countout = 0;
+            qlock(&snapLock);
+            for(i = 0; i < 16; i++){
+                if(snaps[i].key != nil && strncmp(snaps[i].key, k, strlen(k)) == 0){
+                    free(snaps[i].key);
+                    free(snaps[i].data);
+                    snaps[i].key = nil;
+                    snaps[i].data = nil;
+                    snaps[i].len = 0;
+                    countout++;
+                }
+            }
+            qunlock(&snapLock);
+            free(k);
+            {
+                char b[32];
+                snprint(b, sizeof b, "%d", countout);
+                o9_string_release(out);
+                out = o9_string_from_c(b);
+            }
+        } else if(mode == 0){
+            qlock(&snapLock);
+            slot = -1;
+            for(i = 0; i < 16; i++){
+                if(snaps[i].key != nil && strcmp(snaps[i].key, k) == 0){
+                    slot = i;
+                    break;
+                }
+                if(slot < 0 && snaps[i].key == nil)
+                    slot = i;
+            }
+            if(slot < 0)
+                slot = 0;
+            free(snaps[slot].key);
+            free(snaps[slot].data);
+            snaps[slot].key = strdup(k);
+            snaps[slot].data = malloc(n == 0 ? 1 : n);
+            if(snaps[slot].key == nil || snaps[slot].data == nil){
+                free(snaps[slot].key);
+                free(snaps[slot].data);
+                snaps[slot].key = nil;
+                snaps[slot].data = nil;
+                snaps[slot].len = 0;
+            } else {
+                if(n > 0)
+                    memmove(snaps[slot].data, p, n);
+                snaps[slot].len = n;
+            }
+            qunlock(&snapLock);
+            start = offset < 0 ? 0 : offset;
+            end = start + count;
+            if(start > n)
+                start = n;
+            if(end > n)
+                end = n;
+            if(end > start){
+                o9_string_release(out);
+                out = o9_string_new(p + start, end - start);
+            }
+            if(offset + count >= n){
+                qlock(&snapLock);
+                for(i = 0; i < 16; i++)
+                    if(snaps[i].key != nil && strcmp(snaps[i].key, k) == 0){
+                        free(snaps[i].key);
+                        free(snaps[i].data);
+                        snaps[i].key = nil;
+                        snaps[i].data = nil;
+                        snaps[i].len = 0;
+                        break;
+                    }
+                qunlock(&snapLock);
+            }
+            free(k);
+        } else {
+            qlock(&snapLock);
+            slot = -1;
+            for(i = 0; i < 16; i++)
+                if(snaps[i].key != nil && strcmp(snaps[i].key, k) == 0){
+                    slot = i;
+                    break;
+                }
+            if(slot >= 0){
+                n = snaps[slot].len;
+                start = offset < 0 ? 0 : offset;
+                end = start + count;
+                if(start >= n || start > n){
+                    free(snaps[slot].key);
+                    free(snaps[slot].data);
+                    snaps[slot].key = nil;
+                    snaps[slot].data = nil;
+                    snaps[slot].len = 0;
+                } else {
+                    if(end > n)
+                        end = n;
+                    if(end > start){
+                        o9_string_release(out);
+                        out = o9_string_new(snaps[slot].data + start, end - start);
+                    }
+                    if(offset + count >= n){
+                        free(snaps[slot].key);
+                        free(snaps[slot].data);
+                        snaps[slot].key = nil;
+                        snaps[slot].data = nil;
+                        snaps[slot].len = 0;
+                    }
+                }
+            }
+            qunlock(&snapLock);
+            free(k);
+        }
+    }
+    return out;
+}
+
+function MailSnapPutAndReadRaw(string key, string data, int64 offset, int64 count) string {
+    Task<string> t = spawn MailSnapRaw(key, data, offset, count, 0);
+    return t.take();
+}
+
+function MailSnapReadRaw(string key, int64 offset, int64 count) string {
+    Task<string> t = spawn MailSnapRaw(key, "", offset, count, 1);
+    return t.take();
+}
+
+function MailSnapDropPrefixRaw(string prefix) int64 {
+    Task<string> t = spawn MailSnapRaw(prefix, "", 0, 0, 2);
+    t.take();
+    return 0;
+}
+
+function MailIndexRowsRaw(string ids, int64 rows) string {
+    string out;
+    c {
+        char *p = o9_string_data(ids);
+        vlong n = o9_string_len(ids);
+        vlong total = n / 33;
+        vlong i, len;
+        char *buf;
+        vlong cap;
+        char *prefix = "schema=o9mail_index_v1\n\tcol=id\n\tcol=kind\n\n";
+        char *suffix = "\n\tkind=message\n\n";
+
+        if(rows >= 0 && rows < total)
+            total = rows;
+        cap = 128 + total * 64;
+        buf = malloc(cap);
+        if(buf == nil){
+            out = o9_string_from_c("");
+        } else {
+            len = strlen(prefix);
+            memmove(buf, prefix, len);
+            for(i = 0; i < total; i++){
+                memmove(buf + len, "id=", 3);
+                len += 3;
+                memmove(buf + len, p + i * 33, 32);
+                len += 32;
+                memmove(buf + len, suffix, strlen(suffix));
+                len += strlen(suffix);
+            }
+            out = o9_string_new(buf, len);
+            free(buf);
+        }
+    }
+    return out;
+}
+
 function MailFileSkipRaw(int64 fd, int64 n) int64 {
     int64 ok;
     c {
@@ -3456,20 +3647,12 @@ class MailView {
     }
 
     private method string index(string session, string principal) {
-        tabula t = new tabula("o9mail_index_v1", "kind");
+        string ids = "";
         if(unlocked(session)) {
-            string ids = disk.ids(userDir(principal));
-            int64 total = len(ids) / 33;
-            int64 i = 0;
-            while(i < total) {
-                string id = spawn MailSliceRaw(ids, i * 33, 32).take();
-                t.write(id, "kind", "message");
-                i = i + 1;
-            }
+            ids = disk.ids(userDir(principal));
         }
-        string result = t.serialize();
-        t.close();
-        return result;
+        Task<string> t = spawn MailIndexRowsRaw(ids, -1);
+        return t.take();
     }
 
     private method string pageIdsFor(string principal, string after,
@@ -3550,15 +3733,8 @@ class MailView {
         if(rows > limit) {
             rows = limit;
         }
-        tabula t = new tabula("o9mail_index_v1", "kind");
-        int64 i = 0;
-        while(i < rows) {
-            t.write(spawn MailSliceRaw(ids, i * 33, 32).take(), "kind", "message");
-            i = i + 1;
-        }
-        string result = t.serialize();
-        t.close();
-        return result;
+        Task<string> t = spawn MailIndexRowsRaw(ids, rows);
+        return t.take();
     }
 
     private method string pageNext(string id, string principal) {
@@ -4074,6 +4250,31 @@ class MailView {
     }
 
     internal method string readTextAt(string id, string path, int64 offset, int64 count) {
+        if(cmp(path, "inbox/index.tab") == 0 ||
+           cmp(path, "inbox/page.tab") == 0) {
+            if(!owners.has(id) || !unlocked(id) || offset < 0 || count <= 0) {
+                return "";
+            }
+            if(idleExpired(id)) {
+                lockSession(id);
+                return "";
+            }
+            touch(id);
+            string principal = owners.get(id);
+            string key = cat(id, cat(":", path));
+            if(offset == 0) {
+                string body;
+                if(cmp(path, "inbox/index.tab") == 0) {
+                    body = index(id, principal);
+                } else {
+                    body = pageTab(id, principal);
+                }
+                Task<string> t = spawn MailSnapPutAndReadRaw(key, body, 0, count);
+                return t.take();
+            }
+            Task<string> t = spawn MailSnapReadRaw(key, offset, count);
+            return t.take();
+        }
         if(cmp(path, "inbox/message") != 0) {
             return nil;
         }
@@ -4583,6 +4784,8 @@ class MailView {
         sealKeys.remove(id);
         dedupKeys.remove(id);
         dedupRebuilt.set(id, 0);
+        Task<int64> snapDrop = spawn MailSnapDropPrefixRaw(cat(id, ":"));
+        snapDrop.take();
         lastSeen.set(id, 0);
         refreshSelected(id);
     }

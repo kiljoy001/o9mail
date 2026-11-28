@@ -84,11 +84,15 @@ def main():
                 serial += 1
                 data = (command + "; echo " + marker + "\n").encode()
                 # The emulated 16550 drops characters when a long line is
-                # written at once.  Feed it in small, paced chunks.
-                for off in range(0, len(data), 16):
-                    proc.stdin.write(data[off:off + 16])
-                    proc.stdin.flush()
-                    time.sleep(0.005)
+                # written at once, and the console line editor needs a pause
+                # after a newline before accepting the next line.
+                for line in data.splitlines(keepends=True):
+                    for off in range(0, len(line), 8):
+                        proc.stdin.write(line[off:off + 8])
+                        proc.stdin.flush()
+                        time.sleep(0.005)
+                    if line.endswith(b"\n"):
+                        time.sleep(0.05)
                 if console.expect([marker + "\r\nterm% ", marker + "\nterm% "],
                                   timeout) is None:
                     raise RuntimeError(f"guest command timed out: {command}")
@@ -298,13 +302,19 @@ def main():
                     "cat /tmp/mailmnt/0/view/inbox/index.tab >/tmp/cap-index-dedup300.tab",
                     "echo cap-count-dedup300 `{grep -c '^id=' /tmp/cap-index-dedup300.tab}",
                     "pid=`{cat /tmp/capfs2.pid}; ps | grep '[m]ailfs'",
-                    "rm -f /tmp/cap-read2",
-                    "pid=`{cat /tmp/capfs2.pid}; echo cap-mem 0 `{awk '{print $10}' /proc/$pid/status} >[1=2]",
-                    "pid=`{cat /tmp/capfs2.pid}; n=0; for(id in `{awk '/^id=/{sub(/^id=/,\"\");print}' /tmp/cap-index-restart.tab}) { "
-                    "echo $id >/tmp/mailmnt/0/view/inbox/select; "
-                    "cat /tmp/mailmnt/0/view/inbox/message >>/tmp/cap-read2; "
-                    "n=`{awk 'BEGIN{print '$n'+1}'}; "
-                    "if(~ `{awk 'BEGIN{print '$n'%25}'} 0) echo cap-mem $n `{awk '{print $10}' /proc/$pid/status} >[1=2] }",
+                    ("cat >/tmp/cap-loop.rc <<'EOF'\n"
+                     "pid=`{cat /tmp/capfs2.pid}\n"
+                     "rm -f /tmp/cap-read2\n"
+                     "echo cap-mem 0 `{awk '{print $10}' /proc/$pid/status} >[1=2]\n"
+                     "n=0\n"
+                     "for(id in `{awk '/^id=/{sub(/^id=/,\"\");print}' /tmp/cap-index-restart.tab}) {\n"
+                     "echo $id >/tmp/mailmnt/0/view/inbox/select\n"
+                     "cat /tmp/mailmnt/0/view/inbox/message >>/tmp/cap-read2\n"
+                     "n=`{awk 'BEGIN{print '$n'+1}'}\n"
+                     "if(~ `{awk 'BEGIN{print '$n'%25}'} 0) echo cap-mem $n `{awk '{print $10}' /proc/$pid/status} >[1=2]\n"
+                     "}\n"
+                     "EOF\n"
+                     "rc /tmp/cap-loop.rc"),
                     "grep '^Subject: cap-msg-' /tmp/cap-read2 | "
                     "awk '{ c=sprintf(\"%c\",13); if(substr($0,length($0),1)==c) "
                     "print substr($0,1,length($0)-1); else print }' | sort >/tmp/cap-got2",
