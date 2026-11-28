@@ -745,59 +745,6 @@ function MailIndexRowsRaw(string ids, int64 rows) string {
     return out;
 }
 
-// Page rows with read state, formatted in one call.  A per-row task for the
-// flag check would create one actor per message and exhaust memory on a large
-// page walk.
-function MailPageRowsRaw(string ids, int64 rows, string userDir) string {
-    string out;
-    c {
-        char *p = o9_string_data(ids);
-        vlong n = o9_string_len(ids);
-        vlong total = n / 33;
-        vlong i, len, cap;
-        char *buf, *u;
-        char mid[33], fp[1500];
-        char *prefix = "schema=o9mail_page_v2\n\tcol=id\n\tcol=kind\n\tcol=flags\n\n";
-        int rd;
-
-        if(rows >= 0 && rows < total)
-            total = rows;
-        cap = 160 + total * 72;
-        buf = malloc(cap);
-        u = o9_string_cstr(userDir);
-        if(buf == nil || u == nil){
-            out = o9_string_from_c("");
-        } else {
-            len = strlen(prefix);
-            memmove(buf, prefix, len);
-            for(i = 0; i < total; i++){
-                memmove(mid, p + i * 33, 32);
-                mid[32] = 0;
-                snprint(fp, sizeof fp, "%s/flags/%c%c/%c%c/%s.flag",
-                    u, mid[0], mid[1], mid[2], mid[3], mid);
-                rd = access(fp, 0) == 0;
-                memmove(buf + len, "id=", 3);
-                len += 3;
-                memmove(buf + len, mid, 32);
-                len += 32;
-                memmove(buf + len, "\n\tkind=message\n\tflags=", 22);
-                len += 22;
-                if(rd){
-                    memmove(buf + len, "read\n\n", 6);
-                    len += 6;
-                } else {
-                    memmove(buf + len, "unread\n\n", 8);
-                    len += 8;
-                }
-            }
-            out = o9_string_new(buf, len);
-        }
-        if(buf != nil) free(buf);
-        if(u != nil) free(u);
-    }
-    return out;
-}
-
 function MailFileSkipRaw(int64 fd, int64 n) int64 {
     int64 ok;
     c {
@@ -3314,6 +3261,367 @@ function MailFlagRemoveRaw(string userDir, string mid) int64 {
     return ok;
 }
 
+// First matching RFC 5322 header field, unfolded and flattened so it can go
+// into a tab-separated metadata row.
+function MailHeaderGetRaw(string raw, string name) string {
+    string out;
+    c {
+        char *p, *q, *le, *he, *nm, *buf, *v;
+        vlong n, len, i, j, ll, cap;
+        int nameLen, match, found, ch;
+
+        out = o9_string_from_c("");
+        nm = o9_string_cstr(name);
+        nameLen = nm != nil ? strlen(nm) : 0;
+        p = o9_string_data(raw);
+        n = o9_string_len(raw);
+        if(p != nil && n > 0 && nameLen > 0){
+            he = p + n;
+            for(q = p; q < p + n; q++){
+                if(q + 1 < p + n && q[0] == '\n' && q[1] == '\n'){
+                    he = q;
+                    break;
+                }
+                if(q + 3 < p + n && q[0] == '\r' && q[1] == '\n' &&
+                   q[2] == '\r' && q[3] == '\n'){
+                    he = q;
+                    break;
+                }
+            }
+            cap = 256;
+            buf = malloc(cap);
+            if(buf != nil){
+                len = 0;
+                match = 0;
+                found = 0;
+                q = p;
+                while(q < he){
+                    le = q;
+                    while(le < he && *le != '\n')
+                        le++;
+                    ll = le - q;
+                    if(ll > 0 && q[ll-1] == '\r')
+                        ll--;
+                    if(ll > 0 && (q[0] == ' ' || q[0] == '\t')){
+                        if(match && found){
+                            if(len + 1 < cap)
+                                buf[len++] = ' ';
+                            for(i = 0; i < ll && len + 1 < cap; i++){
+                                ch = (uchar)q[i];
+                                if(ch == '\t' || ch == '\r')
+                                    ch = ' ';
+                                buf[len++] = ch;
+                            }
+                        }
+                    } else {
+                        match = 0;
+                        if(found)
+                            break;
+                        if(ll > nameLen && q[nameLen] == ':' &&
+                           cistrncmp(q, nm, nameLen) == 0){
+                            match = 1;
+                            found = 1;
+                            v = q + nameLen + 1;
+                            j = ll - nameLen - 1;
+                            while(j > 0 && (*v == ' ' || *v == '\t')){
+                                v++;
+                                j--;
+                            }
+                            for(i = 0; i < j && len + 1 < cap; i++){
+                                ch = (uchar)v[i];
+                                if(ch == '\t' || ch == '\r')
+                                    ch = ' ';
+                                buf[len++] = ch;
+                            }
+                        }
+                    }
+                    q = le;
+                    if(q < he && *q == '\n')
+                        q++;
+                }
+                while(len > 0 && buf[len-1] == ' ')
+                    len--;
+                if(len > 0){
+                    buf[len] = 0;
+                    o9_string_release(out);
+                    out = o9_string_from_c(buf);
+                }
+                free(buf);
+            }
+        }
+        if(nm != nil)
+            free(nm);
+    }
+    return out;
+}
+
+function MailMetaPathRaw(string userDir, string mid) string {
+    string out;
+    c {
+        char *u = o9_string_cstr(userDir);
+        char *m = o9_string_cstr(mid);
+        char p[1500];
+
+        if(u != nil && m != nil && strlen(m) == 32){
+            snprint(p, sizeof p, "%s/%c%c/%c%c/%s.meta",
+                u, m[0], m[1], m[2], m[3], m);
+            out = o9_string_from_c(p);
+        } else {
+            out = o9_string_from_c("");
+        }
+        if(u != nil) free(u);
+        if(m != nil) free(m);
+    }
+    return out;
+}
+
+// Seal a tab-separated metadata line with XChaCha20-Poly1305.  The key is the
+// user's dedup key run through HMAC for domain separation; the nonce is fresh
+// per write.  The result is O9META1, nonce, MAC, ciphertext.
+function MailMetaSealRaw(string keyHex, string plain) string {
+    string out;
+    c {
+        extern void crypto_aead_lock(uchar*, uchar*, const uchar*,
+            const uchar*, const uchar*, ulong, const uchar*, ulong);
+        uchar key[32], dk[32], nonce[24], mac[16];
+        char *k, *pl, *buf;
+        vlong n, cap, i;
+        int ok, hi, lo;
+
+        out = nil;
+        k = o9_string_cstr(keyHex);
+        ok = 0;
+        if(k != nil && strlen(k) == 64){
+            ok = 1;
+            for(i = 0; i < 32; i++){
+                hi = k[2*i];
+                lo = k[2*i+1];
+                if(hi >= '0' && hi <= '9') hi -= '0';
+                else if(hi >= 'a' && hi <= 'f') hi = hi - 'a' + 10;
+                else { ok = 0; break; }
+                if(lo >= '0' && lo <= '9') lo -= '0';
+                else if(lo >= 'a' && lo <= 'f') lo = lo - 'a' + 10;
+                else { ok = 0; break; }
+                key[i] = (hi << 4) | lo;
+            }
+        }
+        if(ok){
+            hmac_sha2_256(key, 32, (uchar*)"o9meta", 6, dk, nil);
+            pl = o9_string_data(plain);
+            n = o9_string_len(plain);
+            if(pl != nil && n >= 0 && n <= 65536){
+                cap = 8 + 24 + 16 + n;
+                buf = malloc(cap);
+                if(buf != nil){
+                    genrandom(nonce, sizeof nonce);
+                    memmove(buf, "O9META1\n", 8);
+                    memmove(buf + 8, nonce, 24);
+                    crypto_aead_lock((uchar*)(buf + 8 + 24 + 16), mac, dk,
+                        nonce, nil, 0, (uchar*)pl, n);
+                    memmove(buf + 8 + 24, mac, 16);
+                    out = o9_string_new(buf, cap);
+                    free(buf);
+                }
+            }
+        }
+        if(k != nil) free(k);
+    }
+    return out;
+}
+
+function MailMetaOpenRaw(string keyHex, string blob) string {
+    string out;
+    c {
+        extern int crypto_aead_unlock(uchar*, uchar*, const uchar*,
+            const uchar*, const uchar*, ulong, const uchar*, ulong);
+        uchar key[32], dk[32];
+        char *k, *p;
+        uchar *plain;
+        vlong n, clen, i;
+        int ok, hi, lo;
+
+        out = o9_string_from_c("");
+        k = o9_string_cstr(keyHex);
+        ok = 0;
+        if(k != nil && strlen(k) == 64){
+            ok = 1;
+            for(i = 0; i < 32; i++){
+                hi = k[2*i];
+                lo = k[2*i+1];
+                if(hi >= '0' && hi <= '9') hi -= '0';
+                else if(hi >= 'a' && hi <= 'f') hi = hi - 'a' + 10;
+                else { ok = 0; break; }
+                if(lo >= '0' && lo <= '9') lo -= '0';
+                else if(lo >= 'a' && lo <= 'f') lo = lo - 'a' + 10;
+                else { ok = 0; break; }
+                key[i] = (hi << 4) | lo;
+            }
+        }
+        if(ok){
+            p = o9_string_data(blob);
+            n = o9_string_len(blob);
+            if(p != nil && n >= 8 + 24 + 16 && memcmp(p, "O9META1\n", 8) == 0){
+                clen = n - 8 - 24 - 16;
+                plain = malloc(clen + 1);
+                if(plain != nil){
+                    hmac_sha2_256(key, 32, (uchar*)"o9meta", 6, dk, nil);
+                    if(crypto_aead_unlock(plain, (uchar*)p + 8 + 24, dk,
+                                          (uchar*)p + 8, nil, 0,
+                                          (uchar*)p + 8 + 24 + 16, clen) == 0){
+                        plain[clen] = 0;
+                        o9_string_release(out);
+                        out = o9_string_new((char*)plain, clen);
+                    }
+                    free(plain);
+                }
+            }
+        }
+        if(k != nil) free(k);
+    }
+    return out;
+}
+
+// Page rows with metadata and read state, formatted in one call.  Missing or
+// damaged metadata leaves the fields empty and sets meta=0; the client then
+// opens that row once and the read path writes a fresh sidecar.
+function MailMetaRowsRaw(string ids, int64 rows, string userDir,
+                         string keyHex) string {
+    string out;
+    c {
+        extern int crypto_aead_unlock(uchar*, uchar*, const uchar*,
+            const uchar*, const uchar*, ulong, const uchar*, ulong);
+        uchar key[32], dk[32];
+        uchar *plain, *dec = nil;
+        char *p, *u, *buf, *mp, *k;
+        vlong n, total, i, len, cap, plen, clen, q;
+        vlong zl_;
+        int haveKey, fd, nf, hi, lo, z;
+        char *f[6];
+        char mid[33], fp[1500], mpath[1500];
+        char *prefix = "schema=o9mail_page_v3\n\tcol=id\n\tcol=kind\n\tcol=from\n\tcol=to\n\tcol=subject\n\tcol=date\n\tcol=size\n\tcol=folder\n\tcol=flags\n\tcol=meta\n\n";
+
+        out = o9_string_from_c("");
+        haveKey = 0;
+        k = o9_string_cstr(keyHex);
+        if(k != nil && strlen(k) == 64){
+            haveKey = 1;
+            for(i = 0; i < 32; i++){
+                hi = k[2*i];
+                lo = k[2*i+1];
+                if(hi >= '0' && hi <= '9') hi -= '0';
+                else if(hi >= 'a' && hi <= 'f') hi = hi - 'a' + 10;
+                else { haveKey = 0; break; }
+                if(lo >= '0' && lo <= '9') lo -= '0';
+                else if(lo >= 'a' && lo <= 'f') lo = lo - 'a' + 10;
+                else { haveKey = 0; break; }
+                key[i] = (hi << 4) | lo;
+            }
+        }
+        if(haveKey)
+            hmac_sha2_256(key, 32, (uchar*)"o9meta", 6, dk, nil);
+        p = o9_string_data(ids);
+        n = o9_string_len(ids);
+        u = o9_string_cstr(userDir);
+        total = n / 33;
+        if(rows >= 0 && rows < total)
+            total = rows;
+        cap = 256 + total * 1200;
+        buf = malloc(cap);
+        if(buf != nil && u != nil){
+            len = strlen(prefix);
+            memmove(buf, prefix, len);
+            for(i = 0; i < total; i++){
+                memmove(mid, p + i * 33, 32);
+                mid[32] = 0;
+                f[0] = ""; f[1] = ""; f[2] = ""; f[3] = ""; f[4] = "0"; f[5] = "Inbox";
+                mp = "0";
+                dec = nil;
+                snprint(mpath, sizeof mpath, "%s/%c%c/%c%c/%s.meta",
+                    u, mid[0], mid[1], mid[2], mid[3], mid);
+                fd = open(mpath, OREAD);
+                if(fd >= 0){
+                    plain = malloc(65537);
+                    plen = 0;
+                    if(plain != nil){
+                        while(plen < 65536){
+                            vlong r = read(fd, plain + plen, 65536 - plen);
+                            if(r <= 0)
+                                break;
+                            plen += r;
+                        }
+                    }
+                    close(fd);
+                    if(plain != nil && haveKey && plen >= 48 &&
+                       memcmp(plain, "O9META1\n", 8) == 0){
+                        clen = plen - 48;
+                        dec = malloc(clen + 1);
+                        if(dec != nil &&
+                           crypto_aead_unlock(dec, plain + 32, dk, plain + 8,
+                                              nil, 0, plain + 48, clen) == 0){
+                            dec[clen] = 0;
+                            nf = 0;
+                            f[0] = (char*)dec;
+                            for(q = 0; q < clen && nf < 5; q++){
+                                if(dec[q] == '\t'){
+                                    dec[q] = 0;
+                                    f[++nf] = (char*)dec + q + 1;
+                                }
+                            }
+                            if(nf == 5){
+                                mp = "1";
+                                for(z = 5; z >= 0; z--){
+                                    char *s = f[z];
+                                    if(s != nil){
+                                        vlong sl = strlen(s);
+                                        if(sl > 0 && s[sl-1] == '\n')
+                                            s[sl-1] = 0;
+                                    }
+                                }
+                            } else {
+                                f[0] = ""; f[1] = ""; f[2] = ""; f[3] = "";
+                                f[4] = "0"; f[5] = "Inbox"; mp = "0";
+                            }
+                        } else {
+                            f[0] = ""; f[1] = ""; f[2] = ""; f[3] = "";
+                            f[4] = "0"; f[5] = "Inbox"; mp = "0";
+                        }
+                    }
+                    if(plain != nil)
+                        free(plain);
+                }
+                snprint(fp, sizeof fp, "%s/flags/%c%c/%c%c/%s.flag",
+                    u, mid[0], mid[1], mid[2], mid[3], mid);
+#define MROW(S) do { char *z_ = (S); zl_ = strlen(z_); \
+                    if(len + zl_ < cap){ memmove(buf + len, z_, zl_); len += zl_; } \
+                } while(0)
+                MROW("id="); MROW(mid);
+                MROW("\n\tkind=message\n\tfrom="); MROW(f[0]);
+                MROW("\n\tto="); MROW(f[1]);
+                MROW("\n\tsubject="); MROW(f[2]);
+                MROW("\n\tdate="); MROW(f[3]);
+                MROW("\n\tsize="); MROW(f[4]);
+                MROW("\n\tfolder="); MROW(f[5]);
+                MROW("\n\tflags="); MROW(access(fp, 0) == 0 ? "read" : "unread");
+                MROW("\n\tmeta="); MROW(mp);
+                MROW("\n\n");
+#undef MROW
+                if(dec != nil){
+                    free(dec);
+                    dec = nil;
+                }
+            }
+            o9_string_release(out);
+            out = o9_string_new(buf, len);
+            free(buf);
+        } else {
+            if(buf != nil) free(buf);
+        }
+        if(u != nil) free(u);
+        if(k != nil) free(k);
+    }
+    return out;
+}
+
 function MailSourceMatchRaw(string envelope, string source) bool {
     bool match;
     c {
@@ -3575,6 +3883,43 @@ class MailDisk {
     method bool flagRemove(string userDir, string mid) {
         Task<int64> t = spawn MailFlagRemoveRaw(userDir, mid);
         return t.take() >= 0;
+    }
+
+    method string headerGet(string raw, string name) {
+        Task<string> t = spawn MailHeaderGetRaw(raw, name);
+        return t.take();
+    }
+
+    method string metaPath(string userDir, string mid) {
+        Task<string> t = spawn MailMetaPathRaw(userDir, mid);
+        return t.take();
+    }
+
+    method string metaSeal(string key, string plain) {
+        Task<string> t = spawn MailMetaSealRaw(key, plain);
+        return t.take();
+    }
+
+    method string metaOpen(string key, string blob) {
+        Task<string> t = spawn MailMetaOpenRaw(key, blob);
+        return t.take();
+    }
+
+    method string metaRows(string ids, int64 rows, string userDir, string key) {
+        Task<string> t = spawn MailMetaRowsRaw(ids, rows, userDir, key);
+        return t.take();
+    }
+
+    method bool metaExists(string userDir, string mid) {
+        return exists(metaPath(userDir, mid));
+    }
+
+    method bool metaRemove(string userDir, string mid) {
+        return remove(metaPath(userDir, mid)) >= 0;
+    }
+
+    method bool metaWrite(string userDir, string mid, string blob) {
+        return write(metaPath(userDir, mid), blob);
     }
 
     method int64 parseDec(string value) {
@@ -4048,7 +4393,8 @@ class MailView {
         if(rows > limit) {
             rows = limit;
         }
-        Task<string> t = spawn MailPageRowsRaw(ids, rows, userDir(principal));
+        Task<string> t = spawn MailMetaRowsRaw(ids, rows, userDir(principal),
+            dedupKeys.get(id));
         return t.take();
     }
 
@@ -4183,6 +4529,7 @@ class MailView {
             quotaAdjust(principal, len(blob));
             selected.set(id, mid);
         }
+        writeMetaFor(principal, mid, raw, "Drafts", dedupKeys.get(id));
         draftsTo.set(id, "");
         draftsSubject.set(id, "");
         draftsBody.set(id, "");
@@ -4954,6 +5301,8 @@ class MailView {
                 skipped = skipped + 1;
             } else {
                 unseals = unseals + 1;
+                writeMetaFor(principal, mid, disk.extract(opened),
+                    folderOfOpened(opened), key);
                 string source = disk.origin(opened);
                 if(source == nil || len(source) == 0) {
                     skipped = skipped + 1;
@@ -5011,6 +5360,8 @@ class MailView {
                 skipped = skipped + 1;
             } else {
                 unseals = unseals + 1;
+                writeMetaFor(principal, mid, disk.extract(opened),
+                    folderOfOpened(opened), key);
                 string source = disk.origin(opened);
                 if(source == nil || len(source) == 0) {
                     skipped = skipped + 1;
@@ -5102,6 +5453,69 @@ class MailView {
             return "Sent";
         }
         return "Inbox";
+    }
+
+    private method string folderOfOpened(string opened) {
+        string explicit = disk.folder(opened);
+        if(explicit != nil && len(explicit) > 0) {
+            return explicit;
+        }
+        string origin = disk.origin(opened);
+        if(spawn MailStartsWithRaw(origin, "smtp:sent:").take()) {
+            return "Sent";
+        }
+        return "Inbox";
+    }
+
+    private method bool writeMetaFor(string principal, string mid, string raw,
+                                     string folder, string key) {
+        if(key == nil || len(key) != 64 || !disk.hexId(mid) || raw == nil) {
+            return false;
+        }
+        string frm = disk.headerGet(raw, "From");
+        string to = disk.headerGet(raw, "To");
+        string subj = disk.headerGet(raw, "Subject");
+        string dat = disk.headerGet(raw, "Date");
+        string plain = cat(frm, cat("\t", cat(to, cat("\t", cat(subj,
+            cat("\t", cat(dat, cat("\t", cat(intstr(len(raw)),
+            cat("\t", cat(folder, "\n")))))))))));
+        string blob = disk.metaSeal(key, plain);
+        if(blob == nil || len(blob) == 0) {
+            return false;
+        }
+        return disk.metaWrite(userDir(principal), mid, blob);
+    }
+
+    private method bool metaRefolder(string principal, string mid,
+                                     string folder, string key) {
+        if(key == nil || len(key) != 64 || !disk.hexId(mid)) {
+            return false;
+        }
+        string path = disk.metaPath(userDir(principal), mid);
+        if(!disk.exists(path)) {
+            return false;
+        }
+        string blob = disk.read(path, 65536);
+        string plain = disk.metaOpen(key, blob);
+        if(plain == nil || len(plain) == 0) {
+            return false;
+        }
+        string f0 = spawn MailFieldRaw(plain, "\t", 0).take();
+        string f1 = spawn MailFieldRaw(plain, "\t", 1).take();
+        string f2 = spawn MailFieldRaw(plain, "\t", 2).take();
+        string f3 = spawn MailFieldRaw(plain, "\t", 3).take();
+        string f4 = spawn MailFieldRaw(plain, "\t", 4).take();
+        if(f0 == nil || f1 == nil || f2 == nil || f3 == nil || f4 == nil) {
+            return false;
+        }
+        string np = cat(f0, cat("\t", cat(f1, cat("\t", cat(f2,
+            cat("\t", cat(f3, cat("\t", cat(f4, cat("\t",
+            cat(folder, "\n")))))))))));
+        blob = disk.metaSeal(key, np);
+        if(blob == nil || len(blob) == 0) {
+            return false;
+        }
+        return disk.metaWrite(userDir(principal), mid, blob);
     }
 
     private method void touch(string id) {
@@ -5217,7 +5631,15 @@ class MailView {
             if(!disk.hexId(mid)) { return nil; }
             string opened = openEnvelope(id, principal, mid);
             if(opened == nil) { return nil; }
-            return disk.extract(opened);
+            string raw = disk.extract(opened);
+            if(raw != nil && raw != "") {
+                string mp = disk.metaPath(userDir(principal), mid);
+                if(!disk.exists(mp)) {
+                    writeMetaFor(principal, mid, raw, folderOfOpened(opened),
+                        dedupKeys.get(id));
+                }
+            }
+            return raw;
         }
         if(cmp(path, "inbox/origin") == 0) {
             if(!unlocked(id)) { return nil; }
@@ -5436,6 +5858,7 @@ class MailView {
                 return -1;
             }
             quotaAdjust(principal, len(blob));
+            writeMetaFor(principal, mid, draft, "Inbox", dedupKeys.get(id));
             if(dtag != nil && !dedupAdd(principal, dtag, mid)) {
                 print("mailfs: dedup insert failed for ", mid, "\n");
             }
@@ -5470,6 +5893,7 @@ class MailView {
             int64 newSize = disk.fileSize(encPath);
             if(newSize < 0) { newSize = 0; }
             quotaAdjust(principal, newSize - oldSize);
+            metaRefolder(principal, mid, folder, dedupKeys.get(id));
             return len(text);
         }
         if(cmp(path, "inbox/delete") == 0) {
@@ -5494,6 +5918,7 @@ class MailView {
             quotaEnsure(principal);
             if(disk.remove(encPath) != 0) { return -1; }
             disk.flagRemove(userDir(principal), mid);
+            disk.metaRemove(userDir(principal), mid);
             quotaAdjust(principal, -oldSize);
             if(source != nil && len(source) > 0) {
                 string dk = dedupKeys.get(id);
@@ -5649,6 +6074,8 @@ class MailView {
                         print("mailfs: sent archive write failed for ", sentMid, "\n");
                     } else {
                         quotaAdjust(principal, len(sealed));
+                        writeMetaFor(principal, sentMid, rawMsg, "Sent",
+                            dedupKeys.get(id));
                     }
                 } else {
                     print("mailfs: sent archive shard creation failed for ", sentMid, "\n");

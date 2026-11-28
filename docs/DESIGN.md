@@ -76,9 +76,9 @@ source key and raw bytes, so moving mail does not defeat import dedup. Permanent
 deletion is accepted only for a message whose folder is Trash, making the
 two-step delete server-enforced rather than a client convention. Duplicate
 lookup uses the per-user sharded HMAC index described below; the lookup itself
-opens and unseals no message. The client uses the paged listing files and
-loads message bodies only when a row is selected; a searchable metadata index
-remains future work. A digest collision or two identical
+opens and unseals no message. The client lists from the paged metadata and
+loads a body only when a row is selected; search over that metadata remains
+future work. A digest collision or two identical
 deliveries in the same account can coalesce, so a later version should use
 IMAP UID and UIDVALIDITY as the primary source key.
 
@@ -315,11 +315,10 @@ New live files under `/<session>/view/inbox/` provide paging:
 - `page.ctl` (writable) accepts `after <32-hex-mid> <limit>` for a keyset
   cursor, `after - <limit>` for the start, or `<offset> <limit>`. The default
   is `0 100`; `limit` is clamped to `1..1000`.
-- `page.tab` (readable) is an `o9mail_page_v2` page containing at most `limit`
-  rows. Each row carries `id`, `kind`, and `flags`; the service does not
-  unseal a message just to list it. The client unseals the rows on the page it
-  displays to fill the from/to/subject/date columns. A searchable metadata
-  index that removes that per-page unseal remains future work.
+- `page.tab` (readable) is an `o9mail_page_v3` page containing at most `limit`
+  rows. Each row carries `id`, `kind`, `from`, `to`, `subject`, `date`,
+  `size`, `folder`, `flags`, and `meta`. Metadata comes from the sidecar
+  described below, so the service does not unseal a message to list it.
 - `page.next` (readable) is the last `mid` on the page, or empty at the end.
 - `inbox/read` (writable) takes a `mid` and records it as read.
 - `inbox/flag` (readable) reports `read` or `unread` for the selected message.
@@ -327,6 +326,19 @@ New live files under `/<session>/view/inbox/` provide paging:
 Read state is one small file at `<userDir>/flags/<ab>/<cd>/<mid>.flag`; it
 never stores message content. Deleting a message removes its flag. A missing
 flag means unread, so existing mailboxes need no migration.
+
+**Metadata sidecar.** Each message has a small
+`<userDir>/<ab>/<cd>/<mid>.meta` file holding one tab-separated line:
+`From`, `To`, `Subject`, `Date`, plaintext size, and folder. The line is
+sealed with XChaCha20-Poly1305 under a key derived as
+`HMAC-SHA256(dedup_key, "o9meta")`, with a fresh 24-byte nonce per write and
+the `O9META1` header, so the sidecar leaks no header data. It is written
+when the plaintext is available: `inbox/commit`, draft save, the Sent
+archive, and a rebuild. `inbox/move` re-seals it with the new folder and
+permanent delete removes it. SMTP-delivered mail and mail from before this
+format has no sidecar; the first `inbox/message` read writes one, and the
+client opens only those `meta=0` rows once. A missing or damaged sidecar is
+not an error: the row still lists with empty fields and `meta=0`.
 
 Because shard names order lexicographically by `ab`/`cd` matching `mid[0..3]`,
 `after <mid> <limit>` skips directly to the shard for that `mid`, reads only
@@ -393,8 +405,9 @@ covers that range. Reading a large message therefore costs one chunk of
 plaintext plus the record headers, not the whole message.
 
 Before production, add a cached chunk index so a ranged read does not walk
-every preceding record header, a searchable metadata index, maintained
-per-folder unread counters, per-user rate limits, and cleanup of old Trash. The sharded
+every preceding record header, a search index over the metadata sidecars,
+maintained per-folder unread counters, per-user rate limits, and cleanup of
+old Trash. The sharded
 mailbox and per-user bucket index above replace the 128-message cap, the flat
 directory, and the full-mailbox dedup scan. Audit rotation archives old events
 by month; an operator retention policy for that archive remains. Multiuser

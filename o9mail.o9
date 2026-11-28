@@ -1109,67 +1109,78 @@ class O9MailApp {
                     string id = idx.get("id");
                     if(len(id) == 32) {
                         msgMids[i] = id;
+                        msgFroms[i] = idx.get("from");
+                        msgTos[i] = idx.get("to");
+                        msgSubjects[i] = idx.get("subject");
+                        msgDates[i] = idx.get("date");
+                        msgFolders[i] = idx.get("folder");
                         msgFlags[i] = idx.get("flags");
+                        if(msgFroms[i] == nil) { msgFroms[i] = ""; }
+                        if(msgTos[i] == nil) { msgTos[i] = ""; }
+                        if(msgSubjects[i] == nil) { msgSubjects[i] = ""; }
+                        if(msgDates[i] == nil) { msgDates[i] = ""; }
+                        if(msgFolders[i] == nil) { msgFolders[i] = ""; }
                         if(msgFlags[i] == nil) { msgFlags[i] = "unread"; }
-                        msgFolders[i] = "Inbox";
+                        if(len(msgSubjects[i]) == 0) { msgSubjects[i] = "(no subject)"; }
+                        if(len(msgFolders[i]) == 0) { msgFolders[i] = "Inbox"; }
+                        msgBodies[i] = "";
+                        msgDkims[i] = "-";
+                        msgSpfs[i] = "-";
+                        msgDmarcs[i] = "-";
+                        msgSeals[i] = "O9SEAL3 vault";
                         msgLoaded[i] = 0;
-                        Task<int64> sel = spawn MailWriteRaw(cat(viewPath, "/inbox/select"), id);
-                        sel.await();
-                        string raw = readfile(cat(viewPath, "/inbox/message"));
-                        if(raw != nil && len(raw) > 0) {
-                            Task<string> ft = spawn MailHeaderRaw(raw, "From");
-                            Task<string> tt = spawn MailHeaderRaw(raw, "To");
-                            Task<string> st = spawn MailHeaderRaw(raw, "Subject");
-                            Task<string> dt = spawn MailHeaderRaw(raw, "Date");
-                            Task<string> at = spawn MailHeaderRaw(raw, "Authentication-Results");
-                            Task<string> bt = spawn MailBodyRaw(raw);
-                            string fv = ft.await();
-                            string tv = tt.await();
-                            string sv = st.await();
-                            string dv = dt.await();
-                            string ar = at.await();
-                            string bv = bt.await();
-                            if(fv == nil) { fv = ""; }
-                            if(tv == nil) { tv = ""; }
-                            if(sv == nil) { sv = ""; }
-                            if(dv == nil) { dv = ""; }
-                            if(ar == nil) { ar = ""; }
-                            if(bv == nil) { bv = ""; }
-                            Task<string> dk = spawn MailAuthTokenRaw(ar, "dkim");
-                            Task<string> sp = spawn MailAuthTokenRaw(ar, "spf");
-                            Task<string> dm = spawn MailAuthTokenRaw(ar, "dmarc");
-                            msgFroms[i] = fv;
-                            msgTos[i] = tv;
-                            msgSubjects[i] = sv;
-                            msgDates[i] = dv;
-                            msgBodies[i] = bv;
-                            msgDkims[i] = dk.await();
-                            msgSpfs[i] = sp.await();
-                            msgDmarcs[i] = dm.await();
-                            msgSeals[i] = "O9SEAL3 vault";
-                            msgLoaded[i] = 1;
-                        } else {
-                            msgFroms[i] = "?";
-                            msgTos[i] = "?";
-                            msgSubjects[i] = "(unreadable message)";
-                            msgDates[i] = "";
-                            msgBodies[i] = "The sealed message could not be opened with the current key.";
-                            msgDkims[i] = "none";
-                            msgSpfs[i] = "none";
-                            msgDmarcs[i] = "none";
-                            msgSeals[i] = "unreadable";
-                        }
-                        string folder = readfile(cat(viewPath, "/inbox/folder"));
-                        if(folder != nil) {
-                            String fs = new String(folder);
-                            folder = fs.trim();
-                            if(len(folder) == 0) {
-                                folder = "Inbox";
+                        // A row without a sidecar (SMTP delivery, or mail
+                        // from before the index) is opened once; the read
+                        // path writes the sidecar so the next listing is
+                        // metadata-only.
+                        if(cmp(idx.get("meta"), "1") != 0) {
+                            Task<int64> sel = spawn MailWriteRaw(cat(viewPath, "/inbox/select"), id);
+                            sel.await();
+                            string raw = readfile(cat(viewPath, "/inbox/message"));
+                            if(raw != nil && len(raw) > 0) {
+                                Task<string> ft = spawn MailHeaderRaw(raw, "From");
+                                Task<string> tt = spawn MailHeaderRaw(raw, "To");
+                                Task<string> st = spawn MailHeaderRaw(raw, "Subject");
+                                Task<string> dt = spawn MailHeaderRaw(raw, "Date");
+                                Task<string> at = spawn MailHeaderRaw(raw, "Authentication-Results");
+                                Task<string> bt = spawn MailBodyRaw(raw);
+                                string fv = ft.await();
+                                string tv = tt.await();
+                                string sv = st.await();
+                                string dv = dt.await();
+                                string ar = at.await();
+                                string bv = bt.await();
+                                if(fv == nil) { fv = ""; }
+                                if(tv == nil) { tv = ""; }
+                                if(sv == nil) { sv = ""; }
+                                if(dv == nil) { dv = ""; }
+                                if(ar == nil) { ar = ""; }
+                                if(bv == nil) { bv = ""; }
+                                Task<string> dk = spawn MailAuthTokenRaw(ar, "dkim");
+                                Task<string> sp = spawn MailAuthTokenRaw(ar, "spf");
+                                Task<string> dm = spawn MailAuthTokenRaw(ar, "dmarc");
+                                msgFroms[i] = fv;
+                                msgTos[i] = tv;
+                                msgSubjects[i] = sv;
+                                msgDates[i] = dv;
+                                msgBodies[i] = bv;
+                                msgDkims[i] = dk.await();
+                                msgSpfs[i] = sp.await();
+                                msgDmarcs[i] = dm.await();
+                                msgSeals[i] = "O9SEAL3 vault";
+                                msgLoaded[i] = 1;
+                            } else {
+                                msgFroms[i] = "?";
+                                msgTos[i] = "?";
+                                msgSubjects[i] = "(unreadable message)";
+                                msgDates[i] = "";
+                                msgBodies[i] = "The sealed message could not be opened with the current key.";
+                                msgDkims[i] = "none";
+                                msgSpfs[i] = "none";
+                                msgDmarcs[i] = "none";
+                                msgSeals[i] = "unreadable";
                             }
-                        } else {
-                            folder = "Inbox";
                         }
-                        msgFolders[i] = folder;
                         i = i + 1;
                     }
                     n = idx.next();

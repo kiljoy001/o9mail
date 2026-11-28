@@ -167,6 +167,11 @@ def main():
                     "echo CAP-BULK-290",
                     "cat /tmp/mailmnt/0/view/inbox/index.tab >/tmp/cap-index-290.tab",
                     "echo cap-count-290 `{grep -c '^id=' /tmp/cap-index-290.tab}",
+                    "echo 'after - 5' >/tmp/mailmnt/0/view/inbox/page.ctl",
+                    "cat /tmp/mailmnt/0/view/inbox/page.tab >/tmp/cap-page.tab",
+                    "echo cap-page-schema `{grep -c 'col=flags' /tmp/cap-page.tab}",
+                    "echo cap-page-meta `{grep -c 'meta=1' /tmp/cap-page.tab}",
+                    "echo cap-page-subject `{grep -c 'subject=cap-msg' /tmp/cap-page.tab}",
                     "ip/ipconfig ether /net/ether0 10.0.2.15 255.255.255.0 10.0.2.2",
                     "/tmp/mail-smtpd smtpd tcp!*!2559 cirno /tmp/keys-alice.tab /tmp/capstore /tmp/capstore/spool >/tmp/cap-smtpd.log >[2=1] &",
                     "sleep 3",
@@ -186,9 +191,6 @@ def main():
                     "echo cap-unique-300 `{awk '/^id=/{sub(/^id=/,\"\");print}' /tmp/cap-index-300.tab | sort -u | wc -l}",
                     "echo cap-seal3 `{grep -l '^O9SEAL3' " + shard_files + " | wc -l}",
                     "awk '/^id=/{sub(/^id=/,\"\");print}' /tmp/cap-index-300.tab | sort > /tmp/cap-index-ids",
-                    "echo 'after - 5' >/tmp/mailmnt/0/view/inbox/page.ctl",
-                    "cat /tmp/mailmnt/0/view/inbox/page.tab >/tmp/cap-page.tab",
-                    "echo cap-page-schema `{grep -c 'col=flags' /tmp/cap-page.tab}",
                     "mid=`{awk '/^id=/{sub(/^id=/,\"\");print;exit}' /tmp/cap-page.tab}",
                     "echo $mid >/tmp/mailmnt/0/view/inbox/select",
                     "echo $mid >/tmp/mailmnt/0/view/inbox/read",
@@ -360,6 +362,10 @@ def main():
                     raise AssertionError("smtpd files were not untouched O9SEAL3")
                 if not has_line("cap-page-schema 1"):
                     raise AssertionError("paged rows did not carry the metadata schema")
+                if not has_line("cap-page-meta 5"):
+                    raise AssertionError("committed messages did not get metadata sidecars")
+                if not has_line("cap-page-subject 5"):
+                    raise AssertionError("paged rows did not carry the subject from metadata")
                 if not has_line("cap-flag-selected read"):
                     raise AssertionError("inbox/read did not mark the selected message")
                 if not has_line("CAP-PAGE-OK"):

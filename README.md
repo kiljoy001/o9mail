@@ -258,9 +258,11 @@ send again. See `docs/DESIGN.md`.
 > unlocked mailfs view, the inbox, reader, unlock/lock, and outbox send use
 > the real 9P files. The list is loaded 50 rows at a time through
 > `inbox/page.ctl`, `inbox/page.tab`, and `inbox/page.next`; Prev/Next move
-> through the keyset pages, and only the 50 rows on the current page are
-> unsealed. Opening a row records it as read through `inbox/read`, and the
-> list marks unread subjects with a leading `*`. Verdicts are read from the `Authentication-Results`
+> through the keyset pages. The list reads from encrypted per-message metadata
+> sidecars, so no body is unsealed until a row is opened; only rows from SMTP
+> delivery or pre-sidecar mail are opened once to fill their metadata. Opening
+> a row records it as read through `inbox/read`, and the list marks unread
+> subjects with a leading `*`. Verdicts are read from the `Authentication-Results`
 > header that `smtpd` prepends; imported mail may not carry one. Headless
 > verification never dispatches mail: real sending is enabled only by the
 > interactive `-i` window (or the explicit `viewtest` fixture mode). Delete
