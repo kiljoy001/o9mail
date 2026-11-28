@@ -186,6 +186,13 @@ def main():
                     "echo cap-unique-300 `{awk '/^id=/{sub(/^id=/,\"\");print}' /tmp/cap-index-300.tab | sort -u | wc -l}",
                     "echo cap-seal3 `{grep -l '^O9SEAL3' " + shard_files + " | wc -l}",
                     "awk '/^id=/{sub(/^id=/,\"\");print}' /tmp/cap-index-300.tab | sort > /tmp/cap-index-ids",
+                    "echo 'after - 5' >/tmp/mailmnt/0/view/inbox/page.ctl",
+                    "cat /tmp/mailmnt/0/view/inbox/page.tab >/tmp/cap-page.tab",
+                    "echo cap-page-schema `{grep -c 'col=flags' /tmp/cap-page.tab}",
+                    "mid=`{awk '/^id=/{sub(/^id=/,\"\");print;exit}' /tmp/cap-page.tab}",
+                    "echo $mid >/tmp/mailmnt/0/view/inbox/select",
+                    "echo $mid >/tmp/mailmnt/0/view/inbox/read",
+                    "echo cap-flag-selected `{cat /tmp/mailmnt/0/view/inbox/flag}",
                 ]
                 for command in commands:
                     guest(command, 900 if "for(i in `{awk 'BEGIN{for(i=" in command
@@ -351,6 +358,10 @@ def main():
                     raise AssertionError("the 300-message index was not unique")
                 if not has_line("cap-seal3 5"):
                     raise AssertionError("smtpd files were not untouched O9SEAL3")
+                if not has_line("cap-page-schema 1"):
+                    raise AssertionError("paged rows did not carry the metadata schema")
+                if not has_line("cap-flag-selected read"):
+                    raise AssertionError("inbox/read did not mark the selected message")
                 if not has_line("CAP-PAGE-OK"):
                     raise AssertionError("keyset page walk did not match index.tab")
                 if not has_line("cap-page-count 300") or not has_line("cap-page-unique 300"):

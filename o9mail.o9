@@ -346,6 +346,14 @@ class O9MailApp {
     prop string[] msgDmarcs;
     prop string[] msgSeals;
     prop string[] msgFolders;
+    prop string[] msgFlags;
+    prop int64[] msgLoaded;
+    prop string pageCursor;
+    prop bool pageHasNext;
+    prop string[] pageStack;
+    prop int64 pageStackCount;
+    prop DrawButton btnPrevPage;
+    prop DrawButton btnNextPage;
     prop int64 totalMessages;
 
     method O9MailApp(int64 width, int64 height) {
@@ -360,6 +368,9 @@ class O9MailApp {
         editingDraftMid = "";
         totalMessages = 0;
         visibleCount = 0;
+        pageCursor = "-";
+        pageHasNext = false;
+        pageStackCount = 0;
 
         // 1. Top Navigation TabBar
         tabs = new DrawTabBar(12, 16, w - 24, 32);
@@ -403,10 +414,16 @@ class O9MailApp {
         int64 indexW = 280;
         cardMessages = new DrawCard("Messages", indexX, topY, indexW, mainH);
         cardMessages.setBadge("INDEX", 0x064e3b, 0x34d399, 0x059669);
-        tableMessages = new DrawTable(indexX + 8, topY + 40, indexW - 16, mainH - 48, 3, 0);
+        tableMessages = new DrawTable(indexX + 8, topY + 40, indexW - 16, mainH - 74, 3, 0);
         tableMessages.setHeader(0, "From");
         tableMessages.setHeader(1, "Subject");
         tableMessages.setHeader(2, "Date");
+        btnPrevPage = new DrawButton("Prev", indexX + 8, topY + mainH - 30, 60, 20);
+        btnPrevPage.color(0x1e293b, 0xf8fafc);
+        btnPrevPage.border(0x334155);
+        btnNextPage = new DrawButton("Next", indexX + indexW - 68, topY + mainH - 30, 60, 20);
+        btnNextPage.color(0x1e293b, 0xf8fafc);
+        btnNextPage.border(0x334155);
 
         // Right Pane: Message Viewer & Provenance Inspector
         int64 readerX = indexX + indexW + 8;
@@ -583,6 +600,12 @@ class O9MailApp {
         msgSeals[3] = "O9SEAL1 Sent Archive (RSA-2048 Signed)";
         msgFolders[3] = "Sent";
 
+        int64 si = 0;
+        while(si < 4) {
+            msgFlags[si] = "unread";
+            msgLoaded[si] = 0;
+            si = si + 1;
+        }
         totalMessages = 4;
     }
 
@@ -650,7 +673,11 @@ class O9MailApp {
             } else {
                 tableMessages.setCell(i, 0, msgFroms[realIdx]);
             }
-            tableMessages.setCell(i, 1, msgSubjects[realIdx]);
+            if(msgFlags[realIdx] != nil && cmp(msgFlags[realIdx], "read") != 0) {
+                tableMessages.setCell(i, 1, cat("* ", msgSubjects[realIdx]));
+            } else {
+                tableMessages.setCell(i, 1, msgSubjects[realIdx]);
+            }
             tableMessages.setCell(i, 2, msgDates[realIdx]);
             i = i + 1;
         }
@@ -703,6 +730,7 @@ class O9MailApp {
 
     method void loadMessage(int64 idx) {
         if(idx >= 0 && idx < totalMessages) {
+            ensureBody(idx);
             selectedMessage = idx;
 
             sheetHeaders.clear();
@@ -744,7 +772,9 @@ class O9MailApp {
         int64 indexX = 12 + folderW + 8;
         int64 indexW = 280;
         cardMessages.bounds(indexX, topY, indexW, mainH);
-        tableMessages.bounds(indexX + 8, topY + 40, indexW - 16, mainH - 48);
+        tableMessages.bounds(indexX + 8, topY + 40, indexW - 16, mainH - 74);
+        btnPrevPage.bounds(indexX + 8, topY + mainH - 30, 60, 20);
+        btnNextPage.bounds(indexX + indexW - 68, topY + mainH - 30, 60, 20);
 
         int64 readerX = indexX + indexW + 8;
         int64 readerW = w - readerX - 12;
@@ -893,6 +923,7 @@ class O9MailApp {
 
     method void replyCurrentMessage() {
         if(selectedMessage >= 0 && selectedMessage < totalMessages) {
+            ensureBody(selectedMessage);
             if(cmp(msgFolders[selectedMessage], "Drafts") == 0) {
                 editingDraftMid = msgMids[selectedMessage];
                 inputTo.setText(msgTos[selectedMessage]);
@@ -914,6 +945,7 @@ class O9MailApp {
 
     method void forwardCurrentMessage() {
         if(selectedMessage >= 0 && selectedMessage < totalMessages) {
+            ensureBody(selectedMessage);
             editingDraftMid = "";
             inputTo.setText("");
             inputSubject.setText(cat("Fwd: ", msgSubjects[selectedMessage]));
@@ -1052,89 +1084,212 @@ class O9MailApp {
     }
 
     method void loadInboxFromView() {
-        string idxPath = cat(viewPath, "/inbox/index.tab");
-        string idxRaw = readfile(idxPath);
-        if(idxRaw == nil) {
-            totalMessages = 0;
-            selectFolder(0);
-            statusBar.setNotice("No inbox index in the configured view");
-        } else {
-            tabula idx = new tabula(idxPath);
-            int64 n = idx.first();
-            int64 i = 0;
-            while(n != 0 && i < 128) {
-                string id = idx.get("id");
-                if(len(id) == 32) {
-                    Task<int64> sel = spawn MailWriteRaw(cat(viewPath, "/inbox/select"), id);
-                    sel.await();
-                    string raw = readfile(cat(viewPath, "/inbox/message"));
-                    if(raw != nil && len(raw) > 0) {
-                        Task<string> ft = spawn MailHeaderRaw(raw, "From");
-                        Task<string> tt = spawn MailHeaderRaw(raw, "To");
-                        Task<string> st = spawn MailHeaderRaw(raw, "Subject");
-                        Task<string> dt = spawn MailHeaderRaw(raw, "Date");
-                        Task<string> at = spawn MailHeaderRaw(raw, "Authentication-Results");
-                        Task<string> bt = spawn MailBodyRaw(raw);
-                        string ar = at.await();
-                        if(ar == nil) {
-                            ar = "";
-                        }
-                        Task<string> dk = spawn MailAuthTokenRaw(ar, "dkim");
-                        Task<string> sp = spawn MailAuthTokenRaw(ar, "spf");
-                        Task<string> dm = spawn MailAuthTokenRaw(ar, "dmarc");
-                        string fv = ft.await();
-                        string tv = tt.await();
-                        string sv = st.await();
-                        string dv = dt.await();
-                        string bv = bt.await();
-                        if(fv == nil) { fv = ""; }
-                        if(tv == nil) { tv = ""; }
-                        if(sv == nil) { sv = ""; }
-                        if(dv == nil) { dv = ""; }
-                        if(bv == nil) { bv = ""; }
+        pageCursor = "-";
+        pageStackCount = 0;
+        pageHasNext = false;
+        loadPage();
+    }
+
+    method void loadPage() {
+        if(viewMode) {
+            string ctl = cat("after ", cat(pageCursor, " 50"));
+            Task<int64> ctlTask = spawn MailWriteRaw(cat(viewPath, "/inbox/page.ctl"), ctl);
+            ctlTask.await();
+            string raw = readfile(cat(viewPath, "/inbox/page.tab"));
+            if(raw == nil) {
+                totalMessages = 0;
+                pageHasNext = false;
+                selectFolder(0);
+                statusBar.setNotice("No paged index in the configured view");
+            } else {
+                tabula idx = new tabula(cat(viewPath, "/inbox/page.tab"));
+                int64 n = idx.first();
+                int64 i = 0;
+                while(n != 0 && i < 64) {
+                    string id = idx.get("id");
+                    if(len(id) == 32) {
                         msgMids[i] = id;
-                        msgFroms[i] = fv;
-                        msgTos[i] = tv;
-                        msgSubjects[i] = sv;
-                        msgDates[i] = dv;
-                        msgBodies[i] = bv;
-                        msgDkims[i] = dk.await();
-                        msgSpfs[i] = sp.await();
-                        msgDmarcs[i] = dm.await();
-                        msgSeals[i] = "O9SEAL3 vault";
-                        string folder = readfile(cat(viewPath, "/inbox/folder"));
-                        if(folder == nil) {
-                            folder = "Inbox";
+                        msgFlags[i] = idx.get("flags");
+                        if(msgFlags[i] == nil) { msgFlags[i] = "unread"; }
+                        msgFolders[i] = "Inbox";
+                        msgLoaded[i] = 0;
+                        Task<int64> sel = spawn MailWriteRaw(cat(viewPath, "/inbox/select"), id);
+                        sel.await();
+                        string raw = readfile(cat(viewPath, "/inbox/message"));
+                        if(raw != nil && len(raw) > 0) {
+                            Task<string> ft = spawn MailHeaderRaw(raw, "From");
+                            Task<string> tt = spawn MailHeaderRaw(raw, "To");
+                            Task<string> st = spawn MailHeaderRaw(raw, "Subject");
+                            Task<string> dt = spawn MailHeaderRaw(raw, "Date");
+                            Task<string> at = spawn MailHeaderRaw(raw, "Authentication-Results");
+                            Task<string> bt = spawn MailBodyRaw(raw);
+                            string fv = ft.await();
+                            string tv = tt.await();
+                            string sv = st.await();
+                            string dv = dt.await();
+                            string ar = at.await();
+                            string bv = bt.await();
+                            if(fv == nil) { fv = ""; }
+                            if(tv == nil) { tv = ""; }
+                            if(sv == nil) { sv = ""; }
+                            if(dv == nil) { dv = ""; }
+                            if(ar == nil) { ar = ""; }
+                            if(bv == nil) { bv = ""; }
+                            Task<string> dk = spawn MailAuthTokenRaw(ar, "dkim");
+                            Task<string> sp = spawn MailAuthTokenRaw(ar, "spf");
+                            Task<string> dm = spawn MailAuthTokenRaw(ar, "dmarc");
+                            msgFroms[i] = fv;
+                            msgTos[i] = tv;
+                            msgSubjects[i] = sv;
+                            msgDates[i] = dv;
+                            msgBodies[i] = bv;
+                            msgDkims[i] = dk.await();
+                            msgSpfs[i] = sp.await();
+                            msgDmarcs[i] = dm.await();
+                            msgSeals[i] = "O9SEAL3 vault";
+                            msgLoaded[i] = 1;
                         } else {
+                            msgFroms[i] = "?";
+                            msgTos[i] = "?";
+                            msgSubjects[i] = "(unreadable message)";
+                            msgDates[i] = "";
+                            msgBodies[i] = "The sealed message could not be opened with the current key.";
+                            msgDkims[i] = "none";
+                            msgSpfs[i] = "none";
+                            msgDmarcs[i] = "none";
+                            msgSeals[i] = "unreadable";
+                        }
+                        string folder = readfile(cat(viewPath, "/inbox/folder"));
+                        if(folder != nil) {
                             String fs = new String(folder);
                             folder = fs.trim();
                             if(len(folder) == 0) {
                                 folder = "Inbox";
                             }
+                        } else {
+                            folder = "Inbox";
                         }
                         msgFolders[i] = folder;
                         i = i + 1;
-                    } else {
-                        msgMids[i] = id;
-                        msgFroms[i] = "?";
-                        msgTos[i] = "?";
-                        msgSubjects[i] = "(unreadable message)";
-                        msgDates[i] = "";
-                        msgBodies[i] = "The sealed message could not be opened with the current key.";
-                        msgDkims[i] = "none";
-                        msgSpfs[i] = "none";
-                        msgDmarcs[i] = "none";
-                        msgSeals[i] = "unreadable";
-                        msgFolders[i] = "Inbox";
-                        i = i + 1;
+                    }
+                    n = idx.next();
+                }
+                idx.close();
+                totalMessages = i;
+                pageHasNext = false;
+                string nx = readfile(cat(viewPath, "/inbox/page.next"));
+                if(nx != nil) {
+                    String ns = new String(nx);
+                    string last = ns.line(0);
+                    if(len(last) == 32) {
+                        pageHasNext = true;
                     }
                 }
-                n = idx.next();
+                selectFolder(currentFolder);
+                statusBar.setNotice(cat("Page loaded: ", cat(intstr(i), " message(s)")));
             }
-            idx.close();
-            totalMessages = i;
-            selectFolder(0);
-            statusBar.setNotice(cat("View loaded: ", cat(intstr(i), " message(s)")));
+        }
+    }
+
+    method void nextPage() {
+        if(viewMode) {
+            if(!pageHasNext || totalMessages <= 0) {
+                statusBar.setNotice("No next page");
+            } else {
+                pageStack[pageStackCount] = pageCursor;
+                pageStackCount = pageStackCount + 1;
+                pageCursor = msgMids[totalMessages - 1];
+                loadPage();
+            }
+        }
+    }
+
+    method void prevPage() {
+        if(viewMode) {
+            if(pageStackCount <= 0) {
+                statusBar.setNotice("No previous page");
+            } else {
+                pageStackCount = pageStackCount - 1;
+                pageCursor = pageStack[pageStackCount];
+                loadPage();
+            }
+        }
+    }
+
+    method void ensureBody(int64 idx) {
+        if(idx >= 0 && idx < totalMessages && msgLoaded[idx] == 0) {
+            msgLoaded[idx] = 1;
+            if(viewMode) {
+                Task<int64> sel = spawn MailWriteRaw(cat(viewPath, "/inbox/select"), msgMids[idx]);
+                sel.await();
+                string raw = readfile(cat(viewPath, "/inbox/message"));
+                if(raw == nil || len(raw) == 0) {
+                    msgBodies[idx] = "The sealed message could not be opened with the current key.";
+                    msgDkims[idx] = "none";
+                    msgSpfs[idx] = "none";
+                    msgDmarcs[idx] = "none";
+                    msgSeals[idx] = "unreadable";
+                } else {
+                    Task<string> ft = spawn MailHeaderRaw(raw, "From");
+                    Task<string> tt = spawn MailHeaderRaw(raw, "To");
+                    Task<string> st = spawn MailHeaderRaw(raw, "Subject");
+                    Task<string> dt = spawn MailHeaderRaw(raw, "Date");
+                    Task<string> at = spawn MailHeaderRaw(raw, "Authentication-Results");
+                    Task<string> bt = spawn MailBodyRaw(raw);
+                    string fv = ft.await();
+                    string tv = tt.await();
+                    string sv = st.await();
+                    string dv = dt.await();
+                    string ar = at.await();
+                    string bv = bt.await();
+                    if(fv == nil) { fv = ""; }
+                    if(tv == nil) { tv = ""; }
+                    if(sv == nil) { sv = ""; }
+                    if(dv == nil) { dv = ""; }
+                    if(ar == nil) { ar = ""; }
+                    if(bv == nil) { bv = ""; }
+                    Task<string> dk = spawn MailAuthTokenRaw(ar, "dkim");
+                    Task<string> sp = spawn MailAuthTokenRaw(ar, "spf");
+                    Task<string> dm = spawn MailAuthTokenRaw(ar, "dmarc");
+                    msgFroms[idx] = fv;
+                    msgTos[idx] = tv;
+                    msgSubjects[idx] = sv;
+                    msgDates[idx] = dv;
+                    msgBodies[idx] = bv;
+                    msgDkims[idx] = dk.await();
+                    msgSpfs[idx] = sp.await();
+                    msgDmarcs[idx] = dm.await();
+                    msgSeals[idx] = "O9SEAL3 vault";
+                    string fl = readfile(cat(viewPath, "/inbox/flag"));
+                    if(fl != nil) {
+                        String fs = new String(fl);
+                        string f0 = fs.line(0);
+                        if(len(f0) > 0) {
+                            msgFlags[idx] = f0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    method void markMessageRead(int64 idx) {
+        if(viewMode && idx >= 0 && idx < totalMessages &&
+           cmp(msgFlags[idx], "read") != 0) {
+            Task<int64> r = spawn MailWriteRaw(cat(viewPath, "/inbox/read"), msgMids[idx]);
+            if(r.await() >= 0) {
+                msgFlags[idx] = "read";
+                int64 row = 0;
+                bool hit = false;
+                while(row < visibleCount && !hit) {
+                    if(visibleMsgIndices[row] == idx) {
+                        tableMessages.setCell(row, 1, msgSubjects[idx]);
+                        hit = true;
+                    } else {
+                        row = row + 1;
+                    }
+                }
+            }
         }
     }
 
@@ -1243,6 +1398,8 @@ class O9MailApp {
                     msgDmarcs[totalMessages] = "pass (p=reject aligned)";
                     msgSeals[totalMessages] = "O9SEAL1 Sent Archive (RSA-2048 Signed)";
                     msgFolders[totalMessages] = "Sent";
+                    msgFlags[totalMessages] = "read";
+                    msgLoaded[totalMessages] = 1;
                     totalMessages = totalMessages + 1;
                 }
 
@@ -1346,6 +1503,8 @@ class O9MailApp {
 
             cardMessages.drawFrame(frame);
             tableMessages.drawFrame(frame);
+            btnPrevPage.drawFrame(frame);
+            btnNextPage.drawFrame(frame);
 
             cardReader.drawFrame(frame);
             sheetHeaders.drawFrame(frame);
@@ -1443,11 +1602,22 @@ class O9MailApp {
                 return true;
             }
 
+            if(btnPrevPage.clicked(x, y, buttons)) {
+                prevPage();
+                return true;
+            }
+
+            if(btnNextPage.clicked(x, y, buttons)) {
+                nextPage();
+                return true;
+            }
+
             // Messages table click
             if(tableMessages.handleMouse(x, y, buttons)) {
                 int64 selRow = tableMessages.selectedRow();
                 if(selRow >= 0 && selRow < visibleCount) {
                     loadMessage(visibleMsgIndices[selRow]);
+                    markMessageRead(visibleMsgIndices[selRow]);
                 }
                 return true;
             }
@@ -1540,6 +1710,7 @@ class O9MailApp {
                 int64 selRow = tableMessages.selectedRow();
                 if(selRow >= 0 && selRow < visibleCount) {
                     loadMessage(visibleMsgIndices[selRow]);
+                    markMessageRead(visibleMsgIndices[selRow]);
                 }
                 return true;
             }

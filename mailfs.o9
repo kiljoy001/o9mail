@@ -745,6 +745,59 @@ function MailIndexRowsRaw(string ids, int64 rows) string {
     return out;
 }
 
+// Page rows with read state, formatted in one call.  A per-row task for the
+// flag check would create one actor per message and exhaust memory on a large
+// page walk.
+function MailPageRowsRaw(string ids, int64 rows, string userDir) string {
+    string out;
+    c {
+        char *p = o9_string_data(ids);
+        vlong n = o9_string_len(ids);
+        vlong total = n / 33;
+        vlong i, len, cap;
+        char *buf, *u;
+        char mid[33], fp[1500];
+        char *prefix = "schema=o9mail_page_v2\n\tcol=id\n\tcol=kind\n\tcol=flags\n\n";
+        int rd;
+
+        if(rows >= 0 && rows < total)
+            total = rows;
+        cap = 160 + total * 72;
+        buf = malloc(cap);
+        u = o9_string_cstr(userDir);
+        if(buf == nil || u == nil){
+            out = o9_string_from_c("");
+        } else {
+            len = strlen(prefix);
+            memmove(buf, prefix, len);
+            for(i = 0; i < total; i++){
+                memmove(mid, p + i * 33, 32);
+                mid[32] = 0;
+                snprint(fp, sizeof fp, "%s/flags/%c%c/%c%c/%s.flag",
+                    u, mid[0], mid[1], mid[2], mid[3], mid);
+                rd = access(fp, 0) == 0;
+                memmove(buf + len, "id=", 3);
+                len += 3;
+                memmove(buf + len, mid, 32);
+                len += 32;
+                memmove(buf + len, "\n\tkind=message\n\tflags=", 22);
+                len += 22;
+                if(rd){
+                    memmove(buf + len, "read\n\n", 6);
+                    len += 6;
+                } else {
+                    memmove(buf + len, "unread\n\n", 8);
+                    len += 8;
+                }
+            }
+            out = o9_string_new(buf, len);
+        }
+        if(buf != nil) free(buf);
+        if(u != nil) free(u);
+    }
+    return out;
+}
+
 function MailFileSkipRaw(int64 fd, int64 n) int64 {
     int64 ok;
     c {
@@ -1578,6 +1631,160 @@ function MailDedupBucketsRaw(string userDir) string {
         }
         if(buf != nil)
             free(buf);
+    }
+    return out;
+}
+
+// One-pass structural check of every dedup bucket, with no task spawns and
+// one string per call.  Returns "" when every bucket is valid, otherwise
+// the 4-hex name of the first bad bucket.  Buckets are only replaced
+// through MailAtomicWriteRaw, so a completed write is structurally valid;
+// this check covers an unclean stop or damage from outside the service.
+function MailDedupVerifyAllRaw(string userDir) string {
+    string out;
+    c {
+        char *u = o9_string_cstr(userDir);
+        char p[1400], bp[1400], ab[3], bb[5];
+        Dir *top = nil, *leaf = nil;
+        char *nm, *data = nil, *nd;
+        long cap, n, r;
+        int tfd, lfd, fd, tn, ln, i, j, k, ii, valid;
+
+        out = o9_string_from_c("");
+        if(u != nil){
+            snprint(p, sizeof p, "%s/dedup", u);
+            tfd = open(p, OREAD);
+            if(tfd >= 0){
+                tn = dirreadall(tfd, &top);
+                close(tfd);
+                if(tn > 0 && top != nil){
+                    for(i = 0; i < tn; i++){
+                        nm = top[i].name;
+                        if(!(top[i].mode & DMDIR) || strlen(nm) != 2)
+                            continue;
+                        if(!((nm[0] >= '0' && nm[0] <= '9') ||
+                             (nm[0] >= 'a' && nm[0] <= 'f')) ||
+                           !((nm[1] >= '0' && nm[1] <= '9') ||
+                             (nm[1] >= 'a' && nm[1] <= 'f')))
+                            continue;
+                        ab[0] = nm[0]; ab[1] = nm[1]; ab[2] = 0;
+                        snprint(p, sizeof p, "%s/dedup/%s", u, ab);
+                        lfd = open(p, OREAD);
+                        if(lfd < 0)
+                            continue;
+                        ln = dirreadall(lfd, &leaf);
+                        close(lfd);
+                        if(ln <= 0 || leaf == nil){
+                            free(leaf);
+                            leaf = nil;
+                            continue;
+                        }
+                        for(j = 0; j < ln; j++){
+                            if(leaf[j].mode & DMDIR)
+                                continue;
+                            nm = leaf[j].name;
+                            if(strlen(nm) != 6 || strcmp(nm + 2, ".idx") != 0)
+                                continue;
+                            if(!((nm[0] >= '0' && nm[0] <= '9') ||
+                                 (nm[0] >= 'a' && nm[0] <= 'f')) ||
+                               !((nm[1] >= '0' && nm[1] <= '9') ||
+                                 (nm[1] >= 'a' && nm[1] <= 'f')))
+                                continue;
+                            snprint(bp, sizeof bp, "%s/%s", p, nm);
+                            fd = open(bp, OREAD);
+                            valid = 1;
+                            if(fd < 0)
+                                valid = 0;
+                            n = 0;
+                            cap = 4096;
+                            if(valid){
+                                data = malloc(cap + 1);
+                                if(data == nil)
+                                    valid = 0;
+                            }
+                            while(valid && data != nil){
+                                if(n == cap){
+                                    if(cap >= 1048576){
+                                        valid = 0;
+                                        break;
+                                    }
+                                    cap *= 2;
+                                    nd = realloc(data, cap + 1);
+                                    if(nd == nil){
+                                        valid = 0;
+                                        break;
+                                    }
+                                    data = nd;
+                                }
+                                r = read(fd, data + n, cap - n);
+                                if(r < 0){
+                                    valid = 0;
+                                    break;
+                                }
+                                if(r == 0)
+                                    break;
+                                n += r;
+                            }
+                            if(fd >= 0)
+                                close(fd);
+                            if(valid && data != nil){
+                                data[n] = 0;
+                                valid = n >= 9 &&
+                                    memcmp(data, "O9DEDUP1\n", 9) == 0 &&
+                                    (n - 9) % 98 == 0;
+                                for(k = 9; valid && k < n; k += 98){
+                                    for(ii = 0; ii < 64; ii++)
+                                        if(!((data[k+ii] >= '0' &&
+                                              data[k+ii] <= '9') ||
+                                             (data[k+ii] >= 'a' &&
+                                              data[k+ii] <= 'f'))){
+                                            valid = 0;
+                                            break;
+                                        }
+                                    if(valid && data[k+64] != ' ')
+                                        valid = 0;
+                                    if(valid)
+                                        for(ii = 0; ii < 32; ii++)
+                                            if(!((data[k+65+ii] >= '0' &&
+                                                  data[k+65+ii] <= '9') ||
+                                                 (data[k+65+ii] >= 'a' &&
+                                                  data[k+65+ii] <= 'f'))){
+                                                valid = 0;
+                                                break;
+                                            }
+                                    if(valid && data[k+97] != '\n')
+                                        valid = 0;
+                                }
+                            }
+                            if(data != nil){
+                                free(data);
+                                data = nil;
+                            }
+                            if(!valid){
+                                bb[0] = ab[0]; bb[1] = ab[1];
+                                bb[2] = nm[0]; bb[3] = nm[1]; bb[4] = 0;
+                                o9_string_release(out);
+                                out = o9_string_from_c(bb);
+                                free(leaf);
+                                leaf = nil;
+                                free(top);
+                                top = nil;
+                                free(u);
+                                u = nil;
+                                goto vfydone;
+                            }
+                        }
+                        free(leaf);
+                        leaf = nil;
+                    }
+                }
+                free(top);
+                top = nil;
+            }
+            if(u != nil)
+                free(u);
+        }
+vfydone:;
     }
     return out;
 }
@@ -2525,7 +2732,7 @@ function MailRecoverArtifactsRaw(string path) string {
         char *u = o9_string_cstr(path);
         char p1[1200], p2[1300], p3[1400], base[64];
         Dir *top = nil, *mid = nil, *leaf = nil;
-        int tfd, mfd, lfd, tn, mn, ln, i, j, k, hx, l;
+        int tfd, mfd, lfd, tn, mn, ln, i, j, k, hx, l, nl;
         char *nm;
         char *prom = nil;
         vlong plen = 0, pcap = 0;
@@ -2590,6 +2797,7 @@ function MailRecoverArtifactsRaw(string path) string {
             MLREC(u, "dedup.key.enc");
             snprint(p1, sizeof p1, "%s/dedup", u);
             MLREC(p1, "ready");
+            MLREC(p1, "clean");
 
             tfd = open(u, OREAD);
             if(tfd >= 0){
@@ -2636,7 +2844,12 @@ function MailRecoverArtifactsRaw(string path) string {
                                     nm = leaf[k].name;
                                     if(leaf[k].mode & DMDIR)
                                         continue;
-                                    if(strlen(nm) < 36 || strncmp(nm + 32, ".enc", 4) != 0)
+                                    nl = strlen(nm);
+                                    if(nl < 40 || strncmp(nm + 32, ".enc", 4) != 0)
+                                        continue;
+                                    if(strcmp(nm + 36, ".tmp") != 0 &&
+                                       strcmp(nm + 36, ".old") != 0 &&
+                                       strcmp(nm + 36, ".done") != 0)
                                         continue;
                                     hx = 1;
                                     for(l = 0; l < 32; l++)
@@ -2691,7 +2904,12 @@ function MailRecoverArtifactsRaw(string path) string {
                                     nm = leaf[k].name;
                                     if(leaf[k].mode & DMDIR)
                                         continue;
-                                    if(strlen(nm) < 6 || strncmp(nm + 2, ".idx", 4) != 0)
+                                    nl = strlen(nm);
+                                    if(nl < 10 || strncmp(nm + 2, ".idx", 4) != 0)
+                                        continue;
+                                    if(strcmp(nm + 6, ".tmp") != 0 &&
+                                       strcmp(nm + 6, ".old") != 0 &&
+                                       strcmp(nm + 6, ".done") != 0)
                                         continue;
                                     hx = 1;
                                     for(l = 0; l < 2; l++)
@@ -2710,8 +2928,11 @@ function MailRecoverArtifactsRaw(string path) string {
                             }
                             free(mid);
                             mid = nil;
-                        } else if(!(top[i].mode & DMDIR) && strlen(nm) >= 36 &&
-                                  strncmp(nm + 32, ".enc", 4) == 0){
+                        } else if(!(top[i].mode & DMDIR) && strlen(nm) >= 40 &&
+                                  strncmp(nm + 32, ".enc", 4) == 0 &&
+                                  (strcmp(nm + 36, ".tmp") == 0 ||
+                                   strcmp(nm + 36, ".old") == 0 ||
+                                   strcmp(nm + 36, ".done") == 0)){
                             hx = 1;
                             for(l = 0; l < 32; l++)
                                 if(!((nm[l] >= '0' && nm[l] <= '9') ||
@@ -3023,6 +3244,76 @@ function MailExtractRaw(string envelope) string {
     return out;
 }
 
+function MailFlagExistsRaw(string userDir, string mid) bool {
+    bool out;
+    c {
+        char *u = o9_string_cstr(userDir);
+        char *m = o9_string_cstr(mid);
+        char p[1500];
+        out = 0;
+        if(u != nil && m != nil && strlen(m) == 32){
+            snprint(p, sizeof p, "%s/flags/%c%c/%c%c/%s.flag",
+                u, m[0], m[1], m[2], m[3], m);
+            if(access(p, 0) == 0)
+                out = 1;
+        }
+        if(u != nil) free(u);
+        if(m != nil) free(m);
+    }
+    return out;
+}
+
+function MailFlagWriteRaw(string userDir, string mid) int64 {
+    int64 ok;
+    c {
+        char *u = o9_string_cstr(userDir);
+        char *m = o9_string_cstr(mid);
+        char d1[1400], d2[1400], d3[1400], p[1500];
+        int fd;
+
+        ok = -1;
+        if(u != nil && m != nil && strlen(m) == 32){
+            snprint(d1, sizeof d1, "%s/flags", u);
+            fd = create(d1, OREAD, DMDIR|0700);
+            if(fd >= 0) close(fd);
+            snprint(d2, sizeof d2, "%s/%c%c", d1, m[0], m[1]);
+            fd = create(d2, OREAD, DMDIR|0700);
+            if(fd >= 0) close(fd);
+            snprint(d3, sizeof d3, "%s/%c%c", d2, m[2], m[3]);
+            fd = create(d3, OREAD, DMDIR|0700);
+            if(fd >= 0) close(fd);
+            snprint(p, sizeof p, "%s/%s.flag", d3, m);
+            fd = create(p, OWRITE|OTRUNC, 0600);
+            if(fd >= 0){
+                if(write(fd, "1\n", 2) == 2)
+                    ok = 0;
+                close(fd);
+            }
+        }
+        if(u != nil) free(u);
+        if(m != nil) free(m);
+    }
+    return ok;
+}
+
+function MailFlagRemoveRaw(string userDir, string mid) int64 {
+    int64 ok;
+    c {
+        char *u = o9_string_cstr(userDir);
+        char *m = o9_string_cstr(mid);
+        char p[1500];
+        ok = -1;
+        if(u != nil && m != nil && strlen(m) == 32){
+            snprint(p, sizeof p, "%s/flags/%c%c/%c%c/%s.flag",
+                u, m[0], m[1], m[2], m[3], m);
+            ok = remove(p);
+        }
+        if(u != nil) free(u);
+        if(m != nil) free(m);
+    }
+    return ok;
+}
+
 function MailSourceMatchRaw(string envelope, string source) bool {
     bool match;
     c {
@@ -3251,6 +3542,11 @@ class MailDisk {
         return t.take();
     }
 
+    method string dedupVerifyAll(string userDir) {
+        Task<string> t = spawn MailDedupVerifyAllRaw(userDir);
+        return t.take();
+    }
+
     method int64 atomicWrite(string path, string data) {
         Task<int64> t = spawn MailAtomicWriteRaw(path, data);
         return t.take();
@@ -3264,6 +3560,21 @@ class MailDisk {
     method string pageIds(string userDir, string after, int64 want) {
         Task<string> t = spawn MailPageIdsRaw(userDir, after, want);
         return t.take();
+    }
+
+    method bool flagExists(string userDir, string mid) {
+        Task<bool> t = spawn MailFlagExistsRaw(userDir, mid);
+        return t.take();
+    }
+
+    method bool flagWrite(string userDir, string mid) {
+        Task<int64> t = spawn MailFlagWriteRaw(userDir, mid);
+        return t.take() == 0;
+    }
+
+    method bool flagRemove(string userDir, string mid) {
+        Task<int64> t = spawn MailFlagRemoveRaw(userDir, mid);
+        return t.take() >= 0;
     }
 
     method int64 parseDec(string value) {
@@ -3443,6 +3754,10 @@ class MailView {
     private dictionary<string> sealKeys;
     private dictionary<string> dedupKeys;
     private dictionary<int64> dedupRebuilt;
+    // 1 while a bucket write is in flight or failed.  A completed atomic
+    // write leaves the bucket valid, so a clean lock can certify the index
+    // again without reading it.
+    private dictionary<int64> dedupDirty;
     private dictionary<string> pageAfter;
     private dictionary<int64> pageOffset;
     private dictionary<int64> pageLimit;
@@ -3733,8 +4048,15 @@ class MailView {
         if(rows > limit) {
             rows = limit;
         }
-        Task<string> t = spawn MailIndexRowsRaw(ids, rows);
+        Task<string> t = spawn MailPageRowsRaw(ids, rows, userDir(principal));
         return t.take();
+    }
+
+    private method bool markRead(string principal, string mid) {
+        if(!disk.hexId(mid)) {
+            return false;
+        }
+        return disk.flagWrite(userDir(principal), mid);
     }
 
     private method string pageNext(string id, string principal) {
@@ -3927,6 +4249,8 @@ class MailView {
         tree.live("inbox/page.tab", false);
         tree.live("inbox/page.next", false);
         tree.live("inbox/select", true);
+        tree.live("inbox/read", true);
+        tree.live("inbox/flag", false);
         tree.live("inbox/message", false);
         tree.text("inbox/origin", "", false);
         tree.live("inbox/append", true);
@@ -4360,6 +4684,10 @@ class MailView {
         return cat(dedupDir(principal), "/ready");
     }
 
+    private method string dedupCleanPath(string principal) {
+        return cat(dedupDir(principal), "/clean");
+    }
+
     private method string dedupBucketPath(string principal, string bucket) {
         Task<string> t = spawn MailDedupBucketPathRaw(userDir(principal), bucket);
         return t.take();
@@ -4384,24 +4712,46 @@ class MailView {
         return data != nil && cmp(data, "O9DEDUP1\n") == 0;
     }
 
+    // clean marks a bucket set that was verified and has had no interrupted
+    // write since.  It is only trusted as a reason to skip the scan; ready
+    // still controls whether the index exists at all.
+    private method bool dedupCleanOk(string principal) {
+        string data = disk.read(dedupCleanPath(principal), 16);
+        return data != nil && cmp(data, "O9DEDUP1\n") == 0;
+    }
+
+    private method bool dedupWriteClean(string principal) {
+        string dir = dedupDir(principal);
+        if(!disk.privateDir(dir)) {
+            return false;
+        }
+        return disk.atomicWrite(cat(dir, "/clean"), "O9DEDUP1\n") == 0;
+    }
+
+    private method void dedupClearClean(string principal) {
+        dedupRemoveArtifacts(dedupCleanPath(principal));
+    }
+
+    // The hot write path only ever sees the final marker: clean artifacts
+    // from an interrupted certification are resolved by unlock recovery
+    // before any new bucket write runs.
+    private method void dedupDropClean(string principal) {
+        disk.remove(dedupCleanPath(principal));
+    }
+
     private method bool dedupAnyCorrupt(string principal) {
-        string keys = disk.dedupBuckets(userDir(principal));
-        int64 total = len(keys) / 5;
-        int64 i = 0;
-        while(i < total) {
-            string bucket = spawn MailSliceRaw(keys, i * 5, 4).take();
-            string raw = disk.dedupLoad(userDir(principal), bucket);
-            if(raw != nil && cmp(raw, "CORRUPT") == 0) {
-                print("mailfs: dedup bucket ", bucket, " is corrupt\n");
-                return true;
-            }
-            i = i + 1;
+        string bad = disk.dedupVerifyAll(userDir(principal));
+        if(len(bad) > 0) {
+            print("mailfs: dedup bucket ", bad, " is corrupt\n");
+            return true;
         }
         return false;
     }
 
     private method bool dedupWriteBucket(string principal, string bucket,
                                         string data) {
+        dedupDirty.set(principal, 1);
+        dedupDropClean(principal);
         string dir = dedupDir(principal);
         if(!disk.privateDir(dir)) {
             return false;
@@ -4410,7 +4760,13 @@ class MailView {
         if(!disk.privateDir(cat(dir, cat("/", ab)))) {
             return false;
         }
-        return disk.atomicWrite(dedupBucketPath(principal, bucket), data) == 0;
+        if(disk.atomicWrite(dedupBucketPath(principal, bucket), data) != 0) {
+            return false;
+        }
+        // The atomic replacement either kept the old bucket or installed a
+        // structurally valid new one, so the set is certifiable again.
+        dedupDirty.set(principal, 0);
+        return true;
     }
 
     private method bool dedupWriteReady(string principal) {
@@ -4572,6 +4928,7 @@ class MailView {
     private method int64 dedupRebuild(string id, string principal, string key) {
         string dir = dedupDir(principal);
         disk.privateDir(dir);
+        dedupRemoveArtifacts(cat(dir, "/clean"));
         dedupRemoveArtifacts(cat(dir, "/ready"));
         string keys = disk.dedupBuckets(userDir(principal));
         int64 nkeys = len(keys) / 5;
@@ -4628,6 +4985,8 @@ class MailView {
         if(!ready) {
             return -1;
         }
+        dedupDirty.set(principal, 0);
+        dedupWriteClean(principal);
         return indexed;
     }
 
@@ -4705,7 +5064,13 @@ class MailView {
         bool ready = dedupReadyOk(principal);
         bool corrupt = false;
         if(!created && ready) {
-            corrupt = dedupAnyCorrupt(principal);
+            if(!dedupCleanOk(principal)) {
+                corrupt = dedupAnyCorrupt(principal);
+                if(!corrupt) {
+                    dedupDirty.set(principal, 0);
+                    dedupWriteClean(principal);
+                }
+            }
         }
         dedupRebuilt.set(id, 0);
         if(created || !ready || corrupt) {
@@ -4766,6 +5131,19 @@ class MailView {
     }
 
     private method void lockSession(string id) {
+        // A session that verified the index and finished every bucket write
+        // can leave a clean mark for the next unlock.  Re-check after the
+        // write because another session may have started a bucket write in
+        // between; that writer clears the mark first.
+        if(owners.has(id)) {
+            string principal = owners.get(id);
+            if(dedupKeys.has(id) && dedupDirty.get(principal) == 0) {
+                dedupWriteClean(principal);
+                if(dedupDirty.get(principal) != 0) {
+                    dedupClearClean(principal);
+                }
+            }
+        }
         if(vaults.has(id)) {
             Vault v = vaults.get(id);
             v.close();
@@ -4854,6 +5232,15 @@ class MailView {
             string mid = selected.get(id);
             if(!disk.hexId(mid)) { return nil; }
             return folderOf(id, principal, mid);
+        }
+        if(cmp(path, "inbox/flag") == 0) {
+            if(!unlocked(id)) { return nil; }
+            string mid = selected.get(id);
+            if(!disk.hexId(mid)) { return ""; }
+            if(disk.flagExists(userDir(principal), mid)) {
+                return "read\n";
+            }
+            return "unread\n";
         }
         if(cmp(path, "outbox/to") == 0) {
             return cat(outboxTo.get(id), "\n");
@@ -4991,6 +5378,11 @@ class MailView {
             refreshSelected(id);
             return len(text);
         }
+        if(cmp(path, "inbox/read") == 0) {
+            string mid = spawn MailTrimRaw(text).take();
+            if(!markRead(principal, mid)) { return -1; }
+            return len(text);
+        }
         if(cmp(path, "inbox/append") == 0) {
             string current = staged.get(id);
             string next = disk.stage(current, offset, text);
@@ -5101,6 +5493,7 @@ class MailView {
             if(oldSize < 0) { oldSize = 0; }
             quotaEnsure(principal);
             if(disk.remove(encPath) != 0) { return -1; }
+            disk.flagRemove(userDir(principal), mid);
             quotaAdjust(principal, -oldSize);
             if(source != nil && len(source) > 0) {
                 string dk = dedupKeys.get(id);

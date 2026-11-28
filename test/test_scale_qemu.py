@@ -138,6 +138,8 @@ def main():
                                 "/tmp/scale-samples", 1800)
                 print(f"scale-init-ms {seed_ms:.0f}")
 
+                unlock_times = {}
+
                 def start_and_unlock(stage):
                     logname = f"/tmp/scale-mailfs-{stage}.log"
                     guest("/tmp/mailfs scale /tmp/scalestore /tmp/scale-keys.tab "
@@ -155,6 +157,7 @@ def main():
                     guest("cat /tmp/scalemnt/0/view/principal")
                     unlock_ms = timed("echo correct-passphrase-123 "
                                       ">/tmp/scalemnt/0/view/unlock")
+                    unlock_times[stage] = unlock_ms
                     print(f"scale-unlock-ms-{stage} {unlock_ms:.0f}")
                     guest("cat /tmp/scalemnt/0/view/status")
                     return logname
@@ -205,8 +208,21 @@ def main():
                 guest(f"echo scale-hits-50000 `{{grep -c 'dedup hit mid=.*opens=0 unseals=0' {logname}}}")
                 guest(f"echo scale-rebuild-50000 `{{grep -c 'dedup rebuild' {logname}}}")
                 guest(f"cat {logname}")
+                # A clean lock certifies the bucket set, so the next unlock
+                # must not read it.  Every earlier stage is killed instead,
+                # which deliberately leaves the crash path (a full scan).
+                guest("echo lock >/tmp/scalemnt/0/view/lock")
                 stop_mailfs(50000)
                 stages.append(50000)
+
+                logname = start_and_unlock("50000-clean")
+                stop_mailfs(50000)
+
+                # Remove the mark and unlock the same index again: the
+                # difference is exactly the bucket scan the mark skips.
+                guest("rm -f /tmp/scalestore/alice/dedup/clean")
+                logname = start_and_unlock("50000-scan")
+                stop_mailfs(50000)
 
                 log.flush()
                 transcript = logpath.read_text(errors="replace")
@@ -267,6 +283,15 @@ def main():
                 for m in re.finditer(r"(?m)^scale-index-count 50020 index_ms=([\d.]+)",
                                      transcript):
                     print(f"scale-index-50k-ms {float(m.group(1)):.2f}")
+                clean_ms = unlock_times.get("50000-clean")
+                scan_ms = unlock_times.get("50000-scan")
+                if clean_ms is None or scan_ms is None:
+                    raise AssertionError("paired 50k unlock was not measured")
+                print(f"scale-unlock-scan-delta-ms {scan_ms - clean_ms:.0f}")
+                if scan_ms - clean_ms < 300:
+                    raise AssertionError(
+                        "dedup/clean did not skip the bucket scan: "
+                        f"clean={clean_ms:.0f} scan={scan_ms:.0f}")
 
                 if 50000 in bench and 1000 in bench:
                     b1, b50 = bench[1000], bench[50000]

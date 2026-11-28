@@ -76,8 +76,9 @@ source key and raw bytes, so moving mail does not defeat import dedup. Permanent
 deletion is accepted only for a message whose folder is Trash, making the
 two-step delete server-enforced rather than a client convention. Duplicate
 lookup uses the per-user sharded HMAC index described below; the lookup itself
-opens and unseals no message. Client integration for the paged listing files
-and a metadata index remain future work. A digest collision or two identical
+opens and unseals no message. The client uses the paged listing files and
+loads message bodies only when a row is selected; a searchable metadata index
+remains future work. A digest collision or two identical
 deliveries in the same account can coalesce, so a later version should use
 IMAP UID and UIDVALIDITY as the primary source key.
 
@@ -280,11 +281,15 @@ Each bucket starts with `O9DEDUP1\n`
 and holds `<64-hex-tag> <32-hex-mid>\n` lines; at 1,000,000 messages a bucket
 has about 15 lines (~1.5 KB). The tags are keyed PRFs, so the on-disk index
 leaks no source metadata. `<userDir>/dedup/ready` (mode `0600`) containing
-`O9DEDUP1\n` marks the index as initialized.
+`O9DEDUP1\n` marks the index as initialized. `<userDir>/dedup/clean` holds the
+same word and certifies that every bucket was verified and no bucket write was
+in flight when it was written.
 
-**Zero-unseal duplicate detection.** On a normal unlock with `dedup.key.enc`
-and `dedup/ready`, `mailfs` does not scan the mailbox or unseal any message. On
-`inbox/commit` with a non-empty `source`, it computes the tag, reads only
+**Zero-unseal duplicate detection.** On a normal unlock with `dedup.key.enc`,
+`dedup/ready`, and `dedup/clean`, `mailfs` does not scan the mailbox, scan the
+buckets, or unseal any message. Without `dedup/clean` it verifies every bucket
+in one C pass (`MailDedupVerifyAllRaw`) and writes the marker if the set is
+intact. On `inbox/commit` with a non-empty `source`, it computes the tag, reads only
 `<userDir>/dedup/<t0t1>/<t2t3>.idx`, and checks the tag. If the tag maps to a
 `mid` and `msgPath(principal, mid)` still exists, it returns `duplicate <mid>`
 with zero `openEnvelope` calls and zero factotum RSA unseals. A stale entry
@@ -310,9 +315,18 @@ New live files under `/<session>/view/inbox/` provide paging:
 - `page.ctl` (writable) accepts `after <32-hex-mid> <limit>` for a keyset
   cursor, `after - <limit>` for the start, or `<offset> <limit>`. The default
   is `0 100`; `limit` is clamped to `1..1000`.
-- `page.tab` (readable) is an `o9mail_index_v1` page containing at most `limit`
-  rows.
+- `page.tab` (readable) is an `o9mail_page_v2` page containing at most `limit`
+  rows. Each row carries `id`, `kind`, and `flags`; the service does not
+  unseal a message just to list it. The client unseals the rows on the page it
+  displays to fill the from/to/subject/date columns. A searchable metadata
+  index that removes that per-page unseal remains future work.
 - `page.next` (readable) is the last `mid` on the page, or empty at the end.
+- `inbox/read` (writable) takes a `mid` and records it as read.
+- `inbox/flag` (readable) reports `read` or `unread` for the selected message.
+
+Read state is one small file at `<userDir>/flags/<ab>/<cd>/<mid>.flag`; it
+never stores message content. Deleting a message removes its flag. A missing
+flag means unread, so existing mailboxes need no migration.
 
 Because shard names order lexicographically by `ab`/`cd` matching `mid[0..3]`,
 `after <mid> <limit>` skips directly to the shard for that `mid`, reads only
@@ -327,7 +341,9 @@ artifacts, every existing message shard `<userDir>/<ab>/<cd>/`, and every
 existing dedup shard `<userDir>/dedup/<t0t1>/`. It applies the
 `.tmp`/`.done`/`.old` promotion, restore, and cleanup rules to message files
 and buckets, and runs the copy-verified flat-to-shard migration for every
-legacy flat `.enc`.
+legacy flat `.enc`. The walk is artifact-driven: only directory entries whose
+name carries one of those three suffixes are examined, so a mailbox with no
+interrupted write costs one directory read per shard and no per-file stats.
 
 On unlock, if `dedup.key.enc` was newly created, `dedup/ready` is missing, or a
 bucket is corrupt, `mailfs` rebuilds the sharded index across all shards,
@@ -337,6 +353,16 @@ source tag with a read-only unseal and does not rewrite an `O9SEAL3` file, so
 untouched messages keep their format. If `ready` is intact and recovery
 promoted specific `.enc` files, `mailfs` indexes only those promoted files and
 leaves the rest of the mailbox alone.
+
+`dedup/clean` is the fast-unlock mark. A session that verified the index
+removes it before each bucket mutation and writes it again on `lock` when
+every write completed; a rebuild writes it after publishing `ready`.
+Because every bucket replacement goes through `MailAtomicWriteRaw`, a
+completed write leaves the bucket structurally valid. Losing the process
+before `lock` therefore leaves no mark and the next unlock scans; losing it
+after `lock` skips the scan. The mark never replaces `ready`: deleting
+`ready` still forces a rebuild, and damage from outside the service is found
+by the one-pass scan while the mark is absent.
 
 **Verification and scale plan.** `mailfs` logs envelope-open and RSA-unseal
 counts for duplicate hits, promoted files, and rebuilds; a hit logs
@@ -367,8 +393,8 @@ covers that range. Reading a large message therefore costs one chunk of
 plaintext plus the record headers, not the whole message.
 
 Before production, add a cached chunk index so a ranged read does not walk
-every preceding record header, client integration for the paged listing files,
-a metadata index, per-user rate limits, and cleanup of old Trash. The sharded
+every preceding record header, a searchable metadata index, maintained
+per-folder unread counters, per-user rate limits, and cleanup of old Trash. The sharded
 mailbox and per-user bucket index above replace the 128-message cap, the flat
 directory, and the full-mailbox dedup scan. Audit rotation archives old events
 by month; an operator retention policy for that archive remains. Multiuser

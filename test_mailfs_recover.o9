@@ -229,4 +229,20 @@ main {
     r9.await();
     Task<string> q9 = spawn bucketState(d9);
     print("s9=", q9.await(), "\n");
+
+    // 10: one-pass verification accepts a valid bucket and names a bad one
+    string d10 = cat(root, "/s10");
+    File f10 = new File(cat(d10, "/dedup/a1"));
+    f10.mkdirAll();
+    string p10 = cat(d10, "/dedup/a1/b2.idx");
+    wr = writefile(p10, body9);
+    Task<string> v10a = spawn MailDedupVerifyAllRaw(d10);
+    string va = v10a.await();
+    wr = writefile(p10, "O9DEDUP1\nshort\n");
+    Task<string> v10b = spawn MailDedupVerifyAllRaw(d10);
+    string vb = v10b.await();
+    wr = writefile(p10, body9);
+    Task<string> v10c = spawn MailDedupVerifyAllRaw(d10);
+    string vc = v10c.await();
+    print("s10=", va, "|", vb, "|", vc, "\n");
 }

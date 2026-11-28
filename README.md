@@ -10,7 +10,8 @@ It enables standalone 9front nodes to participate directly in the modern federat
 
 The SMTP MTA, DKIM/SPF/DMARC evaluation, zero-knowledge ingress, and the 9P
 mailbox service are implemented and tested on 9front. The `o9mail` client
-reads the inbox, unlocks and locks the vault, shows the RFC 8601 verdicts, and
+reads the inbox a page at a time, marks messages read, unlocks and locks the
+vault, shows the RFC 8601 verdicts, and
 saves and updates drafts, moves messages to Trash, permanently deletes from
 Trash, and sends through `mailfs` when `O9MAIL_VIEW` points at a mounted
 session view; without a view it uses sample data. `o9admin` starts and stops services,
@@ -255,7 +256,11 @@ send again. See `docs/DESIGN.md`.
 > Without a mounted view the client uses four built-in sample messages and a
 > simulated send. With `O9MAIL_VIEW` (or the second argument) pointing at an
 > unlocked mailfs view, the inbox, reader, unlock/lock, and outbox send use
-> the real 9P files. Verdicts are read from the `Authentication-Results`
+> the real 9P files. The list is loaded 50 rows at a time through
+> `inbox/page.ctl`, `inbox/page.tab`, and `inbox/page.next`; Prev/Next move
+> through the keyset pages, and only the 50 rows on the current page are
+> unsealed. Opening a row records it as read through `inbox/read`, and the
+> list marks unread subjects with a leading `*`. Verdicts are read from the `Authentication-Results`
 > header that `smtpd` prepends; imported mail may not carry one. Headless
 > verification never dispatches mail: real sending is enabled only by the
 > interactive `-i` window (or the explicit `viewtest` fixture mode). Delete
@@ -270,7 +275,7 @@ send again. See `docs/DESIGN.md`.
 * **Sovereign Desktop Email Experience**: Full-featured graphical email client built natively in `o9` using Plan 9 `/dev/draw` and `libdraw`. Completely eliminates command-line mail reading while preserving zero-knowledge cryptographic guarantees.
 * **Designing Interfaces (O'Reilly) Architecture**:
   * **Three-Pane Email Reader**:
-    * **Left Pane (Mailboxes / Folders)**: `DrawTable` displaying `Inbox`, `Sent`, `Drafts`, `Trash` with live unread/message count badges.
+    * **Left Pane (Mailboxes / Folders)**: `DrawTable` displaying `Inbox`, `Sent`, `Drafts`, `Trash` with message counts for the loaded page and a leading `*` on unread rows.
     * **Middle Pane (Message Index)**: `DrawTable` with multi-column header (`From` / `To`, `Subject`, `Date`), instantaneous row selection, and keyboard navigation (`j`/`k`).
     * **Right Pane (Message Viewer & Provenance Inspector)**:
       * `DrawPropertySheet`: Formatted header inspection displaying `From`, `To`, `Date`, `Subject`, and RFC 8601 verdicts (`DKIM: pass`, `SPF: pass`, `DMARC: pass`, `O9SEAL3 Zero-Knowledge Guard`).
