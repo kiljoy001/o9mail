@@ -361,6 +361,23 @@ def main():
                     "echo cap-trash `{grep '^Trash ' /tmp/cap-trash-counts.tab}",
                     "echo cap-trash-inbox `{grep '^Inbox ' /tmp/cap-trash-counts.tab}",
                     "echo cap-trash-files `{ls " + shard_files + " | wc -l}",
+                    "rm -f /tmp/o9queue/*",
+                    "/tmp/mail-smtpd smtpd tcp!*!2559 cirno /tmp/keys-alice.tab /tmp/capstore /tmp/capstore/spool >/tmp/cap-smtpd-queue.log >[2=1] &",
+                    "sleep 2",
+                    "echo 'From: sender@cirno' >/tmp/cap-queue.eml",
+                    "echo 'To: alice@cirno' >>/tmp/cap-queue.eml",
+                    "echo 'Subject: cap-queued' >>/tmp/cap-queue.eml",
+                    "echo '' >>/tmp/cap-queue.eml",
+                    "echo 'queued body' >>/tmp/cap-queue.eml",
+                    "O9MAIL_QUEUE_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef /tmp/mail-smtpout smtpout -q /tmp/o9queue -s 10.0.2.15 -p 2562 -d cirno sender@cirno alice@cirno /tmp/cap-queue.eml",
+                    "ls /tmp/o9queue >[2=1]",
+                    "echo cap-queue-sealed `{grep -l 'O9QUEUE2' /tmp/o9queue/*.eml}",
+                    "O9MAIL_QUEUE_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef /tmp/mailq mailq -o /tmp/o9queue -s 10.0.2.15 -p 2559 -d cirno -1",
+                    "echo cap-queue-left `{ls /tmp/o9queue | grep -c 'eml$'}",
+                    "echo cap-queue-plain `{ls /tmp/o9queue | grep -c 'plain$'}",
+                    "cat /tmp/mailmnt/0/view/inbox/counts.tab >/tmp/cap-queue-counts.tab",
+                    "echo cap-queue-inbox `{grep '^Inbox ' /tmp/cap-queue-counts.tab}",
+                    "cat /tmp/cap-smtpd-queue.log",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/test_queuecrypt.6 /tmp/o9mail/test_queuecrypt.c",
                     "6l -o /tmp/queue-test /tmp/o9mail/test_queuecrypt.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "ls -l /tmp/queue-test >[2=1]",
@@ -477,6 +494,16 @@ def main():
                     raise AssertionError(
                         f"mailfs memory did not stay flat across 300 reads: "
                         f"min={lo}KB max={hi}KB delta={hi-lo}KB")
+                if not re.search(r"cap-queue-sealed /tmp/o9queue/\S+\.eml", transcript):
+                    raise AssertionError("queued entry was not sealed")
+                if not has_line("cap-queue-left 0"):
+                    raise AssertionError("mailq left the sealed entry behind")
+                if not has_line("cap-queue-plain 0"):
+                    raise AssertionError("mailq left a plaintext temporary")
+                if not has_line("cap-queue-inbox Inbox 300 300"):
+                    raise AssertionError("queued delivery did not reach the mailbox")
+                if "mailq: delivered 1 message(s)" not in transcript:
+                    raise AssertionError("mailq did not report one delivery")
 
                 for line in transcript.splitlines():
                     if line.startswith("term% "):
