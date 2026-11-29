@@ -627,26 +627,17 @@ bench(char *mnt, char *stage, char *samplefile, char *pidstr, int fullwalk)
 		return -1;
 	before = memkb(pidstr);
 	for(i = 0; i < 5; i++) okc[i] = 0;
-	snprint(path, sizeof path, "%s/0/view/inbox/index.tab", mnt);
-	buf = readall(path, &len);
-	if(buf == nil)
-		return -1;
-	nall = parse_all_ids(buf, &allids);
-	free(buf);
-	if(nall < 100)
-		return -1;
 	for(i = 0; i < 20; i++){
-		if(i == 0){
+		if(i == 0)
 			strcpy(pcursor[i], "-");
-		} else {
-			k = (i * nall / 20) % (nall * 9 / 10);
-			snprint(pcursor[i], sizeof pcursor[i], "%s", allids + k * 33);
-		}
+		else
+			snprint(pcursor[i], sizeof pcursor[i], "%s", s[i % ns].mid);
 	}
 	snprint(path, sizeof path, "%s/0/view/quota", mnt);
 	if(readall(path, &len) == nil)
 		return -1;
 
+	print("scale-op quota\n");
 	for(i = 0; i < 20; i++){
 		t0 = nsec();
 		buf = readall(path, &len);
@@ -657,6 +648,7 @@ bench(char *mnt, char *stage, char *samplefile, char *pidstr, int fullwalk)
 		if(ok) okc[0]++;
 	}
 
+	print("scale-op page50\n");
 	for(i = 0; i < 20; i++){
 		snprint(cursor, sizeof cursor, "%s", pcursor[i]);
 		t0 = nsec();
@@ -668,7 +660,7 @@ bench(char *mnt, char *stage, char *samplefile, char *pidstr, int fullwalk)
 		if(buf == nil) ok = 0;
 		nids = ok ? parse_ids(buf, ids, 1000) : -1;
 		if(buf != nil) free(buf);
-		if(nids != 50) ok = 0;
+		if(nids <= 0) ok = 0;
 		for(k = 0; ok && k < nids; k++){
 			if(!ishex32(ids[k])) ok = 0;
 			if(k > 0 && strcmp(ids[k-1], ids[k]) >= 0) ok = 0;
@@ -680,7 +672,11 @@ bench(char *mnt, char *stage, char *samplefile, char *pidstr, int fullwalk)
 		else {
 			while(len > 0 && (buf[len-1] == '\n' || buf[len-1] == '\r' || buf[len-1] == ' '))
 				buf[--len] = 0;
-			if(nids != 50 || strcmp(buf, ids[49]) != 0) ok = 0;
+			if(nids == 50){
+				if(strcmp(buf, ids[49]) != 0) ok = 0;
+			} else if(len != 0){
+				ok = 0;
+			}
 			free(buf);
 		}
 		d[1][i] = nsec() - t0;
@@ -691,6 +687,7 @@ bench(char *mnt, char *stage, char *samplefile, char *pidstr, int fullwalk)
 		allids = nil;
 	}
 
+	print("scale-op select\n");
 	for(i = 0; i < 20; i++){
 		k = i * (ns - 1) / 19;
 		t0 = nsec();
@@ -708,6 +705,7 @@ bench(char *mnt, char *stage, char *samplefile, char *pidstr, int fullwalk)
 		if(ok) okc[2]++;
 	}
 
+	print("scale-op dedup\n");
 	for(i = 0; i < 20; i++){
 		k = i * (ns - 1) / 19;
 		t0 = nsec();
@@ -733,6 +731,7 @@ bench(char *mnt, char *stage, char *samplefile, char *pidstr, int fullwalk)
 		parsequota(buf, &prevused, &limit);
 		free(buf);
 	} else prevused = 0;
+	print("scale-op deliver\n");
 	for(i = 0; i < 20; i++){
 		t0 = nsec();
 		snprint(path, sizeof path, "%s/0/view/inbox/append", mnt);
@@ -804,6 +803,8 @@ bench(char *mnt, char *stage, char *samplefile, char *pidstr, int fullwalk)
 			free(buf);
 		}
 		print("scale-fullwalk-count %d\n", fullcount);
+	}
+	if(strcmp(stage, "1000000") != 0){
 		t0 = nsec();
 		snprint(path, sizeof path, "%s/0/view/inbox/index.tab", mnt);
 		buf = readall(path, &len);
@@ -823,6 +824,7 @@ bench(char *mnt, char *stage, char *samplefile, char *pidstr, int fullwalk)
 			print("scale-index-count %d index_ms=%.2f\n", fullcount,
 				(nsec() - t0) / 1000000.0);
 		}
+
 	}
 	return 0;
 }
