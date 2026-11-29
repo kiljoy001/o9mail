@@ -133,6 +133,11 @@ def main():
                 ):
                     guest(command, 900 if "mk libo9" in command else 300)
 
+                if os.environ.get("O9MAIL_SCALE_1M") == "1":
+                    # /tmp is ramfs; one million messages must live on disk.
+                    guest("mkdir /usr/glenda/scalestore")
+                    guest("bind /usr/glenda/scalestore /tmp/scalestore")
+
                 seed_ms = timed("/tmp/scale-seed init /tmp/scalestore alice "
                                 "correct-passphrase-123 1000 /tmp/scale-dedup.hex "
                                 "/tmp/scale-samples", 1800)
@@ -224,6 +229,19 @@ def main():
                 logname = start_and_unlock("50000-scan")
                 stop_mailfs(50000)
 
+                if os.environ.get("O9MAIL_SCALE_1M") == "1":
+                    add_ms = timed("/tmp/scale-seed add /tmp/scalestore alice "
+                                   "correct-passphrase-123 50020 999999 "
+                                   "/tmp/scale-dedup.hex /tmp/scale-samples", 3600)
+                    print(f"scale-add-1000000-ms {add_ms:.0f}")
+                    logname = start_and_unlock(1000000)
+                    bench_cmd = ("pid=`{cat /tmp/scale-mailfs.pid}; "
+                                 "/tmp/scale-seed bench /tmp/scalemnt 1000000 "
+                                 "/tmp/scale-samples $pid 1")
+                    guest(bench_cmd, 3600)
+                    guest(f"cat {logname}")
+                    stop_mailfs(1000000)
+
                 log.flush()
                 transcript = logpath.read_text(errors="replace")
 
@@ -298,6 +316,23 @@ def main():
                     for op in ("deliver", "dedup", "select_read", "page50", "quota"):
                         if b1[op] > 0:
                             print(f"ratio-{op}-50k-over-1k {b50[op]/b1[op]:.2f}")
+
+                if os.environ.get("O9MAIL_SCALE_1M") == "1":
+                    b1m = bench.get(1000000)
+                    if b1m is None:
+                        raise AssertionError("1M benchmark did not report")
+                    if b1m["ok"] != [20, 20, 20, 20, 20]:
+                        raise AssertionError(
+                            f"1M operation failures: {b1m['ok']}")
+                    if not re.search(r"(?m)^scale-fullwalk-count 1\d{6}\r?$",
+                                     transcript):
+                        raise AssertionError("1M full walk did not finish")
+                    if not re.search(r"(?m)^scale-index-count 1\d{6} index_ms=",
+                                     transcript):
+                        raise AssertionError("1M index.tab did not list the mailbox")
+                    print("O9MAIL SCALE 1M PASS: "
+                          f"page50={b1m['page50']:.2f}ms "
+                          f"mem={b1m['mem_after']}KB")
 
                 print("O9MAIL SCALE PASS: 1000, 10000, 50000 messages")
             except Exception:
