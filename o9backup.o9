@@ -1,0 +1,177 @@
+// Ciphertext backup: copy the mailbox tree without opening any message and
+// write a SHA-256 manifest.  Live .tmp/.done/.old artifacts and lock files
+// are skipped.  The destination can be read by the same mailfs later.
+
+import "stdlib/process.o9";
+import "stdlib/string.o9";
+
+function BackupTreeRaw(string srcRoot, string dstRoot) int64 {
+    use { sec }
+    int64 files;
+    c {
+        typedef struct Item Item;
+        struct Item {
+            char *s;
+            char *d;
+        };
+        Item *stk = nil;
+        int sp = 0, cap = 0;
+        char manifest[1600], line[2200];
+        char *buf;
+        char hex[65];
+        uchar dig[32];
+        char *src = o9_string_cstr(srcRoot);
+        char *dst = o9_string_cstr(dstRoot);
+        int mfd, i, n, fd, ofd;
+        vlong total;
+        Dir *ents, *dd;
+
+        files = 0;
+        buf = malloc(65536);
+        if(src != nil && dst != nil && buf != nil){
+            create(dst, OREAD, DMDIR|0700);
+            snprint(manifest, sizeof manifest, "%s/MANIFEST", dst);
+            mfd = create(manifest, OWRITE|OTRUNC, 0600);
+            cap = 256;
+            stk = malloc(cap * sizeof(Item));
+            if(stk != nil && mfd >= 0){
+                stk[sp].s = smprint("%s", src);
+                stk[sp].d = smprint("%s", dst);
+                if(stk[sp].s != nil && stk[sp].d != nil){
+                    sp = 1;
+                } else {
+                    free(stk[sp].s);
+                    free(stk[sp].d);
+                }
+                while(sp > 0){
+                    Item it = stk[--sp];
+                    dd = dirstat(it.s);
+                    if(dd == nil){
+                        free(it.s);
+                        free(it.d);
+                        continue;
+                    }
+                    if(dd->mode & DMDIR){
+                        create(it.d, OREAD, DMDIR|0700);
+                        fd = open(it.s, OREAD);
+                        if(fd >= 0){
+                            n = dirreadall(fd, &ents);
+                            close(fd);
+                            if(n > 0 && ents != nil){
+                                for(i = 0; i < n; i++){
+                                    char *nm = ents[i].name;
+                                    vlong nl = strlen(nm);
+                                    char *cs, *cd;
+                                    if(nl >= 4 && (strcmp(nm + nl - 4, ".tmp") == 0 ||
+                                                   strcmp(nm + nl - 4, ".old") == 0))
+                                        continue;
+                                    if(nl >= 5 && strcmp(nm + nl - 5, ".done") == 0)
+                                        continue;
+                                    if(strcmp(nm, "quota.lock") == 0 ||
+                                       (nl >= 5 && strcmp(nm + nl - 5, ".lock") == 0))
+                                        continue;
+                                    cs = smprint("%s/%s", it.s, nm);
+                                    cd = smprint("%s/%s", it.d, nm);
+                                    if(cs == nil || cd == nil){
+                                        free(cs);
+                                        free(cd);
+                                        continue;
+                                    }
+                                    if(sp == cap){
+                                        Item *ns = realloc(stk, 2 * cap * sizeof(Item));
+                                        if(ns == nil){
+                                            free(cs);
+                                            free(cd);
+                                            continue;
+                                        }
+                                        stk = ns;
+                                        cap *= 2;
+                                    }
+                                    stk[sp].s = cs;
+                                    stk[sp].d = cd;
+                                    sp++;
+                                }
+                            }
+                            free(ents);
+                        }
+                        free(dd);
+                    } else {
+                        int in = open(it.s, OREAD);
+                        int out = create(it.d, OWRITE|OTRUNC, dd->mode & 0777);
+                        DigestState *st = nil;
+                        int ok = in >= 0 && out >= 0;
+                        if(ok){
+                            st = sha2_256((uchar*)"", 0, nil, nil);
+                            if(st == nil)
+                                ok = 0;
+                        }
+                        total = 0;
+                        while(ok){
+                            vlong r = read(in, buf, sizeof buf);
+                            if(r < 0){
+                                ok = 0;
+                                break;
+                            }
+                            if(r == 0)
+                                break;
+                            if(write(out, buf, r) != r){
+                                ok = 0;
+                                break;
+                            }
+                            sha2_256((uchar*)buf, r, nil, st);
+                            total += r;
+                        }
+                        if(ok)
+                            sha2_256(nil, 0, dig, st);
+                        if(in >= 0) close(in);
+                        if(out >= 0) close(out);
+                        if(ok){
+                            for(i = 0; i < 32; i++)
+                                snprint(hex + 2*i, 3, "%.2x", dig[i]);
+                            hex[64] = 0;
+                            snprint(line, sizeof line, "%s %lo %s\n", hex,
+                                (long)(dd->mode & 0777),
+                                it.d + strlen(dst) + 1);
+                            if(write(mfd, line, strlen(line)) == strlen(line))
+                                files++;
+                        }
+                        free(dd);
+                    }
+                    free(it.s);
+                    free(it.d);
+                }
+            }
+            if(stk != nil) free(stk);
+            if(mfd >= 0) close(mfd);
+            free(src);
+            free(dst);
+            free(buf);
+        }
+    }
+    return files;
+}
+
+main {
+    Task<string> a1 = spawn ProcessArgRaw(1);
+    string first = a1.await();
+    Task<string> a2 = spawn ProcessArgRaw(2);
+    string second = a2.await();
+    Task<string> a3 = spawn ProcessArgRaw(3);
+    string third = a3.await();
+    string src = first;
+    string dst = second;
+    if(cmp(first, "o9backup") == 0) {
+        src = second;
+        dst = third;
+    }
+    if(src == nil || len(src) == 0 || dst == nil || len(dst) == 0) {
+        print("usage: o9backup [o9backup] <mailRoot> <destRoot>\n");
+    } else {
+        Task<int64> t = spawn BackupTreeRaw(src, dst);
+        int64 n = t.take();
+        print("o9backup: files=", intstr(n), " dest=", dst, "\n");
+        if(n <= 0) {
+            print("o9backup: nothing copied\n");
+        }
+    }
+}

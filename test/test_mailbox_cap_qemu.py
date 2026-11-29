@@ -33,7 +33,7 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="o9mail-cap-") as temporary:
         work = Path(temporary)
-        for name in ("mailfs", "enroll", "respond", "smtpd", "smtpout", "test_rate"):
+        for name in ("mailfs", "enroll", "respond", "smtpd", "smtpout", "test_rate", "o9backup", "test_auth"):
             with (work / f"{name}.c").open("w") as output:
                 subprocess.run([str(O9 / "o9c/o9c"), f"{name}.o9"],
                                cwd=PROJECT, stdout=output, check=True)
@@ -54,7 +54,7 @@ def main():
         runtime = ("mkfile", "o9.h", "o9_runtime.c", "o9_filetree.c",
                    "o9_view.c", "o9_tab_discard.c", "o9_crypto.c",
                    "monocypher.c", "monocypher.h", "o9_dispatch_amd64.s")
-        for name in ("mailfs.c", "enroll.c", "respond.c", "smtpd.c", "smtpout.c", "test_rate.c"):
+        for name in ("mailfs.c", "enroll.c", "respond.c", "smtpd.c", "smtpout.c", "test_rate.c", "o9backup.c", "test_auth.c"):
             subprocess.run(["mcopy", "-i", fat, str(work / name),
                             f"::o9mail/{name}"], check=True)
         for name in runtime:
@@ -142,13 +142,18 @@ def main():
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/smtpd.6 /tmp/o9mail/smtpd.c",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/smtpout.6 /tmp/o9mail/smtpout.c",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/test_rate.6 /tmp/o9mail/test_rate.c",
+                    "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/o9backup.6 /tmp/o9mail/o9backup.c",
+                    "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/test_auth.6 /tmp/o9mail/test_auth.c",
                     "6l -o /tmp/mailfs /tmp/o9mail/mailfs.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/mail-enroll /tmp/o9mail/enroll.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/mail-respond /tmp/o9mail/respond.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/mail-smtpd /tmp/o9mail/smtpd.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/mail-smtpout /tmp/o9mail/smtpout.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/rate-test /tmp/o9mail/test_rate.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
+                    "6l -o /tmp/o9backup-bin /tmp/o9mail/o9backup.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
+                    "6l -o /tmp/auth-test /tmp/o9mail/test_auth.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "/tmp/rate-test rate-test",
+                    "/tmp/auth-test auth-test",
                     "mkdir /tmp/capstore", "chmod 700 /tmp/capstore",
                     "auth/rsagen -b 2048 -t 'service=appuser app=o9mail appuser=alice hash=sha256' >/tmp/cap-alice.key",
                     "cat /tmp/cap-alice.key >/mnt/factotum/ctl",
@@ -170,6 +175,9 @@ def main():
                     "echo CAP-BULK-290",
                     "cat /tmp/mailmnt/0/view/inbox/index.tab >/tmp/cap-index-290.tab",
                     "echo cap-count-290 `{grep -c '^id=' /tmp/cap-index-290.tab}",
+                    "/tmp/o9backup-bin o9backup /tmp/capstore /tmp/capbackup",
+                    "echo cap-backup-cmp `{cmp /tmp/capstore/alice/quota.used /tmp/capbackup/alice/quota.used && echo OK}",
+                    "echo cap-backup-manifest `{wc -l < /tmp/capbackup/MANIFEST}",
                     "cat /tmp/mailmnt/0/view/inbox/counts.tab >/tmp/cap-counts-290.tab",
                     "echo cap-counts-290 `{grep '^Inbox ' /tmp/cap-counts-290.tab}",
                     "echo 'after - 5' >/tmp/mailmnt/0/view/inbox/page.ctl",
@@ -359,6 +367,12 @@ def main():
                     return re.search(r"(?m)^" + re.escape(text) + r"\r?$",
                                      transcript) is not None
 
+                if not re.search(r"(?m)^o9backup: files=[1-9][0-9]*", transcript):
+                    raise AssertionError("backup copied no files")
+                if not has_line("cap-backup-cmp OK"):
+                    raise AssertionError("backup copy differs from the source")
+                if not has_line("AUTH PASS"):
+                    raise AssertionError("submission verifier check failed")
                 if not has_line("RATE PASS"):
                     raise AssertionError("rate limiter burst/reject/disabled check failed")
                 if "state=verified" not in transcript:

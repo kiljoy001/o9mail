@@ -359,6 +359,20 @@ format has no sidecar; the first `inbox/message` read writes one, and the
 client opens only those `meta=0` rows once. A missing or damaged sidecar is
 not an error: the row still lists with empty fields and `meta=0`.
 
+**Submission AUTH.** `o9passwd` writes
+`<mailRoot>/<local>/submission.pass`, a `0600` verifier of salt, iterated
+HMAC-SHA256, and the round count; the password itself is never stored. With
+`O9MAIL_AUTH=1`, `smtpd` advertises `AUTH PLAIN LOGIN`, verifies the presented
+password against that file, and binds `MAIL FROM` to
+`<authenticated-local>@<domain>`. Authentication does not enable relaying:
+`RCPT TO` still accepts only the local domain and enrolled local parts.
+
+**Backup.** `o9backup` copies a mailbox tree without opening a message,
+skips live `.tmp`/`.done`/`.old` artifacts and lock files, preserves modes,
+and writes `MANIFEST` with a SHA-256 and mode for every file. The result is
+the same ciphertext a running `mailfs` uses, so a restore is a copy back
+into place while `mailfs` is stopped.
+
 **Trash retention.** Moving a message to Trash writes
 `<userDir>/trash/<ab>/<cd>/<mid>` with the entry epoch; moving it out or
 deleting it removes that marker. With `O9MAIL_TRASH_DAYS` positive, unlock

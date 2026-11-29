@@ -100,6 +100,7 @@ send again. See `docs/DESIGN.md`.
 * **Size handling**: `MAIL FROM ... SIZE=` above the advertised limit (250 MiB default) is rejected immediately with `552`, and DATA is streamed with the same bound.
 * **Mailbox quota**: `O9MAIL_QUOTA` (bytes, default 1 GiB, `0` disables) caps each recipient's stored message bytes. Before delivering a transaction, `smtpd` checks every vault recipient and returns `552 5.2.2 Mailbox full` if any would exceed it, auditing `quota-reject`.
 * **Admission rate limits**: `O9MAIL_RATE_IP` and `O9MAIL_RATE_RCPT` set per-minute token buckets per client and per local recipient, `O9MAIL_RATE_BURST` the bucket size, and `O9MAIL_RATE_DIR` the shared on-disk state; over-limit transactions get `452 4.7.0`.
+* **Submission AUTH**: with `O9MAIL_AUTH=1`, `EHLO` advertises `AUTH PLAIN LOGIN`. The verifier is set by `o9passwd o9passwd <mailRoot> <local>` (password on stdin) and checked with a salted, iterated HMAC-SHA256; an authenticated session's `MAIL FROM` must be `<principal>@<domain>`.
 * **Streaming pipeline**: DKIM body hashing, message sealing, and spool copies read the spool file in bounded chunks, so accepting a large message does not require holding it as one string.
 * **Zero-Knowledge Ingress (`O9SEAL3`)**: Generates an ephemeral 256-bit symmetric key, encrypts each 1 MiB plaintext chunk with **Monocypher XChaCha20-Poly1305**, seals the ephemeral key with the recipient's enrolled RSA-2048 public key via **`libsec` PKCS #1 v1.5**, and persists to disk. Once sealed, the server process cannot read the plaintext back.
 

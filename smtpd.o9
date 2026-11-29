@@ -6,6 +6,7 @@ import "security.o9";
 import "smtpclient.o9";
 import "counts.o9";
 import "ratelimit.o9";
+import "submission.o9";
 
 // Low-level network, crypto, and filesystem primitives for RFC 5321 SMTP server
 // with zero-knowledge hybrid public-key sealing.
@@ -709,6 +710,63 @@ function SmtpEnvStrRaw(string name, string def) string {
     return out;
 }
 
+
+function SmtpB64Raw(string s) string {
+    string out;
+    c {
+        char *in = o9_string_cstr(s);
+        uchar *buf;
+        int n, r;
+        out = o9_string_from_c("");
+        if(in != nil){
+            n = strlen(in);
+            buf = malloc(n + 1);
+            if(buf != nil){
+                r = dec64(buf, n, in, n);
+                if(r > 0){
+                    o9_string_release(out);
+                    out = o9_string_new((char*)buf, r);
+                }
+                free(buf);
+            }
+            free(in);
+        }
+    }
+    return out;
+}
+
+function SmtpPlainPartsRaw(string dec) string {
+    string out;
+    c {
+        char *p = o9_string_data(dec);
+        vlong n = o9_string_len(dec), i, us, ue, ps;
+        out = o9_string_from_c("");
+        if(p != nil && n > 2){
+            i = 0;
+            while(i < n && p[i] != 0) i++;
+            if(i < n) i++;
+            us = i;
+            while(i < n && p[i] != 0) i++;
+            ue = i;
+            if(i < n) i++;
+            ps = i;
+            if(ue > us && ps <= n){
+                char *r = malloc((ue - us) + 1 + (n - ps) + 1);
+                if(r != nil){
+                    memmove(r, p + us, ue - us);
+                    r[ue - us] = '\n';
+                    memmove(r + (ue - us) + 1, p + ps, n - ps);
+                    r[(ue - us) + 1 + (n - ps)] = 0;
+                    o9_string_release(out);
+                    out = o9_string_new(r, (ue - us) + 1 + (n - ps));
+                    free(r);
+                }
+            }
+        }
+    }
+    return out;
+}
+
 function SmtpPrivateDirRaw(string path) int64 {
     int64 ok;
     c {
@@ -1279,6 +1337,10 @@ class SmtpSession {
     private int64 rateRcpt;
     private int64 rateBurst;
     private string rateDir;
+    private bool authEnabled;
+    private string authUser;
+    private int64 authState;
+    private string authName;
     private string certPath;
     private bool tlsActive;
     private int64 maxBytes;
@@ -1321,6 +1383,11 @@ class SmtpSession {
         Task<string> rateDirTask = spawn SmtpEnvStrRaw("O9MAIL_RATE_DIR",
             "/tmp/o9mail-rate");
         rateDir = rateDirTask.await();
+        Task<int64> authTask = spawn SmtpEnvIntRaw("O9MAIL_AUTH", 0);
+        authEnabled = authTask.await() != 0;
+        authUser = "";
+        authState = 0;
+        authName = "";
         tlsActive = false;
         sessionState = 0; // 0 = GREET, 1 = READY, 2 = MAIL, 3 = RCPT
         heloName = "";
@@ -1945,6 +2012,26 @@ class SmtpSession {
         if(len(trimmed) == 0) {
             return true;
         }
+        if(authState == 1 || authState == 2) {
+            Task<string> decTask = spawn SmtpB64Raw(trimmed);
+            string dec = decTask.take();
+            if(authState == 1) {
+                authName = dec;
+                authState = 2;
+                write("334 UGFzc3dvcmQ6");
+            } else {
+                Task<int64> ck = spawn SubmissionCheckRaw(mailRoot, authName, dec);
+                int64 ok = ck.await();
+                authState = 0;
+                if(ok == 1) {
+                    authUser = authName;
+                    write("235 2.7.0 Authentication successful");
+                } else {
+                    write("535 5.7.8 Authentication failed");
+                }
+            }
+            return true;
+        }
 
         String s = new String(trimmed);
         string lower = s.lower();
@@ -1987,9 +2074,47 @@ class SmtpSession {
             if(len(certPath) > 0 && !tlsActive) {
                 write("250-STARTTLS");
             }
+            if(authEnabled) {
+                write("250-AUTH PLAIN LOGIN");
+            }
             write("250-8BITMIME");
             write("250-ENHANCEDSTATUSCODES");
             write("250 HELP");
+            return true;
+        }
+
+        if(low.startsWith("auth")) {
+            if(!authEnabled) {
+                write("502 5.5.1 Authentication not enabled");
+                return true;
+            }
+            if(low.startsWith("auth plain")) {
+                string b64 = s.field(" ", 2);
+                Task<string> decTask = spawn SmtpB64Raw(b64);
+                string dec = decTask.take();
+                Task<string> pairTask = spawn SmtpPlainPartsRaw(dec);
+                string pair = pairTask.take();
+                if(len(pair) == 0) {
+                    write("501 5.5.4 Malformed AUTH PLAIN");
+                    return true;
+                }
+                String ps = new String(pair);
+                string user = ps.line(0);
+                string word = ps.line(1);
+                Task<int64> ck = spawn SubmissionCheckRaw(mailRoot, user, word);
+                if(ck.await() == 1) {
+                    authUser = user;
+                    write("235 2.7.0 Authentication successful");
+                } else {
+                    write("535 5.7.8 Authentication failed");
+                }
+            } else if(low.startsWith("auth login")) {
+                authName = "";
+                authState = 1;
+                write("334 VXNlcm5hbWU6");
+            } else {
+                write("504 5.5.4 Unsupported authentication mechanism");
+            }
             return true;
         }
 
@@ -2040,6 +2165,11 @@ class SmtpSession {
             }
             string from = extractAddress(trimmed);
             sender = from;
+            if(len(authUser) > 0 &&
+               cmp(sender, cat(authUser, cat("@", domain))) != 0) {
+                write("553 5.7.1 Sender must match the authenticated user");
+                return true;
+            }
             if(rateIp > 0) {
                 Task<string> rk = spawn RateKeyRaw(cat("ip:", clientIp));
                 string rateKey = rk.await();

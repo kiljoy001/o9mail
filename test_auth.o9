@@ -1,0 +1,21 @@
+// Offline check for the submission password verifier.
+import "submission.o9";
+
+main {
+    string root = "/tmp/o9auth-test";
+    Task<int64> s = spawn SubmissionSetRaw(root, "alice", "secret");
+    if(s.await() != 0) {
+        print("AUTH FAIL\n");
+    } else {
+        Task<int64> a = spawn SubmissionCheckRaw(root, "alice", "secret");
+        Task<int64> b = spawn SubmissionCheckRaw(root, "alice", "wrong");
+        int64 va = a.await();
+        int64 vb = b.await();
+        print("AUTH good=", intstr(va), " bad=", intstr(vb), "\n");
+        if(va == 1 && vb == 0) {
+            print("AUTH PASS\n");
+        } else {
+            print("AUTH FAIL\n");
+        }
+    }
+}

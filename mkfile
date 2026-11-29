@@ -14,6 +14,8 @@ TARG=\
 	respond\
 	upas-sync\
 	o9report\
+	o9backup\
+	o9passwd\
 
 all:V: $TARG
 
@@ -49,6 +51,12 @@ upas-sync: upas-sync.$O
 
 o9report: o9report.$O
 	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a
+
+o9backup: o9backup.$O
+	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a
+
+o9passwd: o9passwd.$O
+	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a
 
 test_sec: test_sec.$O
 	$LD -o $target $prereq /usr/scott/lib/o9/libo9.a /amd64/lib/libsec.a /amd64/lib/libmp.a /amd64/lib/libndb.a

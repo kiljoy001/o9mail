@@ -1,0 +1,34 @@
+// Set a submission password verifier for one local user.  The password is
+// read from standard input so it does not appear in the process arguments.
+import "stdlib/process.o9";
+import "stdlib/string.o9";
+import "stdlib/file.o9";
+import "submission.o9";
+
+main {
+    Task<string> a1 = spawn ProcessArgRaw(1);
+    string mode = a1.await();
+    Task<string> a2 = spawn ProcessArgRaw(2);
+    string root = a2.await();
+    Task<string> a3 = spawn ProcessArgRaw(3);
+    string local = a3.await();
+    if(cmp(mode, "o9passwd") != 0 || root == nil || len(root) == 0 ||
+       local == nil || len(local) == 0) {
+        print("usage: o9passwd o9passwd <mailRoot> <local>  (password on stdin)\n");
+    } else {
+        string raw = readfile("/fd/0");
+        if(raw == nil) {
+            print("o9passwd: cannot read password from stdin\n");
+        } else {
+            String s = new String(raw);
+            string pw = s.line(0);
+            if(pw == nil) { pw = ""; }
+            Task<int64> t = spawn SubmissionSetRaw(root, local, pw);
+            if(t.await() == 0) {
+                print("o9passwd: verifier written for ", local, "\n");
+            } else {
+                print("o9passwd: failed\n");
+            }
+        }
+    }
+}
