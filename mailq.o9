@@ -1,5 +1,6 @@
 import "stdlib/process.o9";
 import "stdlib/string.o9";
+import "queuecrypt.o9";
 import "smtpclient.o9";
 import "security.o9";
 
@@ -384,11 +385,12 @@ function MailqBounceText(string domain, string sender, string rcpt, string err, 
 
 // Process one queued message.  Returns 0 when skipped, 1 when delivered,
 // 2 when rescheduled, and 3 when failed/bounced.
-function MailqOneRaw(string spool, string id, string smarthost, int64 port, string domain, int64 maxAttempts, string pinFile) int64 {
+
+function MailqOneInner(string spool, string id, string smarthost, int64 port, string domain, int64 maxAttempts, string pinFile, string msgPath) int64 {
     int64 result;
     result = 0;
 
-    string path = cat(cat(cat(spool, "/"), id), ".eml");
+    string path = msgPath;
     string statePath = cat(cat(cat(spool, "/"), id), ".state");
 
     Task<int64> exists = spawn MailqExistsRaw(path);
@@ -622,6 +624,37 @@ function MailqOneRaw(string spool, string id, string smarthost, int64 port, stri
     wroteState.take();
     print("mailq: retry ", id, " in ", delay, "s (attempt ", attempts, "): ", err, "\n");
     return 2;
+}
+
+// Decrypt a sealed entry to a private temporary for the duration of one
+// attempt, then remove it.  A delivered or failed entry also removes the
+// sealed original; a reschedule keeps it.
+function MailqOneRaw(string spool, string id, string smarthost, int64 port, string domain, int64 maxAttempts, string pinFile) int64 {
+    string eml = cat(cat(cat(spool, "/"), id), ".eml");
+    Task<int64> sealed = spawn QueueSealedRaw(eml);
+    if(sealed.take() != 1) {
+        Task<int64> r = spawn MailqOneInner(spool, id, smarthost, port, domain,
+            maxAttempts, pinFile, eml);
+        return r.take();
+    }
+    Task<string> kt = spawn QueueKeyForPathRaw(eml);
+    string key = kt.take();
+    string plain = cat(cat(cat(spool, "/"), "."), cat(id, ".plain"));
+    Task<int64> d = spawn QueueOpenFileRaw(eml, plain, key);
+    if(d.take() != 0) {
+        print("mailq: cannot decrypt ", eml, "\n");
+        return 3;
+    }
+    Task<int64> r = spawn MailqOneInner(spool, id, smarthost, port, domain,
+        maxAttempts, pinFile, plain);
+    int64 rc = r.take();
+    Task<int64> rm = spawn MailqRemoveRaw(plain);
+    rm.take();
+    if(rc != 0) {
+        Task<int64> re = spawn MailqRemoveRaw(eml);
+        re.take();
+    }
+    return rc;
 }
 
 function MailqRunRaw(string spool, string smarthost, int64 port, string domain, int64 maxAttempts, string pinFile) int64 {

@@ -1,5 +1,6 @@
 import "stdlib/process.o9";
 import "stdlib/string.o9";
+import "queuecrypt.o9";
 
 function SmtpDateRaw() string {
     string out;
@@ -738,7 +739,19 @@ function SmtpQueueWriteRaw(string queueDir, string id, string sender, string rcp
     return out;
 }
 
-function SmtpQueueWriteFileRaw(string queueDir, string id, string sender, string rcpt, string path, int64 bodyOffset) int64 {
+
+// Write the queue entry, then seal it at rest when a queue key is set.
+function SmtpQueueRemoveRaw(string path) int64 {
+    int64 ok;
+    c {
+        char *p = o9_string_cstr(path);
+        ok = -1;
+        if(p != nil){ ok = remove(p); free(p); }
+    }
+    return ok;
+}
+
+function SmtpQueueWritePlainRaw(string queueDir, string id, string sender, string rcpt, string path, int64 bodyOffset) int64 {
     int64 out;
     c {
         char *dir, *mid, *s, *r, *p;
@@ -825,6 +838,36 @@ function SmtpQueueWriteFileRaw(string queueDir, string id, string sender, string
         if(s != nil) free(s);
         if(r != nil) free(r);
         if(p != nil) free(p);
+    }
+    return out;
+}
+
+function SmtpQueueWriteFileRaw(string queueDir, string id, string sender, string rcpt, string path, int64 bodyOffset) int64 {
+    Task<int64> w = spawn SmtpQueueWritePlainRaw(queueDir, id, sender, rcpt, path, bodyOffset);
+    int64 out = w.take();
+    if(out < 0) {
+        return out;
+    }
+    Task<string> kt = spawn QueueKeyRaw(queueDir);
+    string key = kt.take();
+    if(key == nil || len(key) != 64) {
+        return out;
+    }
+    string qpath = cat(queueDir, cat("/", cat(id, ".eml")));
+    string seal = cat(queueDir, cat("/.", cat(id, ".seal")));
+    Task<int64> st = spawn QueueSealFileRaw(qpath, seal, key);
+    if(st.take() != 0) {
+        Task<int64> r1 = spawn SmtpQueueRemoveRaw(seal);
+        r1.take();
+        Task<int64> r2 = spawn SmtpQueueRemoveRaw(qpath);
+        r2.take();
+        return -1;
+    }
+    Task<int64> rt = spawn QueueReplaceRaw(qpath, seal);
+    if(rt.take() != 0) {
+        Task<int64> r3 = spawn SmtpQueueRemoveRaw(seal);
+        r3.take();
+        return -1;
     }
     return out;
 }

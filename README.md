@@ -216,9 +216,16 @@ send again. See `docs/DESIGN.md`.
 * **Durable state**: each message has a `<id>.state` file with attempt count, next attempt time, and last error, so a restart resumes the schedule.
 * **Bounce**: after a permanent 5xx error or the attempt limit, a bounce is queued to the envelope sender with the original message attached.
 * **One queue, many senders**: `smtpout -q <dir>` writes failed deliveries to the queue in the same envelope format `smtpd` uses for its local spool.
+* **Encrypted at rest**: with `O9MAIL_QUEUE_KEY` (64 hex) or `<queue>/.key`,
+  `smtpout` seals each entry as `O9QUEUE2`: a header plus 1 MiB XChaCha20-
+  Poly1305 chunks with `flag | len | mac | ciphertext`, counter-derived
+  nonces, and an authenticated final flag. `mailq` decrypts to a private
+  `.plain` temporary for one attempt and removes it; truncation, reordering,
+  appending, and a wrong key all fail.
 * **Streaming delivery**: `mailq` reads only the bounded envelope prelude to
-  find the payload offset, then sends the rest directly from the queue file.
-  A queued message larger than memory is neither truncated nor loaded whole.
+  find the payload offset, then sends the rest from the decrypted temporary
+  (or the clear queue file when no key is set). A queued message larger than
+  memory is neither truncated nor loaded whole.
 * **Per-recipient failure isolation**: after a permanent multi-recipient rejection, `mailq` retries each recipient separately, keeps only the transient failures queued, and bounces only the rejected addresses.
 * **Run it**: `mailq mailq -s smarthost -p 25 -o /tmp/o9queue` runs forever; add `-1` to make one pass (useful from `cron` or a test).
 

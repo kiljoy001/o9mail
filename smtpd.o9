@@ -3,6 +3,7 @@ import "stdlib/collections.o9";
 import "stdlib/string.o9";
 import "stdlib/net.o9";
 import "security.o9";
+import "queuecrypt.o9";
 import "smtpclient.o9";
 import "counts.o9";
 import "ratelimit.o9";

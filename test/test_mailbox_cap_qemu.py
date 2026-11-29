@@ -33,7 +33,7 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="o9mail-cap-") as temporary:
         work = Path(temporary)
-        for name in ("mailfs", "enroll", "respond", "smtpd", "smtpout", "test_rate", "o9backup", "test_auth"):
+        for name in ("mailfs", "enroll", "respond", "smtpd", "smtpout", "test_rate", "o9backup", "test_auth", "test_queuecrypt", "mailq"):
             with (work / f"{name}.c").open("w") as output:
                 subprocess.run([str(O9 / "o9c/o9c"), f"{name}.o9"],
                                cwd=PROJECT, stdout=output, check=True)
@@ -54,7 +54,7 @@ def main():
         runtime = ("mkfile", "o9.h", "o9_runtime.c", "o9_filetree.c",
                    "o9_view.c", "o9_tab_discard.c", "o9_crypto.c",
                    "monocypher.c", "monocypher.h", "o9_dispatch_amd64.s")
-        for name in ("mailfs.c", "enroll.c", "respond.c", "smtpd.c", "smtpout.c", "test_rate.c", "o9backup.c", "test_auth.c"):
+        for name in ("mailfs.c", "enroll.c", "respond.c", "smtpd.c", "smtpout.c", "test_rate.c", "o9backup.c", "test_auth.c", "test_queuecrypt.c", "mailq.c"):
             subprocess.run(["mcopy", "-i", fat, str(work / name),
                             f"::o9mail/{name}"], check=True)
         for name in runtime:
@@ -144,6 +144,8 @@ def main():
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/test_rate.6 /tmp/o9mail/test_rate.c",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/o9backup.6 /tmp/o9mail/o9backup.c",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/test_auth.6 /tmp/o9mail/test_auth.c",
+                    "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/test_queuecrypt.6 /tmp/o9mail/test_queuecrypt.c",
+                    "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/mailq.6 /tmp/o9mail/mailq.c",
                     "6l -o /tmp/mailfs /tmp/o9mail/mailfs.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/mail-enroll /tmp/o9mail/enroll.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/mail-respond /tmp/o9mail/respond.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
@@ -152,6 +154,8 @@ def main():
                     "6l -o /tmp/rate-test /tmp/o9mail/test_rate.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/o9backup-bin /tmp/o9mail/o9backup.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/auth-test /tmp/o9mail/test_auth.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
+                    "6l -o /tmp/queue-test /tmp/o9mail/test_queuecrypt.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
+                    "6l -o /tmp/mailq /tmp/o9mail/mailq.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "/tmp/rate-test rate-test",
                     "/tmp/auth-test auth-test",
                     "mkdir /tmp/capstore", "chmod 700 /tmp/capstore",
@@ -357,6 +361,10 @@ def main():
                     "echo cap-trash `{grep '^Trash ' /tmp/cap-trash-counts.tab}",
                     "echo cap-trash-inbox `{grep '^Inbox ' /tmp/cap-trash-counts.tab}",
                     "echo cap-trash-files `{ls " + shard_files + " | wc -l}",
+                    "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/test_queuecrypt.6 /tmp/o9mail/test_queuecrypt.c",
+                    "6l -o /tmp/queue-test /tmp/o9mail/test_queuecrypt.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
+                    "ls -l /tmp/queue-test >[2=1]",
+                    "/tmp/queue-test queue-test",
                 ):
                     guest(command, 900 if "cap-index-restart.tab}) {" in command else 180)
 
@@ -371,6 +379,8 @@ def main():
                     raise AssertionError("backup copied no files")
                 if not has_line("cap-backup-cmp OK"):
                     raise AssertionError("backup copy differs from the source")
+                if not has_line("QUEUE PASS"):
+                    raise AssertionError("queue chunk format check failed")
                 if not has_line("AUTH PASS"):
                     raise AssertionError("submission verifier check failed")
                 if not has_line("RATE PASS"):

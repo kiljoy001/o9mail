@@ -113,10 +113,16 @@ bounce to the envelope sender and set the original aside as `<id>.failed`.
 When a multi-recipient transaction fails permanently, `mailq` retries each
 recipient alone so only the rejected addresses are bounced and the delivered
 ones are not repeated.
-State files are 0600 and the queue directory is 0700, so an operator can read
-the queue but another user cannot. A later version should encrypt queue files
-at rest with an operator key and move the queue under the same authenticated
-storage as the vault.
+State files are 0600 and the queue directory is 0700. Queue payloads are
+sealed at rest when `O9MAIL_QUEUE_KEY` (64 hex) or `<queue>/.key` is set:
+`O9QUEUE2\n`, a random 16-byte prefix, a header MAC, then 1 MiB chunks of
+`flag | len | mac | ciphertext`. Each chunk uses XChaCha20-Poly1305 with
+nonce `prefix || counter` and AAD `flag || counter`; the authenticated final
+flag means truncation, reordering, or appending a chunk fails. `smtpout`
+seals each entry after writing it, and `mailq` decrypts to a private
+`.plain` temporary for the duration of one attempt, removing it after.
+State files stay clear because they hold only attempts and errors. A
+chunked format is used so a large message is never buffered whole.
 
 Outgoing mail should use UPAS `marshal`/`send` and factotum-managed server
 credentials where the deployment already runs UPAS. Mail submission and mail

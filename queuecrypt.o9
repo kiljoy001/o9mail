@@ -1,0 +1,325 @@
+// Chunked at-rest encryption for the outbound queue.
+//
+//   O9QUEUE2\n | prefix[16] | header-mac[16]
+//   chunk: flag[1] | len[4] | mac[16] | cipher[len]
+//
+// nonce = prefix || counter (24 bytes), AAD = flag || counter, and a chunk
+// is at most 1 MiB.  The final flag is authenticated, so truncation,
+// reordering and appending all fail.  The key is O9MAIL_QUEUE_KEY (64 hex)
+// or <queueDir>/.key, domain-separated with HMAC-SHA256("o9queue").
+
+function QueueKeyRaw(string queueDir) string {
+    string out;
+    c {
+        char *d = o9_string_cstr(queueDir);
+        char p[1400], buf[128];
+        char *v;
+        int fd;
+
+        out = o9_string_from_c("");
+        v = getenv("O9MAIL_QUEUE_KEY");
+        if(v != nil && strlen(v) == 64){
+            out = o9_string_from_c(v);
+        } else if(d != nil){
+            snprint(p, sizeof p, "%s/.key", d);
+            fd = open(p, OREAD);
+            if(fd >= 0){
+                vlong r = read(fd, buf, sizeof buf - 1);
+                close(fd);
+                if(r >= 64){
+                    buf[r] = 0;
+                    out = o9_string_from_c(buf);
+                }
+            }
+        }
+        if(d != nil) free(d);
+    }
+    return out;
+}
+
+function QueueSealedRaw(string path) int64 {
+    int64 out;
+    c {
+        char *p = o9_string_cstr(path);
+        char buf[9];
+        int fd;
+        out = 0;
+        if(p != nil){
+            fd = open(p, OREAD);
+            if(fd >= 0){
+                if(read(fd, buf, 9) == 9 && memcmp(buf, "O9QUEUE2\n", 9) == 0)
+                    out = 1;
+                close(fd);
+            }
+            free(p);
+        }
+    }
+    return out;
+}
+
+function QueueSealFileRaw(string inPath, string outPath, string keyHex) int64 {
+    use { sec }
+    int64 ok;
+    c {
+        extern void crypto_aead_lock(uchar*, uchar*, const uchar*,
+            const uchar*, const uchar*, ulong, const uchar*, ulong);
+        uchar key[32], dk[32], prefix[16], nonce[24], mac[16], aad[9], z[1];
+        uchar *plain, *cipher;
+        char *ip = o9_string_cstr(inPath);
+        char *op = o9_string_cstr(outPath);
+        char *kh = o9_string_cstr(keyHex);
+        char hdr[9 + 16 + 16];
+        Dir *d;
+        int infd, outfd, i, hi, lo;
+        vlong total, off, n, cap;
+        uvlong ctr;
+
+        ok = -1;
+        plain = nil;
+        cipher = nil;
+        infd = -1;
+        outfd = -1;
+        if(ip == nil || op == nil || kh == nil || strlen(kh) != 64)
+            goto qdone;
+        for(i = 0; i < 32; i++){
+            hi = kh[2*i]; lo = kh[2*i+1];
+            if(hi >= '0' && hi <= '9') hi -= '0';
+            else if(hi >= 'a' && hi <= 'f') hi = hi - 'a' + 10;
+            else goto qdone;
+            if(lo >= '0' && lo <= '9') lo -= '0';
+            else if(lo >= 'a' && lo <= 'f') lo = lo - 'a' + 10;
+            else goto qdone;
+            key[i] = (hi << 4) | lo;
+        }
+        hmac_sha2_256(key, 32, (uchar*)"o9queue", 7, dk, nil);
+        d = dirstat(ip);
+        if(d == nil) goto qdone;
+        total = d->length;
+        free(d);
+        infd = open(ip, OREAD);
+        if(infd < 0) goto qdone;
+        outfd = create(op, OWRITE|OTRUNC, 0600);
+        if(outfd < 0) goto qdone;
+        genrandom(prefix, sizeof prefix);
+        memmove(hdr, "O9QUEUE2\n", 9);
+        memmove(hdr + 9, prefix, 16);
+        memmove(nonce, prefix, 16);
+        for(i = 0; i < 8; i++) nonce[16 + i] = 0xff;
+        crypto_aead_lock(z, mac, dk, nonce, (const uchar*)"O9QUEUE2\n", 9, z, 0);
+        memmove(hdr + 9 + 16, mac, 16);
+        if(write(outfd, hdr, sizeof hdr) != sizeof hdr) goto qdone;
+        cap = 1024 * 1024;
+        plain = malloc(cap);
+        cipher = malloc(cap + 16);
+        if(plain == nil || cipher == nil) goto qdone;
+        ctr = 0;
+        off = 0;
+        for(;;){
+            vlong want = total - off;
+            if(want > cap) want = cap;
+            n = read(infd, plain, want);
+            if(n < 0) goto qdone;
+            if(n == 0 && total - off > 0) goto qdone;
+            aad[0] = (off + n >= total) ? 1 : 0;
+            for(i = 0; i < 8; i++) aad[1 + i] = (ctr >> (56 - 8*i)) & 0xff;
+            memmove(nonce, prefix, 16);
+            for(i = 0; i < 8; i++) nonce[16 + i] = (ctr >> (56 - 8*i)) & 0xff;
+            crypto_aead_lock(cipher, mac, dk, nonce, aad, 9, plain, n);
+            if(write(outfd, aad, 1) != 1) goto qdone;
+            {
+                char l[4];
+                l[0] = (n >> 24) & 0xff; l[1] = (n >> 16) & 0xff;
+                l[2] = (n >> 8) & 0xff; l[3] = n & 0xff;
+                if(write(outfd, l, 4) != 4) goto qdone;
+            }
+            if(write(outfd, mac, 16) != 16) goto qdone;
+            if(n > 0 && write(outfd, cipher, n) != n) goto qdone;
+            off += n;
+            ctr++;
+            if(off >= total) break;
+        }
+        ok = 0;
+    qdone:;
+        if(plain != nil) free(plain);
+        if(cipher != nil) free(cipher);
+        if(infd >= 0) close(infd);
+        if(outfd >= 0) close(outfd);
+        if(ip != nil) free(ip);
+        if(op != nil) free(op);
+        if(kh != nil) free(kh);
+    }
+    return ok;
+}
+
+function QueueOpenFileRaw(string inPath, string outPath, string keyHex) int64 {
+    use { sec }
+    int64 ok;
+    c {
+        extern int crypto_aead_unlock(uchar*, uchar*, const uchar*,
+            const uchar*, const uchar*, ulong, const uchar*, ulong);
+        uchar key[32], dk[32], prefix[16], nonce[24], mac[16], aad[9], z[1];
+        uchar *plain, *cipher;
+        char *ip = o9_string_cstr(inPath);
+        char *op = o9_string_cstr(outPath);
+        char *kh = o9_string_cstr(keyHex);
+        char hdr[9 + 16 + 16], l[4];
+        int infd, outfd, i, hi, lo, flag, sawfinal;
+        vlong n, cap;
+        uvlong ctr;
+
+        ok = -1;
+        plain = nil;
+        cipher = nil;
+        infd = -1;
+        outfd = -1;
+        sawfinal = 0;
+        if(ip == nil || op == nil || kh == nil || strlen(kh) != 64)
+            goto qdone;
+        for(i = 0; i < 32; i++){
+            hi = kh[2*i]; lo = kh[2*i+1];
+            if(hi >= '0' && hi <= '9') hi -= '0';
+            else if(hi >= 'a' && hi <= 'f') hi = hi - 'a' + 10;
+            else goto qdone;
+            if(lo >= '0' && lo <= '9') lo -= '0';
+            else if(lo >= 'a' && lo <= 'f') lo = lo - 'a' + 10;
+            else goto qdone;
+            key[i] = (hi << 4) | lo;
+        }
+        hmac_sha2_256(key, 32, (uchar*)"o9queue", 7, dk, nil);
+        infd = open(ip, OREAD);
+        if(infd < 0) goto qdone;
+        if(read(infd, hdr, sizeof hdr) != sizeof hdr) goto qdone;
+        if(memcmp(hdr, "O9QUEUE2\n", 9) != 0) goto qdone;
+        memmove(prefix, hdr + 9, 16);
+        memmove(nonce, prefix, 16);
+        for(i = 0; i < 8; i++) nonce[16 + i] = 0xff;
+        if(crypto_aead_unlock(z, (uchar*)hdr + 9 + 16, dk, nonce,
+                              (const uchar*)"O9QUEUE2\n", 9, z, 0) != 0)
+            goto qdone;
+        outfd = create(op, OWRITE|OTRUNC, 0600);
+        if(outfd < 0) goto qdone;
+        cap = 1024 * 1024;
+        plain = malloc(cap);
+        cipher = malloc(cap + 16);
+        if(plain == nil || cipher == nil) goto qdone;
+        ctr = 0;
+        while(!sawfinal){
+            if(read(infd, aad, 1) != 1) goto qdone;
+            flag = aad[0];
+            if(flag != 0 && flag != 1) goto qdone;
+            if(read(infd, l, 4) != 4) goto qdone;
+            n = ((vlong)(uchar)l[0] << 24) | ((vlong)(uchar)l[1] << 16) |
+                ((vlong)(uchar)l[2] << 8) | (uchar)l[3];
+            if(n < 0 || n > cap) goto qdone;
+            if(read(infd, mac, 16) != 16) goto qdone;
+            if(n > 0 && read(infd, cipher, n) != n) goto qdone;
+            for(i = 0; i < 8; i++) aad[1 + i] = (ctr >> (56 - 8*i)) & 0xff;
+            memmove(nonce, prefix, 16);
+            for(i = 0; i < 8; i++) nonce[16 + i] = (ctr >> (56 - 8*i)) & 0xff;
+            if(crypto_aead_unlock(plain, mac, dk, nonce, aad, 9,
+                                  cipher, n) != 0)
+                goto qdone;
+            if(n > 0 && write(outfd, plain, n) != n) goto qdone;
+            if(flag == 1) sawfinal = 1;
+            ctr++;
+        }
+        if(read(infd, z, 1) != 0) goto qdone;
+        ok = 0;
+    qdone:;
+        if(plain != nil) free(plain);
+        if(cipher != nil) free(cipher);
+        if(infd >= 0) close(infd);
+        if(outfd >= 0) close(outfd);
+        if(ip != nil) free(ip);
+        if(op != nil) free(op);
+        if(kh != nil) free(kh);
+    }
+    return ok;
+}
+
+// Replace path with newpath, keeping a recoverable .old copy until the
+// rename succeeds.  Used by the queue writer after sealing.
+function QueueReplaceRaw(string path, string newpath) int64 {
+    int64 ok;
+    c {
+        char *p = o9_string_cstr(path);
+        char *np = o9_string_cstr(newpath);
+        char old[1500], base[200], oldbase[220], *sl;
+        Dir *d;
+
+        ok = -1;
+        if(p != nil && np != nil){
+            sl = strrchr(p, '/');
+            snprint(base, sizeof base, "%s", sl != nil ? sl + 1 : p);
+            snprint(old, sizeof old, "%s.old", p);
+            snprint(oldbase, sizeof oldbase, "%s.old", base);
+            remove(old);
+            d = dirstat(p);
+            if(d == nil)
+                goto qrep_done;
+            d->name = oldbase;
+            if(dirwstat(p, d) < 0){
+                free(d);
+                goto qrep_done;
+            }
+            free(d);
+            d = dirstat(np);
+            if(d == nil){
+                /* restore the original */
+                d = dirstat(old);
+                if(d != nil){
+                    d->name = base;
+                    dirwstat(old, d);
+                    free(d);
+                }
+                goto qrep_done;
+            }
+            d->name = base;
+            if(dirwstat(np, d) < 0){
+                free(d);
+                goto qrep_done;
+            }
+            free(d);
+            remove(old);
+            ok = 0;
+        }
+    qrep_done:;
+        if(p != nil) free(p);
+        if(np != nil) free(np);
+    }
+    return ok;
+}
+
+function QueueKeyForPathRaw(string path) string {
+    string out;
+    c {
+        char *p = o9_string_cstr(path);
+        char dir[1400], kp[1500], buf[128], *slash;
+        char *v;
+        int fd;
+
+        out = o9_string_from_c("");
+        v = getenv("O9MAIL_QUEUE_KEY");
+        if(v != nil && strlen(v) == 64){
+            out = o9_string_from_c(v);
+        } else if(p != nil){
+            snprint(dir, sizeof dir, "%s", p);
+            slash = strrchr(dir, '/');
+            if(slash != nil){
+                *slash = 0;
+                snprint(kp, sizeof kp, "%s/.key", dir);
+                fd = open(kp, OREAD);
+                if(fd >= 0){
+                    vlong r = read(fd, buf, sizeof buf - 1);
+                    close(fd);
+                    if(r >= 64){
+                        buf[r] = 0;
+                        out = o9_string_from_c(buf);
+                    }
+                }
+            }
+            free(p);
+        }
+    }
+    return out;
+}

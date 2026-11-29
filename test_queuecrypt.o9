@@ -1,0 +1,217 @@
+// Offline checks for the O9QUEUE2 chunked queue format: roundtrip, wrong
+// key, corruption, truncation, and append after the final chunk.
+import "queuecrypt.o9";
+
+function QueueTestMkdirRaw(string path) int64 {
+    int64 ok;
+    c {
+        char *p = o9_string_cstr(path);
+        int fd;
+        ok = 0;
+        if(p != nil){ fd = create(p, OREAD, DMDIR|0700); if(fd >= 0) close(fd); ok = 1; free(p); }
+    }
+    return ok;
+}
+
+function QueueTestFillRaw(string path, int64 n) int64 {
+    int64 ok;
+    c {
+        char *p = o9_string_cstr(path);
+        char *buf = malloc(65536);
+        vlong total = 0, w;
+        int fd, i, r;
+        ok = -1;
+        if(p != nil && buf != nil){
+            fd = create(p, OWRITE|OTRUNC, 0600);
+            if(fd >= 0){
+                while(total < n){
+                    w = n - total; if(w > 65536) w = 65536;
+                    for(i = 0; i < w; i++) buf[i] = (total + i) * 31 + 7;
+                    r = write(fd, buf, w);
+                    if(r != w) break;
+                    total += w;
+                }
+                close(fd);
+                if(total == n) ok = 0;
+            }
+            free(p);
+        }
+        if(buf != nil) free(buf);
+    }
+    return ok;
+}
+
+function QueueTestCopyRaw(string a, string b) int64 {
+    int64 ok;
+    c {
+        char *pa = o9_string_cstr(a), *pb = o9_string_cstr(b);
+        char *buf = malloc(65536);
+        int ia, ib, r;
+        ok = -1;
+        if(pa != nil && pb != nil && buf != nil){
+            ia = open(pa, OREAD); ib = create(pb, OWRITE|OTRUNC, 0600);
+            if(ia >= 0 && ib >= 0){
+                ok = 0;
+                while((r = read(ia, buf, 65536)) > 0)
+                    if(write(ib, buf, r) != r){ ok = -1; break; }
+            }
+            if(ia >= 0) close(ia);
+            if(ib >= 0) close(ib);
+        }
+        if(pa != nil) free(pa);
+        if(pb != nil) free(pb);
+        if(buf != nil) free(buf);
+    }
+    return ok;
+}
+
+function QueueTestCmpRaw(string a, string b) int64 {
+    int64 ok;
+    c {
+        char *pa = o9_string_cstr(a), *pb = o9_string_cstr(b);
+        char *ba = malloc(65536), *bb = malloc(65536);
+        int ia, ib, na, nb;
+        ok = 1;
+        if(pa != nil && pb != nil && ba != nil && bb != nil){
+            ia = open(pa, OREAD); ib = open(pb, OREAD);
+            if(ia < 0 || ib < 0){ ok = 0; }
+            else {
+                for(;;){
+                    na = read(ia, ba, 65536); nb = read(ib, bb, 65536);
+                    if(na != nb || memcmp(ba, bb, na)){ ok = 0; break; }
+                    if(na <= 0) break;
+                }
+            }
+            if(ia >= 0) close(ia);
+            if(ib >= 0) close(ib);
+        } else ok = 0;
+        if(pa != nil) free(pa);
+        if(pb != nil) free(pb);
+        if(ba != nil) free(ba);
+        if(bb != nil) free(bb);
+    }
+    return ok;
+}
+
+function QueueTestCorruptRaw(string path, int64 off) int64 {
+    int64 ok;
+    c {
+        char *p = o9_string_cstr(path);
+        char c;
+        int fd;
+        ok = -1;
+        if(p != nil){
+            fd = open(p, ORDWR);
+            if(fd >= 0){
+                if(seek(fd, off, 0) >= 0 && read(fd, &c, 1) == 1){
+                    c ^= 0x40;
+                    if(seek(fd, off, 0) >= 0 && write(fd, &c, 1) == 1)
+                        ok = 0;
+                }
+                close(fd);
+            }
+            free(p);
+        }
+    }
+    return ok;
+}
+
+function QueueTestTruncateRaw(string path, int64 size) int64 {
+    int64 ok;
+    c {
+        char *p = o9_string_cstr(path);
+        char *buf;
+        vlong got = 0;
+        int fd, r;
+        ok = -1;
+        if(p != nil && size >= 0){
+            buf = malloc(size > 0 ? size : 1);
+            if(buf != nil){
+                fd = open(p, OREAD);
+                if(fd >= 0){
+                    while(got < size){
+                        r = read(fd, buf + got, size - got);
+                        if(r <= 0) break;
+                        got += r;
+                    }
+                    close(fd);
+                    if(got == size){
+                        fd = create(p, OWRITE|OTRUNC, 0600);
+                        if(fd >= 0){
+                            if(write(fd, buf, size) == size) ok = 0;
+                            close(fd);
+                        }
+                    }
+                }
+                free(buf);
+            }
+            free(p);
+        }
+    }
+    return ok;
+}
+
+function QueueTestAppendRaw(string path) int64 {
+    int64 ok;
+    c {
+        char *p = o9_string_cstr(path);
+        int fd;
+        ok = -1;
+        if(p != nil){
+            fd = open(p, OWRITE);
+            if(fd >= 0){
+                if(seek(fd, 0, 2) >= 0 && write(fd, "X", 1) == 1) ok = 0;
+                close(fd);
+            }
+            free(p);
+        }
+    }
+    return ok;
+}
+
+main {
+    string dir = "/tmp/o9q";
+    string in = "/tmp/o9q/in";
+    string enc = "/tmp/o9q/enc";
+    string dec = "/tmp/o9q/dec";
+    string bad = "/tmp/o9q/bad";
+    string key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    string badkey = "f123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    int64 pass = 1;
+
+    Task<int64> mk = spawn QueueTestMkdirRaw(dir);
+    mk.await();
+    Task<int64> fill = spawn QueueTestFillRaw(in, 2500000);
+    if(fill.await() != 0) { print("QUEUE FAIL fill\n"); pass = 0; }
+
+    Task<int64> s = spawn QueueSealFileRaw(in, enc, key);
+    if(s.await() != 0) { print("QUEUE FAIL seal\n"); pass = 0; }
+    Task<int64> o = spawn QueueOpenFileRaw(enc, dec, key);
+    if(o.await() != 0) { print("QUEUE FAIL open\n"); pass = 0; }
+    Task<int64> c = spawn QueueTestCmpRaw(in, dec);
+    if(c.await() != 1) { print("QUEUE FAIL roundtrip\n"); pass = 0; }
+
+    Task<int64> cp = spawn QueueTestCopyRaw(enc, bad);
+    cp.await();
+    Task<int64> co = spawn QueueTestCorruptRaw(bad, 2500000 - 1000);
+    co.await();
+    Task<int64> oc = spawn QueueOpenFileRaw(bad, dec, key);
+    if(oc.await() == 0) { print("QUEUE FAIL corruption accepted\n"); pass = 0; }
+
+    cp = spawn QueueTestCopyRaw(enc, bad); cp.await();
+    Task<int64> tr = spawn QueueTestTruncateRaw(bad, 2500000 - 100);
+    tr.await();
+    Task<int64> ot = spawn QueueOpenFileRaw(bad, dec, key);
+    if(ot.await() == 0) { print("QUEUE FAIL truncation accepted\n"); pass = 0; }
+
+    cp = spawn QueueTestCopyRaw(enc, bad); cp.await();
+    Task<int64> ap = spawn QueueTestAppendRaw(bad);
+    ap.await();
+    Task<int64> oa = spawn QueueOpenFileRaw(bad, dec, key);
+    if(oa.await() == 0) { print("QUEUE FAIL append accepted\n"); pass = 0; }
+
+    Task<int64> ow = spawn QueueOpenFileRaw(enc, dec, badkey);
+    if(ow.await() == 0) { print("QUEUE FAIL wrong key accepted\n"); pass = 0; }
+
+    if(pass == 1) { print("QUEUE PASS\n"); } else { print("QUEUE FAIL\n"); }
+}

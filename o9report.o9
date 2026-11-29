@@ -20,6 +20,7 @@ import "stdlib/string.o9";
 import "stdlib/collections.o9";
 import "stdlib/file.o9";
 import "security.o9";
+import "queuecrypt.o9";
 import "smtpclient.o9";
 
 function ReportNowRaw() int64 {
