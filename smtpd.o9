@@ -5,6 +5,7 @@ import "stdlib/net.o9";
 import "security.o9";
 import "smtpclient.o9";
 import "counts.o9";
+import "ratelimit.o9";
 
 // Low-level network, crypto, and filesystem primitives for RFC 5321 SMTP server
 // with zero-knowledge hybrid public-key sealing.
@@ -688,6 +689,26 @@ function SmtpEnvIntRaw(string name, int64 def) int64 {
     return out;
 }
 
+function SmtpEnvStrRaw(string name, string def) string {
+    string out;
+    c {
+        char *n = o9_string_cstr(name);
+        char *d = o9_string_cstr(def);
+        char *v = nil;
+        if(n != nil)
+            v = getenv(n);
+        if(v != nil && v[0] != 0)
+            out = o9_string_from_c(v);
+        else if(d != nil && d[0] != 0)
+            out = o9_string_from_c(d);
+        else
+            out = o9_string_from_c("");
+        if(n != nil) free(n);
+        if(d != nil) free(d);
+    }
+    return out;
+}
+
 function SmtpPrivateDirRaw(string path) int64 {
     int64 ok;
     c {
@@ -1254,6 +1275,10 @@ class SmtpSession {
     private string keysPath;
     private string mailRoot;
     private string spoolDir;
+    private int64 rateIp;
+    private int64 rateRcpt;
+    private int64 rateBurst;
+    private string rateDir;
     private string certPath;
     private bool tlsActive;
     private int64 maxBytes;
@@ -1287,6 +1312,15 @@ class SmtpSession {
         maxBytes = maxSize;
         Task<int64> quotaTask = spawn SmtpEnvIntRaw("O9MAIL_QUOTA", 1073741824);
         quotaBytes = quotaTask.await();
+        Task<int64> rateIpTask = spawn SmtpEnvIntRaw("O9MAIL_RATE_IP", 0);
+        rateIp = rateIpTask.await();
+        Task<int64> rateRcptTask = spawn SmtpEnvIntRaw("O9MAIL_RATE_RCPT", 0);
+        rateRcpt = rateRcptTask.await();
+        Task<int64> rateBurstTask = spawn SmtpEnvIntRaw("O9MAIL_RATE_BURST", 0);
+        rateBurst = rateBurstTask.await();
+        Task<string> rateDirTask = spawn SmtpEnvStrRaw("O9MAIL_RATE_DIR",
+            "/tmp/o9mail-rate");
+        rateDir = rateDirTask.await();
         tlsActive = false;
         sessionState = 0; // 0 = GREET, 1 = READY, 2 = MAIL, 3 = RCPT
         heloName = "";
@@ -2006,6 +2040,18 @@ class SmtpSession {
             }
             string from = extractAddress(trimmed);
             sender = from;
+            if(rateIp > 0) {
+                Task<string> rk = spawn RateKeyRaw(cat("ip:", clientIp));
+                string rateKey = rk.await();
+                Task<int64> rc = spawn RateCheckRaw(rateDir, rateKey,
+                    rateIp, rateBurst);
+                if(rc.await() == 0) {
+                    print("smtpd: rate reject ip ", clientIp, " sender <",
+                        sender, ">\n");
+                    write("452 4.7.0 Too many messages from this client");
+                    return true;
+                }
+            }
             recipients.clear();
             sessionState = 2; // MAIL state
 
@@ -2049,6 +2095,19 @@ class SmtpSession {
             if(recipients.length() >= 100) {
                 write("452 4.5.3 Too many recipients");
                 return true;
+            }
+            if(rateRcpt > 0) {
+                string localPart = extractLocalPart(to);
+                Task<string> rk = spawn RateKeyRaw(cat("rcpt:", localPart));
+                string rateKey = rk.await();
+                Task<int64> rc = spawn RateCheckRaw(rateDir, rateKey,
+                    rateRcpt, rateBurst);
+                if(rc.await() == 0) {
+                    print("smtpd: rate reject rcpt <", to, ">\n");
+                    write(cat("452 4.7.0 Too many messages for <",
+                        cat(to, ">")));
+                    return true;
+                }
             }
             recipients.add(to);
             sessionState = 3; // RCPT state

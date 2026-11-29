@@ -1,0 +1,124 @@
+// Shared token bucket for SMTP admission.  smtpd forks one process per
+// connection, so the bucket lives on disk under a per-key exclusive lock.
+// A bucket file is "tokens last-epoch"; refill is perMinute/60 per second,
+// capped at burst.
+
+function RateKeyRaw(string key) string {
+    string out;
+    c {
+        char *k = o9_string_cstr(key);
+        char buf[128];
+        vlong i, n;
+
+        out = o9_string_from_c("");
+        if(k != nil){
+            n = strlen(k);
+            if(n > 100) n = 100;
+            for(i = 0; i < n; i++){
+                char ch = k[i];
+                if((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') ||
+                   (ch >= 'A' && ch <= 'Z') || ch == '.' || ch == '-' ||
+                   ch == '_' || ch == ':')
+                    buf[i] = ch;
+                else
+                    buf[i] = '_';
+            }
+            buf[n] = 0;
+            if(n > 0){
+                o9_string_release(out);
+                out = o9_string_from_c(buf);
+            }
+            free(k);
+        }
+    }
+    return out;
+}
+
+function RateCheckRaw(string dir, string key, int64 perMinute, int64 burst) int64 {
+    int64 ok;
+    c {
+        char *d = o9_string_cstr(dir);
+        char *k = o9_string_cstr(key);
+        char base[1600], lock[1700], bucket[1700], buf[128];
+        char *p;
+        int lfd, fd, i;
+        vlong tokens, last, now, add, cap;
+        int allow;
+
+        ok = 1;
+        if(d != nil && k != nil && perMinute > 0){
+            cap = burst > 0 ? burst : perMinute;
+            snprint(base, sizeof base, "%s", d);
+            fd = create(base, OREAD, DMDIR|0700);
+            if(fd >= 0) close(fd);
+            snprint(lock, sizeof lock, "%s/%s.lock", d, k);
+            lfd = -1;
+            for(i = 0; i < 500; i++){
+                lfd = create(lock, ORDWR|OEXCL, DMEXCL|0600);
+                if(lfd >= 0) break;
+                sleep(2);
+            }
+            if(lfd >= 0){
+                now = time(nil);
+                tokens = cap;
+                last = now;
+                snprint(bucket, sizeof bucket, "%s/%s.bucket", d, k);
+                fd = open(bucket, OREAD);
+                if(fd >= 0){
+                    vlong r = read(fd, buf, sizeof buf - 1);
+                    close(fd);
+                    if(r > 0){
+                        buf[r] = 0;
+                        p = buf;
+                        tokens = 0;
+                        while(*p >= '0' && *p <= '9'){ tokens = tokens*10 + (*p - '0'); p++; }
+                        while(*p == ' ') p++;
+                        last = 0;
+                        while(*p >= '0' && *p <= '9'){ last = last*10 + (*p - '0'); p++; }
+                    }
+                }
+                add = (now > last) ? (now - last) * perMinute / 60 : 0;
+                tokens += add;
+                if(tokens > cap) tokens = cap;
+                if(tokens < 1){
+                    allow = 0;
+                } else {
+                    allow = 1;
+                    tokens--;
+                }
+                snprint(buf, sizeof buf, "%lld %lld\n", tokens, now);
+                fd = create(bucket, OWRITE|OTRUNC, 0600);
+                if(fd >= 0){
+                    write(fd, buf, strlen(buf));
+                    close(fd);
+                }
+                close(lfd);
+                remove(lock);
+                ok = allow;
+            }
+        }
+        if(d != nil) free(d);
+        if(k != nil) free(k);
+    }
+    return ok;
+}
+
+function RateResetRaw(string dir, string key) int64 {
+    int64 ok;
+    c {
+        char *d = o9_string_cstr(dir);
+        char *k = o9_string_cstr(key);
+        char lock[1700], bucket[1700];
+
+        ok = 0;
+        if(d != nil && k != nil){
+            snprint(lock, sizeof lock, "%s/%s.lock", d, k);
+            snprint(bucket, sizeof bucket, "%s/%s.bucket", d, k);
+            remove(lock);
+            remove(bucket);
+        }
+        if(d != nil) free(d);
+        if(k != nil) free(k);
+    }
+    return ok;
+}

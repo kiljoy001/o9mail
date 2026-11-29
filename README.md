@@ -22,6 +22,7 @@ the recipient's private key in the factotum that `mailfs` runs under
 (normally the user's own). The supported multiuser layout is one factotum and
 one `mailfs` per user; a shared process is an escrow deployment. Per-user
 quotas, idle session locking, persistent Trash/Drafts, real deletion, Archive,
+age-based Trash retention (`O9MAIL_TRASH_DAYS`, plus `inbox/purge`),
 atomic new-message writes, and interrupted-write recovery are enforced; a crash
 before `inbox/commit` loses only uncommitted staged bytes, which the client can
 send again. See `docs/DESIGN.md`.
@@ -98,6 +99,7 @@ send again. See `docs/DESIGN.md`.
 * **RFC 8601 Stamping**: Prepends an authenticated provenance header recording DKIM, SPF, and DMARC results to all accepted mail.
 * **Size handling**: `MAIL FROM ... SIZE=` above the advertised limit (250 MiB default) is rejected immediately with `552`, and DATA is streamed with the same bound.
 * **Mailbox quota**: `O9MAIL_QUOTA` (bytes, default 1 GiB, `0` disables) caps each recipient's stored message bytes. Before delivering a transaction, `smtpd` checks every vault recipient and returns `552 5.2.2 Mailbox full` if any would exceed it, auditing `quota-reject`.
+* **Admission rate limits**: `O9MAIL_RATE_IP` and `O9MAIL_RATE_RCPT` set per-minute token buckets per client and per local recipient, `O9MAIL_RATE_BURST` the bucket size, and `O9MAIL_RATE_DIR` the shared on-disk state; over-limit transactions get `452 4.7.0`.
 * **Streaming pipeline**: DKIM body hashing, message sealing, and spool copies read the spool file in bounded chunks, so accepting a large message does not require holding it as one string.
 * **Zero-Knowledge Ingress (`O9SEAL3`)**: Generates an ephemeral 256-bit symmetric key, encrypts each 1 MiB plaintext chunk with **Monocypher XChaCha20-Poly1305**, seals the ephemeral key with the recipient's enrolled RSA-2048 public key via **`libsec` PKCS #1 v1.5**, and persists to disk. Once sealed, the server process cannot read the plaintext back.
 

@@ -86,6 +86,13 @@ Inbound `smtpd` owns its listener by default and forks one `-session` process
 per accepted connection, so a stalled client cannot block new mail; the
 five-minute idle timeout releases stuck sessions. Each listener caps concurrent
 session processes (default 64, configurable) and returns `421 4.7.0` when full.
+`O9MAIL_RATE_IP` and `O9MAIL_RATE_RCPT` enable token buckets per client IP at
+`MAIL FROM` and per local recipient at `RCPT TO`; `O9MAIL_RATE_BURST` sets the
+bucket size (default the per-minute rate) and `O9MAIL_RATE_DIR` the shared
+state directory. Exceeding a bucket returns `452 4.7.0` and logs
+`rate reject`. The bucket lives on disk under an exclusive per-key lock
+because the listener forks one process per connection; an unavailable lock
+fails open rather than blocking mail.
 DATA framing is strict:
 only CRLF line endings are accepted, and a bare LF or CR is rejected with
 `550 5.6.0` and the connection is closed, so buffered commands after the bad
@@ -351,6 +358,15 @@ permanent delete removes it. SMTP-delivered mail and mail from before this
 format has no sidecar; the first `inbox/message` read writes one, and the
 client opens only those `meta=0` rows once. A missing or damaged sidecar is
 not an error: the row still lists with empty fields and `meta=0`.
+
+**Trash retention.** Moving a message to Trash writes
+`<userDir>/trash/<ab>/<cd>/<mid>` with the entry epoch; moving it out or
+deleting it removes that marker. With `O9MAIL_TRASH_DAYS` positive, unlock
+purges markers older than the cutoff, and `inbox/purge` (writable) runs the
+same purge on demand. `O9MAIL_TRASH_NOW` pins the clock for tests. A purge
+removes the message, flag, sidecar, and trash marker, drops its dedup entry,
+and adjusts quota and counts; walking the trash tree costs the number of
+Trash messages, not the mailbox size.
 
 Because shard names order lexicographically by `ab`/`cd` matching `mid[0..3]`,
 `after <mid> <limit>` skips directly to the shard for that `mid`, reads only

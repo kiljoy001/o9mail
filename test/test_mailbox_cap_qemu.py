@@ -33,7 +33,7 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="o9mail-cap-") as temporary:
         work = Path(temporary)
-        for name in ("mailfs", "enroll", "respond", "smtpd", "smtpout"):
+        for name in ("mailfs", "enroll", "respond", "smtpd", "smtpout", "test_rate"):
             with (work / f"{name}.c").open("w") as output:
                 subprocess.run([str(O9 / "o9c/o9c"), f"{name}.o9"],
                                cwd=PROJECT, stdout=output, check=True)
@@ -54,7 +54,7 @@ def main():
         runtime = ("mkfile", "o9.h", "o9_runtime.c", "o9_filetree.c",
                    "o9_view.c", "o9_tab_discard.c", "o9_crypto.c",
                    "monocypher.c", "monocypher.h", "o9_dispatch_amd64.s")
-        for name in ("mailfs.c", "enroll.c", "respond.c", "smtpd.c", "smtpout.c"):
+        for name in ("mailfs.c", "enroll.c", "respond.c", "smtpd.c", "smtpout.c", "test_rate.c"):
             subprocess.run(["mcopy", "-i", fat, str(work / name),
                             f"::o9mail/{name}"], check=True)
         for name in runtime:
@@ -141,11 +141,14 @@ def main():
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/respond.6 /tmp/o9mail/respond.c",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/smtpd.6 /tmp/o9mail/smtpd.c",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/smtpout.6 /tmp/o9mail/smtpout.c",
+                    "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/test_rate.6 /tmp/o9mail/test_rate.c",
                     "6l -o /tmp/mailfs /tmp/o9mail/mailfs.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/mail-enroll /tmp/o9mail/enroll.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/mail-respond /tmp/o9mail/respond.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/mail-smtpd /tmp/o9mail/smtpd.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/mail-smtpout /tmp/o9mail/smtpout.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
+                    "6l -o /tmp/rate-test /tmp/o9mail/test_rate.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
+                    "/tmp/rate-test rate-test",
                     "mkdir /tmp/capstore", "chmod 700 /tmp/capstore",
                     "auth/rsagen -b 2048 -t 'service=appuser app=o9mail appuser=alice hash=sha256' >/tmp/cap-alice.key",
                     "cat /tmp/cap-alice.key >/mnt/factotum/ctl",
@@ -285,7 +288,7 @@ def main():
                     "test ! -e $frec && echo FLAT-SIMULATED",
                     "rm -f /tmp/capstore/alice/dedup/ready",
                     "cat /tmp/capfs.log",
-                    "/tmp/mailfs mailcap /tmp/capstore /tmp/keys-alice.tab </dev/null >/tmp/capfs2.log >[2=1] & echo $apid >/tmp/capfs2.pid",
+                    "O9MAIL_TRASH_DAYS=1 O9MAIL_TRASH_NOW=2000000000 /tmp/mailfs mailcap /tmp/capstore /tmp/keys-alice.tab </dev/null >/tmp/capfs2.log >[2=1] & echo $apid >/tmp/capfs2.pid",
                     "sleep 2",
                     "chmod 666 /srv/mailcap",
                     "mount /srv/mailcap /tmp/mailmnt",
@@ -338,6 +341,14 @@ def main():
                     "awk 'BEGIN{for(i=1;i<=300;i++)printf \"Subject: cap-msg-%03d\\n\", i}' >/tmp/cap-want",
                     "cmp /tmp/cap-got2 /tmp/cap-want && echo CAP-RESTART-OK",
                     "echo cap-seal3-after-read `{grep -l '^O9SEAL3' " + shard_files + " | wc -l}",
+                    "mid=`{awk '/^id=/{sub(/^id=/,\"\");print;exit}' /tmp/cap-page.tab}",
+                    "echo $mid >/tmp/mailmnt/0/view/inbox/select",
+                    "echo Trash >/tmp/mailmnt/0/view/inbox/move",
+                    "echo purge >/tmp/mailmnt/0/view/inbox/purge",
+                    "cat /tmp/mailmnt/0/view/inbox/counts.tab >/tmp/cap-trash-counts.tab",
+                    "echo cap-trash `{grep '^Trash ' /tmp/cap-trash-counts.tab}",
+                    "echo cap-trash-inbox `{grep '^Inbox ' /tmp/cap-trash-counts.tab}",
+                    "echo cap-trash-files `{ls " + shard_files + " | wc -l}",
                 ):
                     guest(command, 900 if "cap-index-restart.tab}) {" in command else 180)
 
@@ -348,6 +359,8 @@ def main():
                     return re.search(r"(?m)^" + re.escape(text) + r"\r?$",
                                      transcript) is not None
 
+                if not has_line("RATE PASS"):
+                    raise AssertionError("rate limiter burst/reject/disabled check failed")
                 if "state=verified" not in transcript:
                     raise AssertionError("Alice's AppUser session was not verified")
                 if "principal=alice" not in transcript:

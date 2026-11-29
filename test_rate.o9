@@ -1,0 +1,22 @@
+// Offline check for the shared SMTP token bucket: burst admission, rejection,
+// and the disabled path.
+import "ratelimit.o9";
+
+main {
+    string dir = "/tmp/o9rate-test";
+    Task<int64> reset = spawn RateResetRaw(dir, "k");
+    reset.await();
+    Task<int64> a = spawn RateCheckRaw(dir, "k", 60, 1);
+    int64 v1 = a.await();
+    Task<int64> b = spawn RateCheckRaw(dir, "k", 60, 1);
+    int64 v2 = b.await();
+    Task<int64> c = spawn RateCheckRaw(dir, "off", 0, 0);
+    int64 v3 = c.await();
+    print("rate burst=", intstr(v1), " next=", intstr(v2),
+        " disabled=", intstr(v3), "\n");
+    if(v1 == 1 && v2 == 0 && v3 == 1) {
+        print("RATE PASS\n");
+    } else {
+        print("RATE FAIL\n");
+    }
+}

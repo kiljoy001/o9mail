@@ -3356,6 +3356,145 @@ function MailHeaderGetRaw(string raw, string name) string {
     return out;
 }
 
+// Trash age marker: <userDir>/trash/<ab>/<cd>/<mid> holds the epoch when the
+// message entered Trash.  Walking only this tree keeps retention cheap.
+function MailTrashMarkRaw(string userDir, string mid, int64 epoch) int64 {
+    int64 ok;
+    c {
+        char *u = o9_string_cstr(userDir);
+        char *m = o9_string_cstr(mid);
+        char d1[1400], d2[1400], d3[1400], p[1500], buf[32];
+        int fd;
+
+        ok = -1;
+        if(u != nil && m != nil && strlen(m) == 32){
+            snprint(d1, sizeof d1, "%s/trash", u);
+            fd = create(d1, OREAD, DMDIR|0700);
+            if(fd >= 0) close(fd);
+            snprint(d2, sizeof d2, "%s/%c%c", d1, m[0], m[1]);
+            fd = create(d2, OREAD, DMDIR|0700);
+            if(fd >= 0) close(fd);
+            snprint(d3, sizeof d3, "%s/%c%c", d2, m[2], m[3]);
+            fd = create(d3, OREAD, DMDIR|0700);
+            if(fd >= 0) close(fd);
+            snprint(p, sizeof p, "%s/%s", d3, m);
+            fd = create(p, OWRITE|OTRUNC, 0600);
+            if(fd >= 0){
+                snprint(buf, sizeof buf, "%lld\n", epoch);
+                if(write(fd, buf, strlen(buf)) == strlen(buf))
+                    ok = 0;
+                close(fd);
+            }
+        }
+        if(u != nil) free(u);
+        if(m != nil) free(m);
+    }
+    return ok;
+}
+
+function MailTrashUnmarkRaw(string userDir, string mid) int64 {
+    int64 ok;
+    c {
+        char *u = o9_string_cstr(userDir);
+        char *m = o9_string_cstr(mid);
+        char p[1500];
+        ok = -1;
+        if(u != nil && m != nil && strlen(m) == 32){
+            snprint(p, sizeof p, "%s/trash/%c%c/%c%c/%s",
+                u, m[0], m[1], m[2], m[3], m);
+            ok = remove(p);
+        }
+        if(u != nil) free(u);
+        if(m != nil) free(m);
+    }
+    return ok;
+}
+
+function MailTrashListRaw(string userDir, int64 cutoff) string {
+    string out;
+    c {
+        char *u = o9_string_cstr(userDir);
+        char p1[1400], p2[1500], p3[1600], fp[1700], buf[32];
+        char *bufout = nil, *nm, *q;
+        vlong len = 0, cap = 0;
+        Dir *top = nil, *mid = nil, *leaf = nil;
+        int tfd, mfd, lfd, tn, mn, ln, i, j, k, fd;
+        vlong t;
+
+        out = o9_string_from_c("");
+        if(u != nil){
+            snprint(p1, sizeof p1, "%s/trash", u);
+            tfd = open(p1, OREAD);
+            if(tfd >= 0){
+                tn = dirreadall(tfd, &top);
+                close(tfd);
+                for(i = 0; i < tn; i++){
+                    nm = top[i].name;
+                    if(!(top[i].mode & DMDIR) || strlen(nm) != 2)
+                        continue;
+                    snprint(p2, sizeof p2, "%s/%s", p1, nm);
+                    mfd = open(p2, OREAD);
+                    if(mfd < 0)
+                        continue;
+                    mn = dirreadall(mfd, &mid);
+                    close(mfd);
+                    for(j = 0; j < mn; j++){
+                        if(!(mid[j].mode & DMDIR) || strlen(mid[j].name) != 2)
+                            continue;
+                        snprint(p3, sizeof p3, "%s/%s", p2, mid[j].name);
+                        lfd = open(p3, OREAD);
+                        if(lfd < 0)
+                            continue;
+                        ln = dirreadall(lfd, &leaf);
+                        close(lfd);
+                        for(k = 0; k < ln; k++){
+                            if(leaf[k].mode & DMDIR)
+                                continue;
+                            if(strlen(leaf[k].name) != 32)
+                                continue;
+                            snprint(fp, sizeof fp, "%s/%s", p3, leaf[k].name);
+                            fd = open(fp, OREAD);
+                            if(fd < 0)
+                                continue;
+                            vlong r = read(fd, buf, sizeof buf - 1);
+                            close(fd);
+                            if(r <= 0)
+                                continue;
+                            buf[r] = 0;
+                            t = 0;
+                            for(q = buf; *q >= '0' && *q <= '9'; q++)
+                                t = t * 10 + (*q - '0');
+                            if(t >= cutoff)
+                                continue;
+                            if(len + 33 > cap){
+                                cap = cap ? cap * 2 : 256;
+                                bufout = realloc(bufout, cap);
+                                if(bufout == nil)
+                                    break;
+                            }
+                            memmove(bufout + len, leaf[k].name, 32);
+                            bufout[len + 32] = '\n';
+                            len += 33;
+                        }
+                        free(leaf);
+                        leaf = nil;
+                    }
+                    free(mid);
+                    mid = nil;
+                }
+                free(top);
+            }
+            if(bufout != nil && len > 0){
+                o9_string_release(out);
+                out = o9_string_new(bufout, len);
+            }
+            if(bufout != nil) free(bufout);
+            free(u);
+        }
+    }
+    return out;
+}
+
 function MailMetaPathRaw(string userDir, string mid) string {
     string out;
     c {
@@ -4123,6 +4262,21 @@ class MailDisk {
         return t.take();
     }
 
+    method int64 trashMark(string userDir, string mid, int64 epoch) {
+        Task<int64> t = spawn MailTrashMarkRaw(userDir, mid, epoch);
+        return t.take();
+    }
+
+    method int64 trashUnmark(string userDir, string mid) {
+        Task<int64> t = spawn MailTrashUnmarkRaw(userDir, mid);
+        return t.take();
+    }
+
+    method string trashList(string userDir, int64 cutoff) {
+        Task<string> t = spawn MailTrashListRaw(userDir, cutoff);
+        return t.take();
+    }
+
     method int64 parseDec(string value) {
         Task<int64> t = spawn MailParseDecRaw(value);
         return t.take();
@@ -4599,6 +4753,55 @@ class MailView {
         return t.take();
     }
 
+    private method int64 purgeTrash(string id, string principal) {
+        int64 days = spawn MailEnvIntRaw("O9MAIL_TRASH_DAYS", 0).take();
+        if(days <= 0) {
+            return 0;
+        }
+        int64 now = spawn MailEnvIntRaw("O9MAIL_TRASH_NOW", 0).take();
+        if(now <= 0) {
+            Task<int64> nt = spawn MailNowRaw();
+            now = nt.take();
+        }
+        int64 cutoff = now - days * 86400;
+        string ids = disk.trashList(userDir(principal), cutoff);
+        int64 total = len(ids) / 33;
+        int64 i = 0;
+        int64 purged = 0;
+        while(i < total) {
+            string mid = spawn MailSliceRaw(ids, i * 33, 32).take();
+            string opened = openEnvelopeReadOnly(id, principal, mid);
+            if(opened != nil) {
+                string source = disk.origin(opened);
+                string encPath = resolveMsgPath(principal, mid);
+                int64 oldSize = disk.fileSize(encPath);
+                if(oldSize < 0) { oldSize = 0; }
+                bool wasUnread = !disk.flagExists(userDir(principal), mid);
+                int64 udelta = 0;
+                if(wasUnread) { udelta = -1; }
+                if(disk.remove(encPath) == 0) {
+                    disk.flagRemove(userDir(principal), mid);
+                    disk.metaRemove(userDir(principal), mid);
+                    disk.trashUnmark(userDir(principal), mid);
+                    if(source != nil && len(source) > 0) {
+                        string dk = dedupKeys.get(id);
+                        if(dk != nil && len(dk) == 64) {
+                            string tag = disk.dedupTag(dk, source);
+                            if(tag != nil) {
+                                dedupRemove(principal, tag, mid);
+                            }
+                        }
+                    }
+                    quotaAdjust(principal, -oldSize);
+                    disk.countsAdjust(userDir(principal), "Trash", -1, udelta);
+                    purged = purged + 1;
+                }
+            }
+            i = i + 1;
+        }
+        return purged;
+    }
+
     private method bool markRead(string id, string principal, string mid) {
         if(!disk.hexId(mid)) {
             return false;
@@ -4815,6 +5018,7 @@ class MailView {
         tree.live("inbox/read", true);
         tree.live("inbox/flag", false);
         tree.live("inbox/counts.tab", false);
+        tree.live("inbox/purge", true);
         tree.live("inbox/message", false);
         tree.text("inbox/origin", "", false);
         tree.live("inbox/append", true);
@@ -5987,6 +6191,7 @@ class MailView {
                         userDir(principal), dedupKey);
                     counts.take();
                 }
+                purgeTrash(id, principal);
                 int64 qv = 0;
                 if(dedupRebuilt.get(id) == 0 && fixed == 0) {
                     Task<int64> qr = spawn MailQuotaReadRaw(userDir(principal));
@@ -6037,6 +6242,10 @@ class MailView {
         if(cmp(path, "inbox/read") == 0) {
             string mid = spawn MailTrimRaw(text).take();
             if(!markRead(id, principal, mid)) { return -1; }
+            return len(text);
+        }
+        if(cmp(path, "inbox/purge") == 0) {
+            purgeTrash(id, principal);
             return len(text);
         }
         if(cmp(path, "inbox/append") == 0) {
@@ -6136,6 +6345,12 @@ class MailView {
             quotaAdjust(principal, newSize - oldSize);
             metaRefolder(principal, mid, folder, dedupKeys.get(id));
             disk.countsMove(userDir(principal), fromFolder, folder, uflag);
+            if(cmp(folder, "Trash") == 0) {
+                Task<int64> nt = spawn MailNowRaw();
+                disk.trashMark(userDir(principal), mid, nt.take());
+            } else if(cmp(fromFolder, "Trash") == 0) {
+                disk.trashUnmark(userDir(principal), mid);
+            }
             return len(text);
         }
         if(cmp(path, "inbox/delete") == 0) {
@@ -6166,6 +6381,7 @@ class MailView {
             if(disk.remove(encPath) != 0) { return -1; }
             disk.flagRemove(userDir(principal), mid);
             disk.metaRemove(userDir(principal), mid);
+            disk.trashUnmark(userDir(principal), mid);
             disk.countsAdjust(userDir(principal), folder, -1, udelta);
             quotaAdjust(principal, -oldSize);
             if(source != nil && len(source) > 0) {
