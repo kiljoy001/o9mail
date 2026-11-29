@@ -182,6 +182,36 @@ function MailHeaderRaw(string rfc822, string name) string {
     return out;
 }
 
+// Return one number from the counts text: line index and field index, where
+// field 1 is total and field 2 is unread.
+function MailCountsGetRaw(string raw, int64 lnidx, int64 fld) int64 {
+    int64 out;
+    c {
+        char *p = o9_string_data(raw);
+        char *e = p + o9_string_len(raw);
+        vlong l = 0, f = 0, v = 0;
+
+        out = 0;
+        if(p != nil){
+            while(l < lnidx && p < e){
+                if(*p == '\n') l++;
+                p++;
+            }
+            while(f < fld && p < e && *p != '\n'){
+                if(*p == ' ') f++;
+                p++;
+            }
+            while(p < e && (*p == ' ' || *p == '\t')) p++;
+            while(p < e && *p >= '0' && *p <= '9'){
+                v = v * 10 + (*p - '0');
+                p++;
+            }
+            out = v;
+        }
+    }
+    return out;
+}
+
 function MailBodyRaw(string rfc822) string {
     string out;
     c {
@@ -352,6 +382,8 @@ class O9MailApp {
     prop bool pageHasNext;
     prop string[] pageStack;
     prop int64 pageStackCount;
+    prop int64[] folderTotals;
+    prop int64[] folderUnread;
     prop DrawButton btnPrevPage;
     prop DrawButton btnNextPage;
     prop int64 totalMessages;
@@ -642,6 +674,50 @@ class O9MailApp {
         return "Inbox";
     }
 
+    method void loadCounts() {
+        int64 i = 0;
+        int64 tv = 0;
+        int64 uv = 0;
+        while(i < 5) {
+            folderTotals[i] = 0;
+            folderUnread[i] = 0;
+            i = i + 1;
+        }
+        if(viewMode) {
+            string raw = readfile(cat(viewPath, "/inbox/counts.tab"));
+            if(raw != nil) {
+                i = 0;
+                while(i < 5) {
+                    Task<int64> t1 = spawn MailCountsGetRaw(raw, i, 1);
+                    tv = t1.take();
+                    Task<int64> t2 = spawn MailCountsGetRaw(raw, i, 2);
+                    uv = t2.take();
+                    folderTotals[i] = tv;
+                    folderUnread[i] = uv;
+                    i = i + 1;
+                }
+            }
+        }
+    }
+
+    method string folderBadge(string name, int64 i) {
+        string total = intstr(folderTotals[i]);
+        string unread = intstr(folderUnread[i]);
+        if(folderUnread[i] > 0) {
+            return cat(name, cat(" (", cat(total,
+                cat("/", cat(unread, "u)")))));
+        }
+        return cat(name, cat(" (", cat(total, ")")));
+    }
+
+    method void updateFolderBadges() {
+        tableFolders.setCell(0, 0, folderBadge("Inbox", 0));
+        tableFolders.setCell(1, 0, folderBadge("Sent", 1));
+        tableFolders.setCell(2, 0, folderBadge("Drafts", 2));
+        tableFolders.setCell(3, 0, folderBadge("Trash", 3));
+        tableFolders.setCell(4, 0, folderBadge("Archive", 4));
+    }
+
     method void syncFolderView() {
         string fName = currentFolderName();
         visibleCount = 0;
@@ -682,37 +758,32 @@ class O9MailApp {
             i = i + 1;
         }
 
-        // Count messages per folder for left pane badges
-        int64 inbCount = 0;
-        int64 sntCount = 0;
-        int64 drfCount = 0;
-        int64 trsCount = 0;
-        int64 arcCount = 0;
-        i = 0;
-        while(i < totalMessages) {
-            if(cmp(msgFolders[i], "Inbox") == 0) {
-                inbCount = inbCount + 1;
+        if(viewMode) {
+            loadCounts();
+        } else {
+            i = 0;
+            while(i < 5) {
+                folderTotals[i] = 0;
+                folderUnread[i] = 0;
+                i = i + 1;
             }
-            if(cmp(msgFolders[i], "Sent") == 0) {
-                sntCount = sntCount + 1;
+            i = 0;
+            while(i < totalMessages) {
+                if(cmp(msgFolders[i], "Inbox") == 0) {
+                    folderTotals[0] = folderTotals[0] + 1;
+                } else if(cmp(msgFolders[i], "Sent") == 0) {
+                    folderTotals[1] = folderTotals[1] + 1;
+                } else if(cmp(msgFolders[i], "Drafts") == 0) {
+                    folderTotals[2] = folderTotals[2] + 1;
+                } else if(cmp(msgFolders[i], "Trash") == 0) {
+                    folderTotals[3] = folderTotals[3] + 1;
+                } else if(cmp(msgFolders[i], "Archive") == 0) {
+                    folderTotals[4] = folderTotals[4] + 1;
+                }
+                i = i + 1;
             }
-            if(cmp(msgFolders[i], "Drafts") == 0) {
-                drfCount = drfCount + 1;
-            }
-            if(cmp(msgFolders[i], "Trash") == 0) {
-                trsCount = trsCount + 1;
-            }
-            if(cmp(msgFolders[i], "Archive") == 0) {
-                arcCount = arcCount + 1;
-            }
-            i = i + 1;
         }
-
-        tableFolders.setCell(0, 0, cat("Inbox (", cat(countStr(inbCount), ")")));
-        tableFolders.setCell(1, 0, cat("Sent (", cat(countStr(sntCount), ")")));
-        tableFolders.setCell(2, 0, cat("Drafts (", cat(countStr(drfCount), ")")));
-        tableFolders.setCell(3, 0, cat("Trash (", cat(countStr(trsCount), ")")));
-        tableFolders.setCell(4, 0, cat("Archive (", cat(countStr(arcCount), ")")));
+        updateFolderBadges();
 
         // Select first message if visible
         if(visibleCount > 0) {
@@ -1300,6 +1371,8 @@ class O9MailApp {
                         row = row + 1;
                     }
                 }
+                loadCounts();
+                updateFolderBadges();
             }
         }
     }

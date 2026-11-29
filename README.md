@@ -277,7 +277,7 @@ send again. See `docs/DESIGN.md`.
 * **Sovereign Desktop Email Experience**: Full-featured graphical email client built natively in `o9` using Plan 9 `/dev/draw` and `libdraw`. Completely eliminates command-line mail reading while preserving zero-knowledge cryptographic guarantees.
 * **Designing Interfaces (O'Reilly) Architecture**:
   * **Three-Pane Email Reader**:
-    * **Left Pane (Mailboxes / Folders)**: `DrawTable` displaying `Inbox`, `Sent`, `Drafts`, `Trash` with message counts for the loaded page and a leading `*` on unread rows.
+    * **Left Pane (Mailboxes / Folders)**: `DrawTable` displaying `Inbox`, `Sent`, `Drafts`, `Trash`, `Archive` with per-folder total/unread counts from `view/inbox/counts.tab` and a leading `*` on unread rows.
     * **Middle Pane (Message Index)**: `DrawTable` with multi-column header (`From` / `To`, `Subject`, `Date`), instantaneous row selection, and keyboard navigation (`j`/`k`).
     * **Right Pane (Message Viewer & Provenance Inspector)**:
       * `DrawPropertySheet`: Formatted header inspection displaying `From`, `To`, `Date`, `Subject`, and RFC 8601 verdicts (`DKIM: pass`, `SPF: pass`, `DMARC: pass`, `O9SEAL3 Zero-Knowledge Guard`).

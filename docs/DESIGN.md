@@ -327,6 +327,18 @@ Read state is one small file at `<userDir>/flags/<ab>/<cd>/<mid>.flag`; it
 never stores message content. Deleting a message removes its flag. A missing
 flag means unread, so existing mailboxes need no migration.
 
+**Folder counts.** `<userDir>/counts.tab` holds five fixed lines,
+`<folder> <total> <unread>`. `inbox/counts.tab` serves them. `mailfs` adjusts
+them on commit, draft save, Sent archive, move, and delete, and `smtpd`
+increments Inbox on delivery. Every update takes the same `quota.lock` that
+guards `quota.used`, and rewrites the small file, so a delivery and a mailbox
+mutation cannot lose each other's increment. `markRead` decrements unread
+once, using the message's folder from its sidecar (or a read-only open when
+the sidecar is absent). If `counts.tab` is missing at unlock, one C pass walks
+the shards, reads the sidecars, and writes exact counts; a message without a
+sidecar counts as unread Inbox, which is where SMTP and pre-sidecar mail
+start. A rebuild also recomputes the file after it fills the sidecars.
+
 **Metadata sidecar.** Each message has a small
 `<userDir>/<ab>/<cd>/<mid>.meta` file holding one tab-separated line:
 `From`, `To`, `Subject`, `Date`, plaintext size, and folder. The line is
@@ -406,8 +418,7 @@ plaintext plus the record headers, not the whole message.
 
 Before production, add a cached chunk index so a ranged read does not walk
 every preceding record header, a search index over the metadata sidecars,
-maintained per-folder unread counters, per-user rate limits, and cleanup of
-old Trash. The sharded
+per-user rate limits, and cleanup of old Trash. The sharded
 mailbox and per-user bucket index above replace the 128-message cap, the flat
 directory, and the full-mailbox dedup scan. Audit rotation archives old events
 by month; an operator retention policy for that archive remains. Multiuser

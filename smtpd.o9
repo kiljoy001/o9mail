@@ -4,6 +4,7 @@ import "stdlib/string.o9";
 import "stdlib/net.o9";
 import "security.o9";
 import "smtpclient.o9";
+import "counts.o9";
 
 // Low-level network, crypto, and filesystem primitives for RFC 5321 SMTP server
 // with zero-knowledge hybrid public-key sealing.
@@ -1629,6 +1630,8 @@ class SmtpSession {
                 Task<int64> adjTask = spawn SmtpQuotaAdjustRaw(userMaildir, sz);
                 adjTask.await();
             }
+            Task<int64> counts = spawn CountsAdjustRaw(userMaildir, "Inbox", 1, 1);
+            counts.await();
             print("smtpd: zero-knowledge sealed message ", mid, " stored in ", destPath, " (", bodyLen, " body bytes)\n");
             return true;
         }

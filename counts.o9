@@ -1,0 +1,214 @@
+// Per-folder message totals and unread counts, shared by mailfs and smtpd.
+// <userDir>/counts.tab has five fixed lines:
+//   Inbox <total> <unread>
+//   Sent <total> <unread>
+//   Drafts <total> <unread>
+//   Trash <total> <unread>
+//   Archive <total> <unread>
+// Updates take the same quota.lock that guards quota.used, so a delivery and
+// a mailbox mutation cannot lose each other's increment.
+
+function CountsLockRaw(string userDir) int64 {
+    int64 fd;
+    c {
+        char *u = o9_string_cstr(userDir);
+        char p[1200];
+        int f, i;
+
+        fd = -1;
+        if(u != nil){
+            snprint(p, sizeof p, "%s/quota.lock", u);
+            for(i = 0; i < 500; i++){
+                f = open(p, ORDWR);
+                if(f < 0)
+                    f = create(p, ORDWR|OEXCL, DMEXCL|0600);
+                if(f >= 0){
+                    fd = f;
+                    break;
+                }
+                sleep(10);
+            }
+            free(u);
+        }
+    }
+    return fd;
+}
+
+function CountsUnlockRaw(int64 fd) int64 {
+    int64 ok;
+    c {
+        ok = (fd >= 0) ? close((int)fd) : -1;
+    }
+    return ok;
+}
+
+function CountsExistsRaw(string userDir) bool {
+    bool out;
+    c {
+        char *u = o9_string_cstr(userDir);
+        char p[1200];
+        out = 0;
+        if(u != nil){
+            snprint(p, sizeof p, "%s/counts.tab", u);
+            if(access(p, 0) == 0)
+                out = 1;
+            free(u);
+        }
+    }
+    return out;
+}
+
+function CountsReadRaw(string userDir) string {
+    string out;
+    c {
+        char *u = o9_string_cstr(userDir);
+        char p[1200];
+        char buf[512];
+        int fd;
+        vlong n;
+
+        out = o9_string_from_c("");
+        if(u != nil){
+            snprint(p, sizeof p, "%s/counts.tab", u);
+            fd = open(p, OREAD);
+            if(fd >= 0){
+                n = read(fd, buf, sizeof buf - 1);
+                close(fd);
+                if(n > 0){
+                    buf[n] = 0;
+                    o9_string_release(out);
+                    out = o9_string_from_c(buf);
+                }
+            }
+            free(u);
+        }
+    }
+    return out;
+}
+
+function CountsWriteRaw(string userDir, string data) int64 {
+    int64 ok;
+    c {
+        char *u = o9_string_cstr(userDir);
+        char p[1200];
+        char *d;
+        int fd;
+        vlong n;
+
+        ok = -1;
+        if(u != nil){
+            d = o9_string_data(data);
+            n = o9_string_len(data);
+            snprint(p, sizeof p, "%s/counts.tab", u);
+            fd = create(p, OWRITE|OTRUNC, 0600);
+            if(fd >= 0){
+                if(d != nil && write(fd, d, n) == n)
+                    ok = 0;
+                close(fd);
+            }
+            free(u);
+        }
+    }
+    return ok;
+}
+
+// Apply one delta while the caller holds quota.lock.
+function CountsUpdateRaw(string userDir, string folder, int64 dt, int64 du) int64 {
+    int64 ok;
+    c {
+        char *u = o9_string_cstr(userDir);
+        char *fo = o9_string_cstr(folder);
+        char path[1200], buf[512], out[512];
+        char *p, *e, *q;
+        vlong t[5], n[5];
+        int fd, i, idx;
+
+        ok = -1;
+        for(i = 0; i < 5; i++){ t[i] = 0; n[i] = 0; }
+        if(u != nil && fo != nil){
+            snprint(path, sizeof path, "%s/counts.tab", u);
+            fd = open(path, OREAD);
+            if(fd >= 0){
+                vlong r = read(fd, buf, sizeof buf - 1);
+                close(fd);
+                if(r > 0){
+                    buf[r] = 0;
+                    p = buf;
+                    for(i = 0; i < 5 && p != nil && *p != 0; i++){
+                        e = strchr(p, '\n');
+                        if(e != nil) *e = 0;
+                        q = strchr(p, ' ');
+                        if(q != nil){
+                            q++;
+                            t[i] = 0;
+                            while(*q >= '0' && *q <= '9'){ t[i] = t[i]*10 + (*q - '0'); q++; }
+                            while(*q == ' ') q++;
+                            n[i] = 0;
+                            while(*q >= '0' && *q <= '9'){ n[i] = n[i]*10 + (*q - '0'); q++; }
+                        }
+                        p = (e != nil) ? e + 1 : nil;
+                    }
+                }
+            }
+            idx = 0;
+            if(strcmp(fo, "Sent") == 0) idx = 1;
+            else if(strcmp(fo, "Drafts") == 0) idx = 2;
+            else if(strcmp(fo, "Trash") == 0) idx = 3;
+            else if(strcmp(fo, "Archive") == 0) idx = 4;
+            t[idx] += dt;
+            n[idx] += du;
+            if(t[idx] < 0) t[idx] = 0;
+            if(n[idx] < 0) n[idx] = 0;
+            if(n[idx] > t[idx]) n[idx] = t[idx];
+            snprint(out, sizeof out,
+                "Inbox %lld %lld\nSent %lld %lld\nDrafts %lld %lld\n"
+                "Trash %lld %lld\nArchive %lld %lld\n",
+                t[0], n[0], t[1], n[1], t[2], n[2],
+                t[3], n[3], t[4], n[4]);
+            fd = create(path, OWRITE|OTRUNC, 0600);
+            if(fd >= 0){
+                if(write(fd, out, strlen(out)) == strlen(out))
+                    ok = 0;
+                close(fd);
+            }
+        }
+        if(u != nil) free(u);
+        if(fo != nil) free(fo);
+    }
+    return ok;
+}
+
+function CountsAdjustRaw(string userDir, string folder, int64 dt, int64 du) int64 {
+    Task<int64> l;
+    int64 lock;
+    int64 ok;
+
+    l = spawn CountsLockRaw(userDir);
+    lock = l.take();
+    if(lock < 0) {
+        return -1;
+    }
+    Task<int64> u = spawn CountsUpdateRaw(userDir, folder, dt, du);
+    ok = u.take();
+    Task<int64> x = spawn CountsUnlockRaw(lock);
+    x.take();
+    return ok;
+}
+
+// Move one message between folders, carrying its unread state.
+function CountsMoveRaw(string userDir, string from, string to, int64 unread) int64 {
+    int64 ok = 0;
+    int64 du = 0;
+    if(unread != 0) {
+        du = 1;
+    }
+    Task<int64> t1 = spawn CountsAdjustRaw(userDir, from, -1, -du);
+    if(t1.take() != 0) {
+        ok = -1;
+    }
+    Task<int64> t2 = spawn CountsAdjustRaw(userDir, to, 1, du);
+    if(t2.take() != 0) {
+        ok = -1;
+    }
+    return ok;
+}

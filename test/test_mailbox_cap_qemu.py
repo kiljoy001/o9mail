@@ -167,6 +167,8 @@ def main():
                     "echo CAP-BULK-290",
                     "cat /tmp/mailmnt/0/view/inbox/index.tab >/tmp/cap-index-290.tab",
                     "echo cap-count-290 `{grep -c '^id=' /tmp/cap-index-290.tab}",
+                    "cat /tmp/mailmnt/0/view/inbox/counts.tab >/tmp/cap-counts-290.tab",
+                    "echo cap-counts-290 `{grep '^Inbox ' /tmp/cap-counts-290.tab}",
                     "echo 'after - 5' >/tmp/mailmnt/0/view/inbox/page.ctl",
                     "cat /tmp/mailmnt/0/view/inbox/page.tab >/tmp/cap-page.tab",
                     "echo cap-page-schema `{grep -c 'col=flags' /tmp/cap-page.tab}",
@@ -184,10 +186,14 @@ def main():
                     "ls /tmp/capstore/spool >[2=1]",
                     "cat /tmp/mailmnt/0/view/inbox/index.tab >/tmp/cap-index-295.tab",
                     "echo cap-count-295 `{grep -c '^id=' /tmp/cap-index-295.tab}",
+                    "cat /tmp/mailmnt/0/view/inbox/counts.tab >/tmp/cap-counts-295.tab",
+                    "echo cap-counts-295 `{grep '^Inbox ' /tmp/cap-counts-295.tab}",
                     bulk % (296, 300),
                     "echo CAP-BULK-300",
                     "cat /tmp/mailmnt/0/view/inbox/index.tab >/tmp/cap-index-300.tab",
                     "echo cap-count-300 `{grep -c '^id=' /tmp/cap-index-300.tab}",
+                    "cat /tmp/mailmnt/0/view/inbox/counts.tab >/tmp/cap-counts-300.tab",
+                    "echo cap-counts-300 `{grep '^Inbox ' /tmp/cap-counts-300.tab}",
                     "echo cap-unique-300 `{awk '/^id=/{sub(/^id=/,\"\");print}' /tmp/cap-index-300.tab | sort -u | wc -l}",
                     "echo cap-seal3 `{grep -l '^O9SEAL3' " + shard_files + " | wc -l}",
                     "awk '/^id=/{sub(/^id=/,\"\");print}' /tmp/cap-index-300.tab | sort > /tmp/cap-index-ids",
@@ -195,6 +201,8 @@ def main():
                     "echo $mid >/tmp/mailmnt/0/view/inbox/select",
                     "echo $mid >/tmp/mailmnt/0/view/inbox/read",
                     "echo cap-flag-selected `{cat /tmp/mailmnt/0/view/inbox/flag}",
+                    "cat /tmp/mailmnt/0/view/inbox/counts.tab >/tmp/cap-counts-read.tab",
+                    "echo cap-counts-read `{grep '^Inbox ' /tmp/cap-counts-read.tab}",
                 ]
                 for command in commands:
                     guest(command, 900 if "for(i in `{awk 'BEGIN{for(i=" in command
@@ -368,6 +376,12 @@ def main():
                     raise AssertionError("paged rows did not carry the subject from metadata")
                 if not has_line("cap-flag-selected read"):
                     raise AssertionError("inbox/read did not mark the selected message")
+                for line in ("cap-counts-290 Inbox 290 290",
+                             "cap-counts-295 Inbox 295 295",
+                             "cap-counts-300 Inbox 300 300",
+                             "cap-counts-read Inbox 300 299"):
+                    if not has_line(line):
+                        raise AssertionError("folder counts are wrong: " + line)
                 if not has_line("CAP-PAGE-OK"):
                     raise AssertionError("keyset page walk did not match index.tab")
                 if not has_line("cap-page-count 300") or not has_line("cap-page-unique 300"):

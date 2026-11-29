@@ -5,6 +5,7 @@ import "stdlib/collections.o9";
 import "stdlib/string.o9";
 import "security.o9";
 import "smtpclient.o9";
+import "counts.o9";
 
 // All paths below are made from a private root, a verified AppUser principal,
 // and a server-generated hex identifier. Nothing supplied over 9P is a path.
@@ -3622,6 +3623,186 @@ function MailMetaRowsRaw(string ids, int64 rows, string userDir,
     return out;
 }
 
+// Rebuild counts.tab from the message shards.  A sidecar gives the folder
+// without unsealing; a message without one is counted as unread Inbox, which
+// is where SMTP delivery and pre-sidecar mail start.  One C pass, no tasks.
+function MailCountsReconcileRaw(string userDir, string keyHex) int64 {
+    int64 ok;
+    c {
+        extern int crypto_aead_unlock(uchar*, uchar*, const uchar*,
+            const uchar*, const uchar*, ulong, const uchar*, ulong);
+        uchar key[32], dk[32];
+        uchar *plain, *dec;
+        char *u, *k, *p, *q, *e;
+        char p1[1400], p2[1500], p3[1600], fp[1500], out[512];
+        Dir *top = nil, *mid = nil, *leaf = nil;
+        vlong t[5], n[5], plen, clen, z;
+        int tfd, mfd, lfd, tn, mn, ln, i, j, l, fd, idx, haveKey;
+        int hi, lo, nf;
+
+        ok = -1;
+        for(i = 0; i < 5; i++){ t[i] = 0; n[i] = 0; }
+        u = o9_string_cstr(userDir);
+        k = o9_string_cstr(keyHex);
+        haveKey = 0;
+        if(k != nil && strlen(k) == 64){
+            haveKey = 1;
+            for(i = 0; i < 32; i++){
+                hi = k[2*i];
+                lo = k[2*i+1];
+                if(hi >= '0' && hi <= '9') hi -= '0';
+                else if(hi >= 'a' && hi <= 'f') hi = hi - 'a' + 10;
+                else { haveKey = 0; break; }
+                if(lo >= '0' && lo <= '9') lo -= '0';
+                else if(lo >= 'a' && lo <= 'f') lo = lo - 'a' + 10;
+                else { haveKey = 0; break; }
+                key[i] = (hi << 4) | lo;
+            }
+        }
+        if(haveKey)
+            hmac_sha2_256(key, 32, (uchar*)"o9meta", 6, dk, nil);
+        if(u != nil && k != nil){
+            tfd = open(u, OREAD);
+            if(tfd >= 0){
+                tn = dirreadall(tfd, &top);
+                close(tfd);
+                if(tn > 0 && top != nil){
+                    for(i = 0; i < tn; i++){
+                        if(!(top[i].mode & DMDIR) || strlen(top[i].name) != 2)
+                            continue;
+                        if(!((top[i].name[0] >= '0' && top[i].name[0] <= '9') ||
+                             (top[i].name[0] >= 'a' && top[i].name[0] <= 'f')) ||
+                           !((top[i].name[1] >= '0' && top[i].name[1] <= '9') ||
+                             (top[i].name[1] >= 'a' && top[i].name[1] <= 'f')))
+                            continue;
+                        snprint(p1, sizeof p1, "%s/%s", u, top[i].name);
+                        mfd = open(p1, OREAD);
+                        if(mfd < 0)
+                            continue;
+                        mn = dirreadall(mfd, &mid);
+                        close(mfd);
+                        if(mn <= 0 || mid == nil){
+                            free(mid);
+                            mid = nil;
+                            continue;
+                        }
+                        for(j = 0; j < mn; j++){
+                            if(!(mid[j].mode & DMDIR) || strlen(mid[j].name) != 2)
+                                continue;
+                            if(!((mid[j].name[0] >= '0' && mid[j].name[0] <= '9') ||
+                                 (mid[j].name[0] >= 'a' && mid[j].name[0] <= 'f')) ||
+                               !((mid[j].name[1] >= '0' && mid[j].name[1] <= '9') ||
+                                 (mid[j].name[1] >= 'a' && mid[j].name[1] <= 'f')))
+                                continue;
+                            snprint(p2, sizeof p2, "%s/%s", p1, mid[j].name);
+                            lfd = open(p2, OREAD);
+                            if(lfd < 0)
+                                continue;
+                            ln = dirreadall(lfd, &leaf);
+                            close(lfd);
+                            if(ln <= 0 || leaf == nil){
+                                free(leaf);
+                                leaf = nil;
+                                continue;
+                            }
+                            for(l = 0; l < ln; l++){
+                                char midbuf[33];
+                                if(leaf[l].mode & DMDIR)
+                                    continue;
+                                if(strlen(leaf[l].name) != 36 ||
+                                   strcmp(leaf[l].name + 32, ".enc") != 0)
+                                    continue;
+                                memmove(midbuf, leaf[l].name, 32);
+                                midbuf[32] = 0;
+                                idx = 0;
+                                snprint(p3, sizeof p3, "%s/%s.meta", p2, midbuf);
+                                fd = open(p3, OREAD);
+                                if(fd >= 0){
+                                    plain = malloc(65537);
+                                    plen = 0;
+                                    if(plain != nil){
+                                        while(plen < 65536){
+                                            vlong r = read(fd, plain + plen, 65536 - plen);
+                                            if(r <= 0)
+                                                break;
+                                            plen += r;
+                                        }
+                                    }
+                                    close(fd);
+                                    if(plain != nil && haveKey && plen >= 48 &&
+                                       memcmp(plain, "O9META1\n", 8) == 0){
+                                        clen = plen - 48;
+                                        dec = malloc(clen + 1);
+                                        if(dec != nil &&
+                                           crypto_aead_unlock(dec, plain + 32, dk,
+                                               plain + 8, nil, 0, plain + 48,
+                                               clen) == 0){
+                                            dec[clen] = 0;
+                                            nf = 0;
+                                            for(z = 0; z < clen && nf < 5; z++)
+                                                if(dec[z] == '\t'){
+                                                    dec[z] = 0;
+                                                    nf++;
+                                                    if(nf == 5)
+                                                        break;
+                                                }
+                                            /* folder is the sixth field */
+                                            p = (char*)dec;
+                                            for(z = 0; z < 5 && p != nil; z++){
+                                                q = strchr(p, '\t');
+                                                if(q == nil) break;
+                                                p = q + 1;
+                                            }
+                                            if(p != nil){
+                                                e = strchr(p, '\n');
+                                                if(e != nil) *e = 0;
+                                                if(strcmp(p, "Sent") == 0) idx = 1;
+                                                else if(strcmp(p, "Drafts") == 0) idx = 2;
+                                                else if(strcmp(p, "Trash") == 0) idx = 3;
+                                                else if(strcmp(p, "Archive") == 0) idx = 4;
+                                            }
+                                        }
+                                        if(dec != nil) free(dec);
+                                    }
+                                    if(plain != nil) free(plain);
+                                }
+                                snprint(fp, sizeof fp,
+                                    "%s/flags/%c%c/%c%c/%s.flag",
+                                    u, midbuf[0], midbuf[1], midbuf[2],
+                                    midbuf[3], midbuf);
+                                t[idx]++;
+                                if(access(fp, 0) != 0)
+                                    n[idx]++;
+                            }
+                            free(leaf);
+                            leaf = nil;
+                        }
+                        free(mid);
+                        mid = nil;
+                    }
+                }
+                free(top);
+                top = nil;
+            }
+            snprint(out, sizeof out,
+                "Inbox %lld %lld\nSent %lld %lld\nDrafts %lld %lld\n"
+                "Trash %lld %lld\nArchive %lld %lld\n",
+                t[0], n[0], t[1], n[1], t[2], n[2],
+                t[3], n[3], t[4], n[4]);
+            snprint(p3, sizeof p3, "%s/counts.tab", u);
+            fd = create(p3, OWRITE|OTRUNC, 0600);
+            if(fd >= 0){
+                if(write(fd, out, strlen(out)) == strlen(out))
+                    ok = 0;
+                close(fd);
+            }
+        }
+        if(u != nil) free(u);
+        if(k != nil) free(k);
+    }
+    return ok;
+}
+
 function MailSourceMatchRaw(string envelope, string source) bool {
     bool match;
     c {
@@ -3920,6 +4101,26 @@ class MailDisk {
 
     method bool metaWrite(string userDir, string mid, string blob) {
         return write(metaPath(userDir, mid), blob);
+    }
+
+    method int64 countsAdjust(string userDir, string folder, int64 dt, int64 du) {
+        Task<int64> t = spawn CountsAdjustRaw(userDir, folder, dt, du);
+        return t.take();
+    }
+
+    method int64 countsMove(string userDir, string from, string to, int64 unread) {
+        Task<int64> t = spawn CountsMoveRaw(userDir, from, to, unread);
+        return t.take();
+    }
+
+    method string countsRead(string userDir) {
+        Task<string> t = spawn CountsReadRaw(userDir);
+        return t.take();
+    }
+
+    method bool countsExists(string userDir) {
+        Task<bool> t = spawn CountsExistsRaw(userDir);
+        return t.take();
     }
 
     method int64 parseDec(string value) {
@@ -4398,11 +4599,22 @@ class MailView {
         return t.take();
     }
 
-    private method bool markRead(string principal, string mid) {
+    private method bool markRead(string id, string principal, string mid) {
         if(!disk.hexId(mid)) {
             return false;
         }
-        return disk.flagWrite(userDir(principal), mid);
+        string udir = userDir(principal);
+        bool wasUnread = !disk.flagExists(udir, mid);
+        if(!disk.flagWrite(udir, mid)) {
+            return false;
+        }
+        if(wasUnread) {
+            string folder = folderOf(id, principal, mid);
+            if(len(folder) > 0) {
+                disk.countsAdjust(udir, folder, 0, -1);
+            }
+        }
+        return true;
     }
 
     private method string pageNext(string id, string principal) {
@@ -4530,6 +4742,10 @@ class MailView {
             selected.set(id, mid);
         }
         writeMetaFor(principal, mid, raw, "Drafts", dedupKeys.get(id));
+        disk.flagWrite(userDir(principal), mid);
+        if(!update) {
+            disk.countsAdjust(userDir(principal), "Drafts", 1, 0);
+        }
         draftsTo.set(id, "");
         draftsSubject.set(id, "");
         draftsBody.set(id, "");
@@ -4598,6 +4814,7 @@ class MailView {
         tree.live("inbox/select", true);
         tree.live("inbox/read", true);
         tree.live("inbox/flag", false);
+        tree.live("inbox/counts.tab", false);
         tree.live("inbox/message", false);
         tree.text("inbox/origin", "", false);
         tree.live("inbox/append", true);
@@ -5336,6 +5553,8 @@ class MailView {
         }
         dedupDirty.set(principal, 0);
         dedupWriteClean(principal);
+        Task<int64> counts = spawn MailCountsReconcileRaw(userDir(principal), key);
+        counts.take();
         return indexed;
     }
 
@@ -5360,8 +5579,10 @@ class MailView {
                 skipped = skipped + 1;
             } else {
                 unseals = unseals + 1;
+                string promotedFolder = folderOfOpened(opened);
                 writeMetaFor(principal, mid, disk.extract(opened),
-                    folderOfOpened(opened), key);
+                    promotedFolder, key);
+                disk.countsAdjust(userDir(principal), promotedFolder, 1, 1);
                 string source = disk.origin(opened);
                 if(source == nil || len(source) == 0) {
                     skipped = skipped + 1;
@@ -5664,6 +5885,14 @@ class MailView {
             }
             return "unread\n";
         }
+        if(cmp(path, "inbox/counts.tab") == 0) {
+            if(!unlocked(id)) { return nil; }
+            string raw = disk.countsRead(userDir(principal));
+            if(raw == nil || len(raw) == 0) {
+                return "Inbox 0 0\nSent 0 0\nDrafts 0 0\nTrash 0 0\nArchive 0 0\n";
+            }
+            return raw;
+        }
         if(cmp(path, "outbox/to") == 0) {
             return cat(outboxTo.get(id), "\n");
         }
@@ -5753,6 +5982,11 @@ class MailView {
                     return -1;
                 }
                 dedupKeys.set(id, dedupKey);
+                if(!disk.countsExists(userDir(principal))) {
+                    Task<int64> counts = spawn MailCountsReconcileRaw(
+                        userDir(principal), dedupKey);
+                    counts.take();
+                }
                 int64 qv = 0;
                 if(dedupRebuilt.get(id) == 0 && fixed == 0) {
                     Task<int64> qr = spawn MailQuotaReadRaw(userDir(principal));
@@ -5802,7 +6036,7 @@ class MailView {
         }
         if(cmp(path, "inbox/read") == 0) {
             string mid = spawn MailTrimRaw(text).take();
-            if(!markRead(principal, mid)) { return -1; }
+            if(!markRead(id, principal, mid)) { return -1; }
             return len(text);
         }
         if(cmp(path, "inbox/append") == 0) {
@@ -5859,6 +6093,7 @@ class MailView {
             }
             quotaAdjust(principal, len(blob));
             writeMetaFor(principal, mid, draft, "Inbox", dedupKeys.get(id));
+            disk.countsAdjust(userDir(principal), "Inbox", 1, 1);
             if(dtag != nil && !dedupAdd(principal, dtag, mid)) {
                 print("mailfs: dedup insert failed for ", mid, "\n");
             }
@@ -5879,6 +6114,12 @@ class MailView {
             if(!disk.hexId(mid)) { return -1; }
             string opened = openEnvelope(id, principal, mid);
             if(opened == nil) { return -1; }
+            string fromFolder = folderOfOpened(opened);
+            bool wasUnread = !disk.flagExists(userDir(principal), mid);
+            int64 uflag = 0;
+            if(wasUnread) {
+                uflag = 1;
+            }
             string source = disk.origin(opened);
             string raw = disk.extract(opened);
             if(raw == nil) { return -1; }
@@ -5894,6 +6135,7 @@ class MailView {
             if(newSize < 0) { newSize = 0; }
             quotaAdjust(principal, newSize - oldSize);
             metaRefolder(principal, mid, folder, dedupKeys.get(id));
+            disk.countsMove(userDir(principal), fromFolder, folder, uflag);
             return len(text);
         }
         if(cmp(path, "inbox/delete") == 0) {
@@ -5911,6 +6153,11 @@ class MailView {
                 }
             }
             if(cmp(folder, "Trash") != 0) { return -1; }
+            bool wasUnread = !disk.flagExists(userDir(principal), mid);
+            int64 udelta = 0;
+            if(wasUnread) {
+                udelta = -1;
+            }
             string source = disk.origin(opened);
             string encPath = resolveMsgPath(principal, mid);
             int64 oldSize = disk.fileSize(encPath);
@@ -5919,6 +6166,7 @@ class MailView {
             if(disk.remove(encPath) != 0) { return -1; }
             disk.flagRemove(userDir(principal), mid);
             disk.metaRemove(userDir(principal), mid);
+            disk.countsAdjust(userDir(principal), folder, -1, udelta);
             quotaAdjust(principal, -oldSize);
             if(source != nil && len(source) > 0) {
                 string dk = dedupKeys.get(id);
@@ -6076,6 +6324,8 @@ class MailView {
                         quotaAdjust(principal, len(sealed));
                         writeMetaFor(principal, sentMid, rawMsg, "Sent",
                             dedupKeys.get(id));
+                        disk.flagWrite(userDir(principal), sentMid);
+                        disk.countsAdjust(userDir(principal), "Sent", 1, 0);
                     }
                 } else {
                     print("mailfs: sent archive shard creation failed for ", sentMid, "\n");
