@@ -15,7 +15,8 @@ function SubmissionSetRaw(string mailRoot, string local, string password) int64 
         vlong n;
 
         ok = -1;
-        if(r != nil && l != nil && pw != nil && strlen(l) > 0 && strlen(l) < 100){
+        if(r != nil && l != nil && pw != nil && strlen(l) > 0 && strlen(l) < 100 &&
+           strstr(l, "/") == nil && strstr(l, "..") == nil && strcmp(l, ".") != 0){
             genrandom(salt, sizeof salt);
             for(i = 0; i < 32; i++)
                 snprint(saltHex + 2*i, 3, "%.2x", salt[i]);
@@ -60,10 +61,18 @@ function SubmissionCheckRaw(string mailRoot, string local, string password) int6
         char *q;
         uchar salt[32], h[32], t[32];
         vlong rounds, n;
-        int fd, i, j, hi, lo, diff;
+        int fd, i, j, hi, lo, diff, have;
 
         ok = 0;
-        if(r != nil && l != nil && pw != nil && strlen(l) > 0 && strlen(l) < 100){
+        have = 0;
+        rounds = 20000;
+        memset(salt, 0, sizeof salt);
+        memset(want, '0', 64);
+        want[64] = 0;
+        if(r != nil && l != nil && pw != nil &&
+           strlen(l) > 0 && strlen(l) < 100 &&
+           strstr(l, "/") == nil && strstr(l, "..") == nil &&
+           strcmp(l, ".") != 0){
             snprint(p, sizeof p, "%s/%s/submission.pass", r, l);
             fd = open(p, OREAD);
             if(fd >= 0){
@@ -80,8 +89,8 @@ function SubmissionCheckRaw(string mailRoot, string local, string password) int6
                     while(*q == ' ') q++;
                     rounds = 0;
                     while(*q >= '0' && *q <= '9'){ rounds = rounds*10 + (*q - '0'); q++; }
-                    if(rounds > 0 && rounds < 1000000 && strlen(saltHex) == 64 &&
-                       strlen(want) == 64){
+                    if(rounds > 0 && rounds < 1000000 &&
+                       strlen(saltHex) == 64 && strlen(want) == 64){
                         for(i = 0; i < 32; i++){
                             hi = saltHex[2*i];
                             lo = saltHex[2*i+1];
@@ -93,23 +102,28 @@ function SubmissionCheckRaw(string mailRoot, string local, string password) int6
                             else lo = 0;
                             salt[i] = (hi << 4) | lo;
                         }
-                        n = strlen(pw);
-                        hmac_sha2_256(salt, 32, (uchar*)pw, n, h, nil);
-                        for(j = 0; j < rounds; j++){
-                            hmac_sha2_256(h, 32, salt, 32, t, nil);
-                            memmove(h, t, 32);
-                        }
-                        for(i = 0; i < 32; i++)
-                            snprint(got + 2*i, 3, "%.2x", h[i]);
-                        got[64] = 0;
-                        diff = 0;
-                        for(i = 0; i < 64; i++)
-                            diff |= got[i] ^ want[i];
-                        if(diff == 0)
-                            ok = 1;
+                        have = 1;
                     }
                 }
             }
+        }
+        if(rounds <= 0 || rounds > 1000000)
+            rounds = 20000;
+        if(pw != nil){
+            n = strlen(pw);
+            hmac_sha2_256(salt, 32, (uchar*)pw, n, h, nil);
+            for(j = 0; j < rounds; j++){
+                hmac_sha2_256(h, 32, salt, 32, t, nil);
+                memmove(h, t, 32);
+            }
+            for(i = 0; i < 32; i++)
+                snprint(got + 2*i, 3, "%.2x", h[i]);
+            got[64] = 0;
+            diff = 0;
+            for(i = 0; i < 64; i++)
+                diff |= got[i] ^ want[i];
+            if(have && diff == 0)
+                ok = 1;
         }
         if(r != nil) free(r);
         if(l != nil) free(l);

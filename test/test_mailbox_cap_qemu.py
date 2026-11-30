@@ -9,9 +9,12 @@ and 300, restarts after deleting dedup/ready, recovers an interrupted
 <mid>.enc.tmp/.done write, migrates a legacy flat file, and reads all 300.
 """
 
+import base64
 import importlib.util
 import os
 import re
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -24,6 +27,141 @@ HALATHA = Path(os.environ.get("HALATHA_ROOT", PROJECT.parent / "halatha")).resol
 BUILDER = HALATHA / "extras/9front/kernel/build-kernel.py"
 
 
+class Smtp:
+    """Line-oriented SMTP client over a plain or TLS socket."""
+
+    def __init__(self, port):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=15)
+        self.f = self.sock.makefile("rb")
+
+    def send(self, line):
+        self.sock.sendall((line + "\r\n").encode())
+
+    def resp(self):
+        lines = []
+        while True:
+            raw = self.f.readline()
+            if not raw:
+                raise AssertionError("AUTH WIRE FAIL connection closed")
+            text = raw.decode("utf-8", "replace").rstrip("\r\n")
+            lines.append(text)
+            if len(text) >= 4 and text[:3].isdigit() and text[3] == " ":
+                return lines
+            if len(text) < 4:
+                return lines
+
+    def code(self):
+        return self.resp()[0][:3]
+
+    def starttls(self):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        self.sock = ctx.wrap_socket(self.sock)
+        self.f = self.sock.makefile("rb")
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def auth_plain(user, password):
+    return base64.b64encode(
+        b"\0" + user.encode() + b"\0" + password.encode()).decode()
+
+
+def auth_wire(port, user, password):
+    """Exercise AUTH the way finding 7 requires.  Raises on the first fault."""
+
+    def fail(message):
+        print("AUTH WIRE FAIL", message)
+        raise AssertionError("wire AUTH checks failed: " + message)
+
+    def tls_session(p):
+        t = Smtp(p)
+        t.code()
+        t.send("EHLO wire")
+        t.resp()
+        t.send("STARTTLS")
+        if t.code() != "220":
+            fail("STARTTLS refused")
+        t.starttls()
+        t.send("EHLO wire")
+        if not any("AUTH" in line for line in t.resp()):
+            fail("AUTH not advertised after TLS")
+        return t
+
+    c = Smtp(port)
+    c.code()
+    c.send("EHLO wire")
+    if any("AUTH" in line for line in c.resp()):
+        fail("AUTH advertised before TLS")
+
+    good = auth_plain(user, password)
+    c.send("AUTH PLAIN " + good)
+    if c.code() != "530":
+        fail("AUTH accepted before TLS")
+
+    c.send("STARTTLS")
+    if c.code() != "220":
+        fail("STARTTLS refused")
+    c.starttls()
+    c.send("EHLO wire")
+    if not any("AUTH" in line for line in c.resp()):
+        fail("AUTH not advertised after TLS")
+
+    c.send("AUTH PLAIN " + good)
+    if c.code() != "235":
+        fail("valid credentials rejected")
+    c.send("MAIL FROM:<bob@cirno>")
+    if c.code() != "553":
+        fail("authenticated session sent as another user")
+    c.send("MAIL FROM:<" + user + "@cirno>")
+    if c.code() != "250":
+        fail("authenticated sender rejected")
+    c.send("RSET")
+    c.code()
+
+    c.send("AUTH PLAIN")
+    if c.code() != "334":
+        fail("bare AUTH PLAIN did not request a continuation")
+    c.send(good)
+    if c.code() != "235":
+        fail("AUTH PLAIN continuation rejected")
+
+    c.send("AUTH PLAIN " + auth_plain("nobody", "x"))
+    unknown = c.resp()
+    c.send("AUTH PLAIN " + auth_plain(user, "wrong"))
+    wrong = c.resp()
+    if unknown != wrong or not unknown[0].startswith("535"):
+        fail("unknown user and bad password answer differently")
+    c.send("AUTH PLAIN " + auth_plain("../x", password))
+    if c.code() != "535":
+        fail("local part with a path traversal was not rejected")
+    c.close()
+
+    # Per-connection limit: 10 failures, then even a valid login is refused.
+    l = tls_session(port)
+    for _ in range(12):
+        l.send("AUTH PLAIN " + auth_plain(user, "wrong"))
+        l.resp()
+    l.send("AUTH PLAIN " + good)
+    if l.code() != "454":
+        fail("per-connection failure limit not enforced")
+    l.close()
+
+    # Per-user backoff survives the closed connection.
+    b = tls_session(port)
+    b.send("AUTH PLAIN " + good)
+    if b.code() != "454":
+        fail("per-user backoff not enforced")
+    b.close()
+
+    print("AUTH WIRE PASS")
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: test_mailbox_cap_qemu.py /path/to/9front.img")
@@ -33,7 +171,7 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="o9mail-cap-") as temporary:
         work = Path(temporary)
-        for name in ("mailfs", "enroll", "respond", "smtpd", "smtpout", "test_rate", "o9backup", "test_auth", "test_queuecrypt", "mailq"):
+        for name in ("mailfs", "enroll", "respond", "smtpd", "smtpout", "test_rate", "o9backup", "test_auth", "test_queuecrypt", "mailq", "o9passwd"):
             with (work / f"{name}.c").open("w") as output:
                 subprocess.run([str(O9 / "o9c/o9c"), f"{name}.o9"],
                                cwd=PROJECT, stdout=output, check=True)
@@ -54,7 +192,7 @@ def main():
         runtime = ("mkfile", "o9.h", "o9_runtime.c", "o9_filetree.c",
                    "o9_view.c", "o9_tab_discard.c", "o9_crypto.c",
                    "monocypher.c", "monocypher.h", "o9_dispatch_amd64.s")
-        for name in ("mailfs.c", "enroll.c", "respond.c", "smtpd.c", "smtpout.c", "test_rate.c", "o9backup.c", "test_auth.c", "test_queuecrypt.c", "mailq.c"):
+        for name in ("mailfs.c", "enroll.c", "respond.c", "smtpd.c", "smtpout.c", "test_rate.c", "o9backup.c", "test_auth.c", "test_queuecrypt.c", "mailq.c", "o9passwd.c"):
             subprocess.run(["mcopy", "-i", fat, str(work / name),
                             f"::o9mail/{name}"], check=True)
         for name in runtime:
@@ -66,7 +204,7 @@ def main():
 
         qemu = ["qemu-system-x86_64", "-m", "1024", "-display", "none",
                 "-monitor", "none", "-serial", "stdio", "-no-reboot",
-                "-netdev", "user,id=n0", "-device", "e1000,netdev=n0",
+                "-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:12561-:2561", "-device", "e1000,netdev=n0",
                 "-drive", f"file={disk},format=raw,if=ide,index=0"]
         if os.access("/dev/kvm", os.R_OK | os.W_OK):
             qemu.insert(1, "-enable-kvm")
@@ -146,6 +284,7 @@ def main():
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/test_auth.6 /tmp/o9mail/test_auth.c",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/test_queuecrypt.6 /tmp/o9mail/test_queuecrypt.c",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/mailq.6 /tmp/o9mail/mailq.c",
+                    "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/o9passwd.6 /tmp/o9mail/o9passwd.c",
                     "6l -o /tmp/mailfs /tmp/o9mail/mailfs.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/mail-enroll /tmp/o9mail/enroll.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/mail-respond /tmp/o9mail/respond.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
@@ -156,6 +295,7 @@ def main():
                     "6l -o /tmp/auth-test /tmp/o9mail/test_auth.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/queue-test /tmp/o9mail/test_queuecrypt.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/mailq /tmp/o9mail/mailq.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
+                    "6l -o /tmp/o9passwd-bin /tmp/o9mail/o9passwd.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "/tmp/rate-test rate-test",
                     "/tmp/auth-test auth-test",
                     "mkdir /tmp/capstore", "chmod 700 /tmp/capstore",
@@ -383,6 +523,13 @@ def main():
                     "cat /tmp/mailmnt/0/view/inbox/counts.tab >/tmp/cap-queue-counts.tab",
                     "echo cap-queue-inbox `{grep '^Inbox ' /tmp/cap-queue-counts.tab}",
                     "cat /tmp/cap-smtpd-queue.log",
+                    "echo secret | /tmp/o9passwd-bin o9passwd /tmp/capstore alice",
+                    "auth/rsagen -t 'service=tls role=client owner=*' >/tmp/tls.key",
+                    "auth/rsa2x509 'C=US CN=cirno' /tmp/tls.key | auth/pemencode CERTIFICATE >/tmp/tls.cert",
+                    "cat /tmp/tls.key >/mnt/factotum/ctl",
+                    "O9MAIL_AUTH=1 O9MAIL_AUTH_FAILS=10 /tmp/mail-smtpd smtpd tcp!*!2561 cirno /tmp/keys-alice.tab /tmp/capstore /tmp/capstore/spool /tmp/tls.cert >/tmp/cap-smtpd-auth.log >[2=1] &",
+                    "sleep 2",
+                    "cat /tmp/cap-smtpd-auth.log",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/test_queuecrypt.6 /tmp/o9mail/test_queuecrypt.c",
                     "6l -o /tmp/queue-test /tmp/o9mail/test_queuecrypt.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "ls -l /tmp/queue-test >[2=1]",
@@ -391,6 +538,7 @@ def main():
                     guest(command, 900 if "cap-index-restart.tab}) {" in command else 180)
 
                 log.flush()
+                auth_wire(12561, "alice", "secret")
                 transcript = logpath.read_text(errors="replace")
 
                 def has_line(text):

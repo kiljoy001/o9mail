@@ -768,6 +768,110 @@ function SmtpPlainPartsRaw(string dec) string {
     return out;
 }
 
+function SmtpLocalOkRaw(string local) bool {
+    bool ok;
+    c {
+        char *l = o9_string_cstr(local);
+        vlong n;
+        ok = 0;
+        if(l != nil){
+            n = strlen(l);
+            if(n > 0 && n < 100 && strstr(l, "/") == nil &&
+               strstr(l, "..") == nil && strcmp(l, ".") != 0)
+                ok = 1;
+            free(l);
+        }
+    }
+    return ok;
+}
+
+function SmtpAuthBlockedRaw(string path, int64 limit, int64 backoff) bool {
+    bool out;
+    c {
+        char *p = o9_string_cstr(path);
+        char buf[64], *q;
+        vlong count = 0, last = 0, now;
+        int fd;
+
+        out = 0;
+        if(p != nil){
+            fd = open(p, OREAD);
+            if(fd >= 0){
+                vlong r = read(fd, buf, sizeof buf - 1);
+                close(fd);
+                if(r > 0){
+                    buf[r] = 0;
+                    q = buf;
+                    while(*q >= '0' && *q <= '9'){ count = count*10 + (*q - '0'); q++; }
+                    while(*q == ' ') q++;
+                    while(*q >= '0' && *q <= '9'){ last = last*10 + (*q - '0'); q++; }
+                }
+            }
+            now = time(nil);
+            if(count >= limit && last > 0 && now - last < backoff)
+                out = 1;
+            free(p);
+        }
+    }
+    return out;
+}
+
+function SmtpAuthFailRaw(string path, int64 limit, int64 backoff) int64 {
+    int64 out;
+    c {
+        char *p = o9_string_cstr(path);
+        char dir[1400], buf[64], *sl, *q;
+        vlong count = 0, last = 0, now;
+        int fd;
+
+        out = 0;
+        if(p != nil){
+            snprint(dir, sizeof dir, "%s", p);
+            sl = strrchr(dir, '/');
+            if(sl != nil){
+                *sl = 0;
+                fd = create(dir, OREAD, DMDIR|0700);
+                if(fd >= 0) close(fd);
+            }
+            now = time(nil);
+            fd = open(p, OREAD);
+            if(fd >= 0){
+                vlong r = read(fd, buf, sizeof buf - 1);
+                close(fd);
+                if(r > 0){
+                    buf[r] = 0;
+                    q = buf;
+                    while(*q >= '0' && *q <= '9'){ count = count*10 + (*q - '0'); q++; }
+                    while(*q == ' ') q++;
+                    while(*q >= '0' && *q <= '9'){ last = last*10 + (*q - '0'); q++; }
+                }
+            }
+            if(last > 0 && now - last > backoff)
+                count = 0;
+            count++;
+            snprint(buf, sizeof buf, "%lld %lld\n", count, now);
+            fd = create(p, OWRITE|OTRUNC, 0600);
+            if(fd >= 0){
+                write(fd, buf, strlen(buf));
+                close(fd);
+            }
+            out = count;
+            free(p);
+        }
+    }
+    return out;
+}
+
+function SmtpAuthOkRaw(string path) int64 {
+    int64 out;
+    c {
+        char *p = o9_string_cstr(path);
+        out = -1;
+        if(p != nil){ out = remove(p); free(p); }
+    }
+    return out;
+}
+
 function SmtpPrivateDirRaw(string path) int64 {
     int64 ok;
     c {
@@ -1342,6 +1446,9 @@ class SmtpSession {
     private string authUser;
     private int64 authState;
     private string authName;
+    private int64 authFails;
+    private int64 authMax;
+    private int64 authBackoff;
     private string certPath;
     private bool tlsActive;
     private int64 maxBytes;
@@ -1389,6 +1496,11 @@ class SmtpSession {
         authUser = "";
         authState = 0;
         authName = "";
+        authFails = 0;
+        Task<int64> authMaxTask = spawn SmtpEnvIntRaw("O9MAIL_AUTH_FAILS", 3);
+        authMax = authMaxTask.await();
+        Task<int64> authBackTask = spawn SmtpEnvIntRaw("O9MAIL_AUTH_BACKOFF", 60);
+        authBackoff = authBackTask.await();
         tlsActive = false;
         sessionState = 0; // 0 = GREET, 1 = READY, 2 = MAIL, 3 = RCPT
         heloName = "";
@@ -2003,6 +2115,41 @@ class SmtpSession {
         return true;
     }
 
+    private method int64 authVerify(string user, string pass) {
+        Task<bool> localOk = spawn SmtpLocalOkRaw(user);
+        if(!localOk.take()) {
+            authFails = authFails + 1;
+            return 0;
+        }
+        string path = cat(cat(mailRoot, "/.authfail/"), user);
+        Task<bool> blocked = spawn SmtpAuthBlockedRaw(path, authMax, authBackoff);
+        if(blocked.take()) {
+            return -1;
+        }
+        Task<int64> ck = spawn SubmissionCheckRaw(mailRoot, user, pass);
+        if(ck.take() == 1) {
+            authUser = user;
+            authFails = 0;
+            Task<int64> ok = spawn SmtpAuthOkRaw(path);
+            ok.take();
+            return 1;
+        }
+        authFails = authFails + 1;
+        Task<int64> fr = spawn SmtpAuthFailRaw(path, authMax, authBackoff);
+        fr.take();
+        return 0;
+    }
+
+    private method void authReply(int64 v) {
+        if(v == 1) {
+            write("235 2.7.0 Authentication successful");
+        } else if(v == -1) {
+            write("454 4.7.0 Too many authentication failures");
+        } else {
+            write("535 5.7.8 Authentication failed");
+        }
+    }
+
     method bool processCommand(string line) {
         if(cmp(line, "__O9_LINE_TOO_LONG__") == 0) {
             write("500 5.5.2 Line too long");
@@ -2013,22 +2160,28 @@ class SmtpSession {
         if(len(trimmed) == 0) {
             return true;
         }
-        if(authState == 1 || authState == 2) {
+        if(authState == 1 || authState == 2 || authState == 3) {
             Task<string> decTask = spawn SmtpB64Raw(trimmed);
             string dec = decTask.take();
             if(authState == 1) {
                 authName = dec;
                 authState = 2;
                 write("334 UGFzc3dvcmQ6");
-            } else {
-                Task<int64> ck = spawn SubmissionCheckRaw(mailRoot, authName, dec);
-                int64 ok = ck.await();
+            } else if(authState == 2) {
                 authState = 0;
-                if(ok == 1) {
-                    authUser = authName;
-                    write("235 2.7.0 Authentication successful");
+                int64 v = authVerify(authName, dec);
+                authReply(v);
+            } else {
+                authState = 0;
+                Task<string> pairTask = spawn SmtpPlainPartsRaw(dec);
+                string pair = pairTask.take();
+                if(len(pair) == 0) {
+                    authFails = authFails + 1;
+                    authReply(0);
                 } else {
-                    write("535 5.7.8 Authentication failed");
+                    String ps = new String(pair);
+                    int64 v = authVerify(ps.line(0), ps.line(1));
+                    authReply(v);
                 }
             }
             return true;
@@ -2075,7 +2228,7 @@ class SmtpSession {
             if(len(certPath) > 0 && !tlsActive) {
                 write("250-STARTTLS");
             }
-            if(authEnabled) {
+            if(authEnabled && tlsActive) {
                 write("250-AUTH PLAIN LOGIN");
             }
             write("250-8BITMIME");
@@ -2089,25 +2242,32 @@ class SmtpSession {
                 write("502 5.5.1 Authentication not enabled");
                 return true;
             }
+            if(!tlsActive) {
+                write("530 5.7.0 Must issue a STARTTLS command first");
+                return true;
+            }
+            if(authFails >= authMax) {
+                write("454 4.7.0 Too many authentication failures");
+                return true;
+            }
             if(low.startsWith("auth plain")) {
                 string b64 = s.field(" ", 2);
+                if(b64 == nil || len(b64) == 0) {
+                    authState = 3;
+                    write("334 ");
+                    return true;
+                }
                 Task<string> decTask = spawn SmtpB64Raw(b64);
                 string dec = decTask.take();
                 Task<string> pairTask = spawn SmtpPlainPartsRaw(dec);
                 string pair = pairTask.take();
                 if(len(pair) == 0) {
-                    write("501 5.5.4 Malformed AUTH PLAIN");
-                    return true;
-                }
-                String ps = new String(pair);
-                string user = ps.line(0);
-                string word = ps.line(1);
-                Task<int64> ck = spawn SubmissionCheckRaw(mailRoot, user, word);
-                if(ck.await() == 1) {
-                    authUser = user;
-                    write("235 2.7.0 Authentication successful");
+                    authFails = authFails + 1;
+                    authReply(0);
                 } else {
-                    write("535 5.7.8 Authentication failed");
+                    String ps = new String(pair);
+                    int64 v = authVerify(ps.line(0), ps.line(1));
+                    authReply(v);
                 }
             } else if(low.startsWith("auth login")) {
                 authName = "";

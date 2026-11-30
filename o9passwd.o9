@@ -7,13 +7,10 @@ import "submission.o9";
 
 main {
     Task<string> a1 = spawn ProcessArgRaw(1);
-    string mode = a1.await();
+    string root = a1.await();
     Task<string> a2 = spawn ProcessArgRaw(2);
-    string root = a2.await();
-    Task<string> a3 = spawn ProcessArgRaw(3);
-    string local = a3.await();
-    if(cmp(mode, "o9passwd") != 0 || root == nil || len(root) == 0 ||
-       local == nil || len(local) == 0) {
+    string local = a2.await();
+    if(root == nil || len(root) == 0 || local == nil || len(local) == 0) {
         print("usage: o9passwd o9passwd <mailRoot> <local>  (password on stdin)\n");
     } else {
         string raw = readfile("/fd/0");
