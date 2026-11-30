@@ -523,6 +523,21 @@ def main():
                      "a4=`{echo $m4 | awk '{print substr($0,1,2)}'}\n"
                      "b4=`{echo $m4 | awk '{print substr($0,3,2)}'}\n"
 
+                     "echo cap-trash-m2 $m2\n"
+                     "for(m in `{awk '/^id=/{sub(/^id=/,\"\");print}' $idx | sed -n '2,11p'}) {\n"
+                     "a=`{echo $m | awk '{print substr($0,1,2)}'}\n"
+                     "b=`{echo $m | awk '{print substr($0,3,2)}'}\n"
+                     "echo $m >$view/select\n"
+                     "if(echo Trash >$view/move) echo cap-trash-rt $m in\n"
+                     "if(echo Inbox >$view/move) echo cap-trash-rt $m out\n"
+                     "if(test -e $u/$a/$b/$m.enc) echo cap-trash-rt $m kept\n"
+                     "}\n"
+                     "echo purge >$view/purge\n"
+                     "for(m in `{awk '/^id=/{sub(/^id=/,\"\");print}' $idx | sed -n '2,11p'}) {\n"
+                     "a=`{echo $m | awk '{print substr($0,1,2)}'}\n"
+                     "b=`{echo $m | awk '{print substr($0,3,2)}'}\n"
+                     "if(test -e $u/$a/$b/$m.enc) echo cap-trash-rt $m survived\n"
+                     "}\n"
                      "echo $m2 >$view/select\n"
                      "echo Trash >$view/move\n"
                      "echo Inbox >$view/move\n"
@@ -781,6 +796,15 @@ def main():
                 if has_line("cap-trash-stale-marker"):
                     failures.append(
                         "purge kept a marker for a non-Trash message")
+                rts = set(re.findall(r"(?m)^cap-trash-rt (\w+) in\r?$", transcript))
+                outs = set(re.findall(r"(?m)^cap-trash-rt (\w+) out\r?$", transcript))
+                kept = set(re.findall(r"(?m)^cap-trash-rt (\w+) kept\r?$", transcript))
+                survived = set(re.findall(r"(?m)^cap-trash-rt (\w+) survived\r?$",
+                                          transcript))
+                if len(rts) != 10 or rts != outs or rts != kept or rts != survived:
+                    failures.append(
+                        "trash round trips failed: moved=%d back=%d kept=%d after "
+                        "purge=%d" % (len(rts), len(outs), len(kept), len(survived)))
                 for line, why in (
                         ("cap-failed-sealed 1",
                          "a permanently failed entry was kept in plain text"),
