@@ -159,6 +159,14 @@ def auth_wire(port, user, password):
         fail("per-user backoff not enforced")
     b.close()
 
+    # Many failures for names that do not exist must record nothing on disk.
+    for round_ in range(3):
+        g = tls_session(port)
+        for n in range(8):
+            g.send("AUTH PLAIN " + auth_plain("ghost%d%d" % (round_, n), "x"))
+            g.resp()
+        g.close()
+
     print("AUTH WIRE PASS")
 
 
@@ -578,6 +586,8 @@ def main():
 
                 log.flush()
                 auth_wire(12561, "alice", "secret")
+                guest("echo cap-authfail-ghosts "
+                      "`{ls /tmp/capstore/.authfail/ghost* >[2]/dev/null | wc -l}")
                 transcript = logpath.read_text(errors="replace")
 
                 def has_line(text):
@@ -718,6 +728,12 @@ def main():
                 if has_line("cap-trash-stale-marker"):
                     failures.append(
                         "purge kept a marker for a non-Trash message")
+                ghosts = re.search(r"(?m)^cap-authfail-ghosts (\d+)\r?$",
+                                   transcript)
+                if ghosts is None or ghosts.group(1) != "0":
+                    failures.append(
+                        "authentication failures left per-user files for "
+                        "unknown names")
                 if failures:
                     raise AssertionError("; ".join(failures))
                 if not has_line("cap-queue-inbox Inbox 300 300"):

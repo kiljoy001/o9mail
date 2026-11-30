@@ -785,6 +785,29 @@ function SmtpLocalOkRaw(string local) bool {
     return ok;
 }
 
+function SmtpUserExistsRaw(string mailRoot, string local) bool {
+    bool out;
+    c {
+        char *r = o9_string_cstr(mailRoot);
+        char *l = o9_string_cstr(local);
+        char p[1500];
+        int fd;
+
+        out = 0;
+        if(r != nil && l != nil && strlen(l) > 0){
+            snprint(p, sizeof p, "%s/%s/submission.pass", r, l);
+            fd = open(p, OREAD);
+            if(fd >= 0){
+                close(fd);
+                out = 1;
+            }
+        }
+        if(r != nil) free(r);
+        if(l != nil) free(l);
+    }
+    return out;
+}
+
 function SmtpAuthBlockedRaw(string path, int64 limit, int64 backoff) bool {
     bool out;
     c {
@@ -2121,22 +2144,32 @@ class SmtpSession {
             authFails = authFails + 1;
             return 0;
         }
+        /* Only a user that exists keeps failure state; recording a name the
+         * server does not know would let anyone fill the disk with markers. */
+        Task<bool> knownTask = spawn SmtpUserExistsRaw(mailRoot, user);
+        bool known = knownTask.take();
         string path = cat(cat(mailRoot, "/.authfail/"), user);
-        Task<bool> blocked = spawn SmtpAuthBlockedRaw(path, authMax, authBackoff);
-        if(blocked.take()) {
-            return -1;
+        if(known) {
+            Task<bool> blocked = spawn SmtpAuthBlockedRaw(path, authMax, authBackoff);
+            if(blocked.take()) {
+                return -1;
+            }
         }
         Task<int64> ck = spawn SubmissionCheckRaw(mailRoot, user, pass);
         if(ck.take() == 1) {
             authUser = user;
             authFails = 0;
-            Task<int64> ok = spawn SmtpAuthOkRaw(path);
-            ok.take();
+            if(known) {
+                Task<int64> ok = spawn SmtpAuthOkRaw(path);
+                ok.take();
+            }
             return 1;
         }
         authFails = authFails + 1;
-        Task<int64> fr = spawn SmtpAuthFailRaw(path, authMax, authBackoff);
-        fr.take();
+        if(known) {
+            Task<int64> fr = spawn SmtpAuthFailRaw(path, authMax, authBackoff);
+            fr.take();
+        }
         return 0;
     }
 
