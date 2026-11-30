@@ -312,11 +312,18 @@ def main():
                         "dedup/clean did not skip the bucket scan: "
                         f"clean={clean_ms:.0f} scan={scan_ms:.0f}")
 
+                limit = 8.0
                 if 50000 in bench and 1000 in bench:
                     b1, b50 = bench[1000], bench[50000]
                     for op in ("deliver", "dedup", "select_read", "page50", "quota"):
                         if b1[op] > 0:
-                            print(f"ratio-{op}-50k-over-1k {b50[op]/b1[op]:.2f}")
+                            ratio = b50[op] / b1[op]
+                            print(f"ratio-{op}-50k-over-1k {ratio:.2f} "
+                                  f"limit={limit:.2f}")
+                            if ratio > limit:
+                                raise AssertionError(
+                                    f"{op} grew {ratio:.2f}x from 1000 to 50000 "
+                                    f"messages (limit {limit:.2f}x)")
 
                 if os.environ.get("O9MAIL_SCALE_1M") == "1":
                     b1m = bench.get(1000000)
@@ -329,7 +336,8 @@ def main():
                           f"page50={b1m['page50']:.2f}ms "
                           f"mem={b1m['mem_after']}KB")
 
-                print("O9MAIL SCALE PASS: 1000, 10000, 50000 messages")
+                print("O9MAIL SCALE PASS: sizes=" +
+                      ",".join(str(st) for st in sorted(stages)) + " messages")
             except Exception:
                 log.flush()
                 print(logpath.read_text(errors="replace")[-30000:])
