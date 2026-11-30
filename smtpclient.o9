@@ -860,8 +860,13 @@ function SmtpQueueRenameRaw(string queueDir, string from, string to) int64 {
             snprint(fp, sizeof fp, "%s/%s", d, f);
             dt = dirstat(fp);
             if(dt != nil){
+                char tp[1600];
+                snprint(tp, sizeof tp, "%s/%s", d, t);
                 dt->name = t;
-                if(dirwstat(fp, dt) >= 0)
+                /* cwfs refuses a rename onto an existing name. */
+                if(remove(tp) < 0 && access(tp, 0) == 0)
+                    ok = -1;
+                else if(dirwstat(fp, dt) >= 0)
                     ok = 0;
                 free(dt);
             }

@@ -248,6 +248,11 @@ function QueueOpenFileRaw(string inPath, string outPath, string keyHex) int64 {
         if(dt == nil) goto qdone;
         base = strrchr(op, '/');
         dt->name = base != nil ? base + 1 : op;
+        /* cwfs refuses a rename onto an existing name. */
+        if(remove(op) < 0 && access(op, 0) == 0){
+            free(dt);
+            goto qdone;
+        }
         if(dirwstat(tmp, dt) < 0){
             free(dt);
             goto qdone;

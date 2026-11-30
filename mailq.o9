@@ -117,7 +117,10 @@ function MailqWriteRaw(string path, string data) int64 {
                     dt = dirstat(tmp);
                     if(dt != nil){
                         dt->name = base;
-                        if(dirwstat(tmp, dt) >= 0)
+                        /* cwfs refuses a rename onto an existing name. */
+                        if(remove(p) < 0 && access(p, 0) == 0)
+                            ok = -1;
+                        else if(dirwstat(tmp, dt) >= 0)
                             ok = 0;
                         free(dt);
                     }
