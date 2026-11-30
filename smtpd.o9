@@ -1868,7 +1868,11 @@ class SmtpSession {
                 adjTask.await();
             }
             Task<int64> counts = spawn CountsAdjustRaw(userMaildir, "Inbox", 1, 1);
-            counts.await();
+            int64 countsOk = counts.await();
+            if(countsOk == -1) {
+                print("smtpd: counts update failed for ", userMaildir,
+                    " (quota.lock unavailable)\n");
+            }
             print("smtpd: zero-knowledge sealed message ", mid, " stored in ", destPath, " (", bodyLen, " body bytes)\n");
             return true;
         }

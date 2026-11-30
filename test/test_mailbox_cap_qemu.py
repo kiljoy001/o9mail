@@ -635,7 +635,31 @@ def main():
                     "/tmp/mailq mailq -o /tmp/o9queue4 -s 10.0.2.15 -p 2559 -d cirno -1 >>/tmp/cap-mailq4.log >[2=1]",
                     "echo cap-unsealed-kept `{ls /tmp/o9queue4/deadbeefdeadbeefdeadbeefdeadbeef.eml | wc -l}",
                     "echo cap-unsealed-warn `{grep -c 'refusing unsealed' /tmp/cap-mailq4.log}",
-                    "cat /tmp/cap-smtpd-queue.log",
+                    # Finding 9: numbers follow the folder's meaning, a missing
+                    # counts file is rebuilt by a reconcile, and updates land
+                    # through a temporary.
+                    ("cat >/tmp/cap-counts.rc <<'EOF'\n"
+                     "view=/tmp/mailmnt/0/view/inbox\n"
+                     "u=/tmp/capstore/alice\n"
+                     "m=`{awk '/^id=/{sub(/^id=/,\"\");print}' /tmp/cap-index-300.tab | sed -n '12p'}\n"
+                     "echo cap-counts-m $m\n"
+                     "echo $m >$view/select\n"
+                     "if(echo Drafts >$view/move) echo cap-counts-drafts-moved\n"
+                     "echo cap-counts-drafts `{grep '^Drafts ' $u/counts.tab}\n"
+                     "if(echo Inbox >$view/move) echo cap-counts-drafts-back\n"
+                     "echo cap-counts-inbox `{grep '^Inbox ' $u/counts.tab}\n"
+                     "old=`{awk '/^Inbox /{print $2}' $u/counts.tab}\n"
+                     "echo cap-counts-before $old\n"
+                     "rm -f $u/counts.tab\n"
+                     "echo 'Subject: cap-counts-new' >$view/append\n"
+                     "echo save >$view/commit\n"
+                     "if(test -e $u/counts.tab) echo cap-counts-present\n"
+                     "echo lock >/tmp/mailmnt/0/view/lock\n"
+                     "echo correct-passphrase-123 >/tmp/mailmnt/0/view/unlock\n"
+                     "echo cap-counts-after `{awk '/^Inbox /{print $2}' $u/counts.tab}\n"
+                     "if(test -e $u/counts.tab.tmp) echo cap-counts-temp\n"
+                     "EOF\n"
+                     "rc /tmp/cap-counts.rc"),                    "cat /tmp/cap-smtpd-queue.log",
                     "echo secret | /tmp/o9passwd-bin o9passwd /tmp/capstore alice",
                     "auth/rsagen -t 'service=tls role=client owner=*' >/tmp/tls.key",
                     "auth/rsa2x509 'C=US CN=cirno' /tmp/tls.key | auth/pemencode CERTIFICATE >/tmp/tls.cert",
@@ -796,6 +820,24 @@ def main():
                 if has_line("cap-trash-stale-marker"):
                     failures.append(
                         "purge kept a marker for a non-Trash message")
+                if not has_line("cap-counts-drafts-moved"):
+                    failures.append("counts check could not move a message to Drafts")
+                if not has_line("cap-counts-drafts Drafts 1 0"):
+                    failures.append("Drafts counted a message as unread")
+                if not has_line("cap-counts-drafts-back"):
+                    failures.append("counts check could not move the message back")
+                if has_line("cap-counts-present"):
+                    failures.append("a message delta created counts.tab")
+                if has_line("cap-counts-temp"):
+                    failures.append("counts.tab was written without a temporary")
+                before = re.search(r"(?m)^cap-counts-before (\d+)\r?$", transcript)
+                after = re.search(r"(?m)^cap-counts-after (\d+)\r?$", transcript)
+                if before is None or after is None:
+                    failures.append("counts reconcile did not report totals")
+                elif int(after.group(1)) != int(before.group(1)) + 1:
+                    failures.append(
+                        "reconcile rebuilt Inbox as %s, expected %d"
+                        % (after.group(1), int(before.group(1)) + 1))
                 rts = set(re.findall(r"(?m)^cap-trash-rt (\w+) in\r?$", transcript))
                 outs = set(re.findall(r"(?m)^cap-trash-rt (\w+) out\r?$", transcript))
                 kept = set(re.findall(r"(?m)^cap-trash-rt (\w+) kept\r?$", transcript))

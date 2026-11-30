@@ -3922,7 +3922,8 @@ function MailCountsReconcileRaw(string userDir, string keyHex) int64 {
                                     u, midbuf[0], midbuf[1], midbuf[2],
                                     midbuf[3], midbuf);
                                 t[idx]++;
-                                if(access(fp, 0) != 0)
+                                /* Sent and Drafts never count as unread. */
+                                if(idx != 1 && idx != 2 && access(fp, 0) != 0)
                                     n[idx]++;
                             }
                             free(leaf);
@@ -3941,11 +3942,28 @@ function MailCountsReconcileRaw(string userDir, string keyHex) int64 {
                 t[0], n[0], t[1], n[1], t[2], n[2],
                 t[3], n[3], t[4], n[4]);
             snprint(p3, sizeof p3, "%s/counts.tab", u);
-            fd = create(p3, OWRITE|OTRUNC, 0600);
+            snprint(fp, sizeof fp, "%s.tmp", p3);
+            fd = create(fp, OWRITE|OTRUNC, 0600);
             if(fd >= 0){
                 if(write(fd, out, strlen(out)) == strlen(out))
                     ok = 0;
                 close(fd);
+                if(ok == 0){
+                    Dir *dt;
+                    dt = dirstat(fp);
+                    if(dt != nil){
+                        dt->name = "counts.tab";
+                        /* cwfs refuses a rename onto an existing name. */
+                        if(remove(p3) < 0 && access(p3, 0) == 0)
+                            ok = -1;
+                        else if(dirwstat(fp, dt) < 0)
+                            ok = -1;
+                        free(dt);
+                    } else
+                        ok = -1;
+                }
+                if(ok != 0)
+                    remove(fp);
             }
         }
         if(u != nil) free(u);
@@ -4256,12 +4274,42 @@ class MailDisk {
 
     method int64 countsAdjust(string userDir, string folder, int64 dt, int64 du) {
         Task<int64> t = spawn CountsAdjustRaw(userDir, folder, dt, du);
-        return t.take();
+        int64 ok = t.take();
+        if(ok == -1) {
+            print("mailfs: counts update failed for ", folder,
+                " (quota.lock unavailable)\n");
+        } else if(ok == -2) {
+            print("mailfs: counts.tab missing; a reconcile is due\n");
+        }
+        return ok;
     }
 
     method int64 countsMove(string userDir, string from, string to, int64 unread) {
         Task<int64> t = spawn CountsMoveRaw(userDir, from, to, unread);
-        return t.take();
+        int64 ok = t.take();
+        if(ok != 0) {
+            print("mailfs: counts move ", from, " to ", to, " failed\n");
+        }
+        return ok;
+    }
+
+    // A reconcile rewrites the whole table, so it takes the same quota.lock as
+    // an increment or a delivery would lose its delta.
+    method int64 countsReconcile(string userDir, string key) {
+        Task<int64> l = spawn CountsLockRaw(userDir);
+        int64 lock = l.take();
+        if(lock < 0) {
+            print("mailfs: counts lock unavailable; reconcile deferred\n");
+            return -1;
+        }
+        Task<int64> r = spawn MailCountsReconcileRaw(userDir, key);
+        int64 ok = r.take();
+        Task<int64> x = spawn CountsUnlockRaw(lock);
+        x.take();
+        if(ok != 0) {
+            print("mailfs: counts reconcile failed\n");
+        }
+        return ok;
     }
 
     method string countsRead(string userDir) {
@@ -5787,8 +5835,7 @@ class MailView {
         }
         dedupDirty.set(principal, 0);
         dedupWriteClean(principal);
-        Task<int64> counts = spawn MailCountsReconcileRaw(userDir(principal), key);
-        counts.take();
+        disk.countsReconcile(userDir(principal), key);
         return indexed;
     }
 
@@ -5816,7 +5863,13 @@ class MailView {
                 string promotedFolder = folderOfOpened(opened);
                 writeMetaFor(principal, mid, disk.extract(opened),
                     promotedFolder, key);
-                disk.countsAdjust(userDir(principal), promotedFolder, 1, 1);
+                int64 promotedUnread = 1;
+                if(cmp(promotedFolder, "Sent") == 0 ||
+                   cmp(promotedFolder, "Drafts") == 0) {
+                    promotedUnread = 0;
+                }
+                disk.countsAdjust(userDir(principal), promotedFolder, 1,
+                    promotedUnread);
                 string source = disk.origin(opened);
                 if(source == nil || len(source) == 0) {
                     skipped = skipped + 1;
@@ -6217,9 +6270,7 @@ class MailView {
                 }
                 dedupKeys.set(id, dedupKey);
                 if(!disk.countsExists(userDir(principal))) {
-                    Task<int64> counts = spawn MailCountsReconcileRaw(
-                        userDir(principal), dedupKey);
-                    counts.take();
+                    disk.countsReconcile(userDir(principal), dedupKey);
                 }
                 purgeTrash(id, principal);
                 int64 qv = 0;
