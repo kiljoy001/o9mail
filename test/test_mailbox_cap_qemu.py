@@ -583,6 +583,25 @@ def main():
                     "echo cap-failed-plain `{grep -l 'cap-bounce-body' /tmp/o9queue/* >[2]/dev/null | wc -l}",
                     "echo cap-bounce-plain `{grep -l 'could not be delivered' /tmp/o9queue/* >[2]/dev/null | wc -l}",
                     "O9MAIL_QUEUE_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef /tmp/mailq mailq -o /tmp/o9queue -s 10.0.2.15 -p 2559 -d cirno -1 >>/tmp/cap-mailq2.log >[2=1]",
+                    # Finding 3: an entry that cannot be decrypted leaves no
+                    # plain text, is not retried before its state says so, and
+                    # is retired after the attempt budget.
+                    "mkdir /tmp/o9queue3 >[2]/dev/null",
+                    "mkdir /tmp/o9queue4 >[2]/dev/null",
+                    "mkdir /tmp/o9queue5 >[2]/dev/null",
+                    "O9MAIL_QUEUE_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef /tmp/mail-smtpout smtpout -q /tmp/o9queue3 -s 10.0.2.15 -p 9999 -d cirno sender@cirno alice@cirno /tmp/cap-queue.eml",
+                    "q3=`{basename /tmp/o9queue3/*.eml .eml}",
+                    "echo cap-q3 `{ls /tmp/o9queue3/*.eml | wc -l}",
+                    "echo x >>/tmp/o9queue3/$q3.eml",
+                    "O9MAIL_QUEUE_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef /tmp/mailq mailq -o /tmp/o9queue3 -s 10.0.2.15 -p 2559 -d cirno -n 2 -1 >>/tmp/cap-mailq3.log >[2=1]",
+                    "echo cap-decrypt-plain `{ls /tmp/o9queue3/.*plain* >[2]/dev/null | wc -l}",
+                    "echo cap-decrypt-failed1 `{ls /tmp/o9queue3/*.failed >[2]/dev/null | wc -l}",
+                    "O9MAIL_QUEUE_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef /tmp/mailq mailq -o /tmp/o9queue3 -s 10.0.2.15 -p 2559 -d cirno -n 2 -1 >>/tmp/cap-mailq3.log >[2=1]",
+                    "echo cap-decrypt-once `{grep -c 'cannot decrypt' /tmp/cap-mailq3.log}",
+                    "echo '1 1 decrypt failed' >/tmp/o9queue3/$q3.state",
+                    "O9MAIL_QUEUE_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef /tmp/mailq mailq -o /tmp/o9queue3 -s 10.0.2.15 -p 2559 -d cirno -n 2 -1 >>/tmp/cap-mailq3.log >[2=1]",
+                    "echo cap-decrypt-gaveup `{grep -l O9QUEUE2 /tmp/o9queue3/*.failed >[2]/dev/null | wc -l}",
+                    "echo cap-decrypt-left `{ls /tmp/o9queue3/*.eml >[2]/dev/null | wc -l}",
                     "cat /tmp/cap-smtpd-queue.log",
                     "echo secret | /tmp/o9passwd-bin o9passwd /tmp/capstore alice",
                     "auth/rsagen -t 'service=tls role=client owner=*' >/tmp/tls.key",
@@ -752,7 +771,18 @@ def main():
                         ("cap-failed-plain 0",
                          "the queue still holds a message body in plain text"),
                         ("cap-bounce-plain 0",
-                         "a bounce body was written in plain text")):
+                         "a bounce body was written in plain text"),
+                        ("cap-q3 1", "the decode check could not queue an entry"),
+                        ("cap-decrypt-plain 0",
+                         "a failed decryption left plain text behind"),
+                        ("cap-decrypt-failed1 0",
+                         "one decryption failure already retired the entry"),
+                        ("cap-decrypt-once 1",
+                         "a scheduled entry was decrypted before its time"),
+                        ("cap-decrypt-gaveup 1",
+                         "repeated decryption failures never gave up"),
+                        ("cap-decrypt-left 0",
+                         "the undecryptable entry was not retired")):
                     if not has_line(line):
                         failures.append(why)
                 ghosts = re.search(r"(?m)^cap-authfail-ghosts (\d+)\r?$",

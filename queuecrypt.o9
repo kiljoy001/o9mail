@@ -162,7 +162,8 @@ function QueueOpenFileRaw(string inPath, string outPath, string keyHex) int64 {
         char *ip = o9_string_cstr(inPath);
         char *op = o9_string_cstr(outPath);
         char *kh = o9_string_cstr(keyHex);
-        char hdr[9 + 16 + 16], l[4];
+        char hdr[9 + 16 + 16], l[4], tmp[1600], *base;
+        Dir *dt;
         int infd, outfd, i, hi, lo, flag, sawfinal;
         vlong n, cap;
         uvlong ctr;
@@ -173,6 +174,7 @@ function QueueOpenFileRaw(string inPath, string outPath, string keyHex) int64 {
         infd = -1;
         outfd = -1;
         sawfinal = 0;
+        tmp[0] = 0;
         if(ip == nil || op == nil || kh == nil || strlen(kh) != 64)
             goto qdone;
         for(i = 0; i < 32; i++){
@@ -196,7 +198,8 @@ function QueueOpenFileRaw(string inPath, string outPath, string keyHex) int64 {
         if(crypto_aead_unlock(z, (uchar*)hdr + 9 + 16, dk, nonce,
                               (const uchar*)"O9QUEUE2\n", 9, z, 0) != 0)
             goto qdone;
-        outfd = create(op, OWRITE|OTRUNC, 0600);
+        snprint(tmp, sizeof tmp, "%s.tmp", op);
+        outfd = create(tmp, OWRITE|OTRUNC, 0600);
         if(outfd < 0) goto qdone;
         cap = 1024 * 1024;
         plain = malloc(cap);
@@ -224,8 +227,22 @@ function QueueOpenFileRaw(string inPath, string outPath, string keyHex) int64 {
             ctr++;
         }
         if(read(infd, z, 1) != 0) goto qdone;
+        /* Publish only a complete plaintext so a failed decrypt leaves none. */
+        close(outfd);
+        outfd = -1;
+        dt = dirstat(tmp);
+        if(dt == nil) goto qdone;
+        base = strrchr(op, '/');
+        dt->name = base != nil ? base + 1 : op;
+        if(dirwstat(tmp, dt) < 0){
+            free(dt);
+            goto qdone;
+        }
+        free(dt);
         ok = 0;
     qdone:;
+        if(ok != 0 && tmp[0] != 0)
+            remove(tmp);
         if(plain != nil) free(plain);
         if(cipher != nil) free(cipher);
         if(infd >= 0) close(infd);

@@ -383,6 +383,31 @@ function MailqBounceText(string domain, string sender, string rcpt, string err, 
     return text;
 }
 
+// Read "<attempts> <next>" from a state file; empty when the file is absent.
+function MailqStateFieldsRaw(string statePath) string {
+    string out;
+    c {
+        char *p = o9_string_cstr(statePath);
+        char buf[128];
+        int fd;
+
+        out = o9_string_from_c("");
+        if(p != nil){
+            fd = open(p, OREAD);
+            if(fd >= 0){
+                vlong r = read(fd, buf, sizeof buf - 1);
+                close(fd);
+                if(r > 0){
+                    buf[r] = 0;
+                    out = o9_string_from_c(buf);
+                }
+            }
+            free(p);
+        }
+    }
+    return out;
+}
+
 // Seal a queue file in place when a key is configured.  A configured key that
 // is not 64 hex digits is refused rather than ignored, so nothing is written
 // in the clear.  0 means sealed, or no key at all; -1 means do not publish.
@@ -677,8 +702,9 @@ function MailqOneInner(string spool, string id, string smarthost, int64 port, st
 }
 
 // Decrypt a sealed entry to a private temporary for the duration of one
-// attempt, then remove it.  A delivered, failed or replaced entry also drops
-// the sealed original; a reschedule keeps it.
+// attempt, then remove it.  The state file is consulted first so an entry that
+// is not due costs nothing; an entry that cannot be decrypted is retired after
+// the attempt budget instead of being retried on every pass.
 function MailqOneRaw(string spool, string id, string smarthost, int64 port, string domain, int64 maxAttempts, string pinFile) int64 {
     string eml = cat(cat(cat(spool, "/"), id), ".eml");
     string statePath = cat(cat(cat(spool, "/"), id), ".state");
@@ -697,13 +723,57 @@ function MailqOneRaw(string spool, string id, string smarthost, int64 port, stri
         return rc;
     }
 
+    int64 attempts = 0;
+    int64 next = 0;
+    Task<string> stTask = spawn MailqStateFieldsRaw(statePath);
+    string st = stTask.take();
+    if(len(st) > 0) {
+        String sf = new String(st);
+        string a = sf.field(" ", 0);
+        string n = sf.field(" ", 1);
+        if(len(a) > 0) {
+            Task<int64> aTask = spawn MailqAtoiRaw(a);
+            attempts = aTask.take();
+        }
+        if(len(n) > 0) {
+            Task<int64> nTask = spawn MailqAtoiRaw(n);
+            next = nTask.take();
+        }
+    }
+    Task<int64> nowTask = spawn MailqNowRaw();
+    int64 now = nowTask.take();
+    if(next > now) {
+        return 0;
+    }
+
     Task<string> kt = spawn QueueKeyForPathRaw(eml);
     string key = kt.take();
     string plain = cat(cat(cat(spool, "/"), "."), cat(id, ".plain"));
     Task<int64> d = spawn QueueOpenFileRaw(eml, plain, key);
     if(d.take() != 0) {
-        print("mailq: cannot decrypt ", eml, "\n");
-        return 3;
+        attempts = attempts + 1;
+        print("mailq: cannot decrypt ", eml, " (attempt ", attempts, ")\n");
+        if(attempts >= maxAttempts) {
+            // Keep the sealed bytes, retired under .failed.
+            Task<int64> mv = spawn MailqRenameRaw(eml, cat(id, ".failed"));
+            mv.take();
+            string fs = cat(intstr(attempts), " ");
+            fs = cat(fs, intstr(now));
+            fs = cat(fs, " decrypt failed\n");
+            Task<int64> ws = spawn MailqWriteRaw(cat(cat(cat(spool, "/"), id), ".failed.state"), fs);
+            ws.take();
+            print("mailq: giving up on ", id, " after ", attempts, " decrypt failures\n");
+            return 3;
+        }
+        Task<int64> bo = spawn MailqBackoffRaw(attempts);
+        int64 delay = bo.take();
+        string ns = cat(intstr(attempts), " ");
+        ns = cat(ns, intstr(now + delay));
+        ns = cat(ns, " decrypt failed\n");
+        Task<int64> ws = spawn MailqWriteRaw(statePath, ns);
+        ws.take();
+        print("mailq: decrypt retry ", id, " in ", delay, "s\n");
+        return 2;
     }
     Task<int64> r = spawn MailqOneInner(spool, id, smarthost, port, domain,
         maxAttempts, pinFile, plain);
