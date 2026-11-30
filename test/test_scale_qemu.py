@@ -137,6 +137,7 @@ def main():
                 if os.environ.get("O9MAIL_SCALE_1M") == "1" and \
                    os.environ.get("O9MAIL_SCALE_BIND", "1") == "1":
                     guest("mkdir /usr/glenda/scalestore")
+                    guest("chmod 700 /usr/glenda/scalestore")
                     guest("bind -c /usr/glenda/scalestore /tmp/scalestore")
 
                 seed_ms = timed("/tmp/scale-seed init /tmp/scalestore alice "

@@ -280,6 +280,10 @@ seedmessages(char *store, char *user, char *pass, long start, long end,
 	char userdir[512], path[1200], adir[1200], bpath[1200];
 	char source[128], raw[256], env[1024], mid[33], salt[33];
 	char line[256], tag[65], hdr[128];
+	char metaplain[512], blob[8+24+16+512], mpath[1300], fpath[1300];
+	char cpath[1300], cbuf[256], *cp;
+	uchar mkey[32], nonce[24], mac[16];
+	long prevtotal, prevunread, batchread, batch;
 	char *storep, *userp, *passp, *saltp, *keyp, *midp, *sealp;
 	O9String *passs, *saltstr, *vslug, *check, *key, *rnd, *sealed, *envs;
 	O9Vault *v;
@@ -295,6 +299,9 @@ seedmessages(char *store, char *user, char *pass, long start, long end,
 	if(makedir(storep) < 0 || makedir(userdir) < 0)
 		return -1;
 	snprint(path, sizeof path, "%s/dedup", userdir);
+	if(makedir(path) < 0)
+		return -1;
+	snprint(path, sizeof path, "%s/flags", userdir);
 	if(makedir(path) < 0)
 		return -1;
 
@@ -384,6 +391,29 @@ seedmessages(char *store, char *user, char *pass, long start, long end,
 		key = nil;
 	}
 
+	prevtotal = 0;
+	prevunread = 0;
+	batchread = 0;
+	batch = end - start + 1;
+	if(!init){
+		snprint(cpath, sizeof cpath, "%s/counts.tab", userdir);
+		{
+			int cfd = open(cpath, OREAD);
+			if(cfd >= 0){
+				long r = read(cfd, cbuf, sizeof cbuf - 1);
+				close(cfd);
+				if(r > 0){
+					cbuf[r] = 0;
+					cp = strstr(cbuf, "Inbox ");
+					if(cp != nil){
+						prevtotal = atol(cp + 6);
+						cp = strchr(cp + 6, ' ');
+						prevunread = cp != nil ? atol(cp + 1) : prevtotal;
+					}
+				}
+			}
+		}
+	}
 	if(init)
 		writefile0600(sampleout, "", 0);
 	span = end - start;
@@ -433,6 +463,50 @@ seedmessages(char *store, char *user, char *pass, long start, long end,
 			return -1;
 		o9_string_release(sealed);
 
+		/* A sealed sidecar, the flag a read message would leave and the
+		 * counts a commit would keep: page.tab then reads the same meta
+		 * path a real mailbox has. */
+		snprint(metaplain, sizeof metaplain,
+			"scale-src-%ld\talice@example.test\tSubject: scale-msg-%ld\t"
+			"Thu, 1 Jan 2026 00:00:00 +0000\t%d\tInbox\n",
+			i, i, nsr);
+		{
+			extern void crypto_aead_lock(uchar*, uchar*, const uchar*,
+				const uchar*, const uchar*, ulong, const uchar*,
+				ulong);
+			for(n = 0; n < 24; n++){
+				nonce[n] = 0;
+			}
+			/* The mid is 32 hex digits: 16 nonce bytes plus zeros. */
+			if(unhex(mid, nonce, 16) < 0)
+				return -1;
+			hmac_sha2_256(keybin, 32, (uchar*)"o9meta", 6, mkey, nil);
+			memmove(blob, "O9META1\n", 8);
+			memmove(blob + 8, nonce, 24);
+			crypto_aead_lock((uchar*)(blob + 8 + 24 + 16), mac, mkey,
+				nonce, nil, 0, (uchar*)metaplain, strlen(metaplain));
+			memmove(blob + 8 + 24, mac, 16);
+			snprint(mpath, sizeof mpath, "%s/%.2s/%.2s/%s.meta",
+				userdir, mid, mid + 2, mid);
+			if(writefile0600(mpath, blob,
+			   8 + 24 + 16 + strlen(metaplain)) < 0)
+				return -1;
+		}
+		if(i % 10 == 0){
+			snprint(fpath, sizeof fpath, "%s/flags/%.2s", userdir, mid);
+			if(makedir(fpath) < 0)
+				return -1;
+			snprint(fpath, sizeof fpath, "%s/flags/%.2s/%.2s",
+				userdir, mid, mid + 2);
+			if(makedir(fpath) < 0)
+				return -1;
+			snprint(fpath, sizeof fpath, "%s/flags/%.2s/%.2s/%s.flag",
+				userdir, mid, mid + 2, mid);
+			if(writefile0600(fpath, "1\n", 2) < 0)
+				return -1;
+			batchread++;
+		}
+
 		hmac_sha2_256((uchar*)source, strlen(source), keybin, 32, digest, nil);
 		hexline(tag, digest, 32);
 		snprint(adir, sizeof adir, "%s/dedup/%.2s", userdir, tag);
@@ -453,6 +527,12 @@ seedmessages(char *store, char *user, char *pass, long start, long end,
 		if((i - start) % 5000 == 0)
 			print("scale-seed: %ld/%ld\n", i, end);
 	}
+	snprint(cpath, sizeof cpath, "%s/counts.tab", userdir);
+	snprint(cbuf, sizeof cbuf,
+		"Inbox %ld %ld\nSent 0 0\nDrafts 0 0\nTrash 0 0\nArchive 0 0\n",
+		prevtotal + batch, prevunread + batchread);
+	if(writefile0600(cpath, cbuf, strlen(cbuf)) < 0)
+		return -1;
 	if(writequota(userdir, total) < 0)
 		return -1;
 	if(init){
