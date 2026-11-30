@@ -1,0 +1,274 @@
+# Roadmap: from working mail service to production mail system
+
+Written 2026-11-30 against `bd439bd` on `main`. Scope: what o9mail does today,
+which production requirements it does not yet meet, and the smallest testable
+slices that close the difference, in priority order.
+
+How this was assessed: `README.md`, `docs/DESIGN.md`, every `.o9` source file,
+the `test/` harnesses and the review notes under `.scratch/`. Claims below cite
+the file and function that implements or misses the behaviour. Anything not
+found in code is marked missing, not assumed.
+
+---
+
+## 1. What exists today
+
+| Area | State | Where |
+|---|---|---|
+| Inbound SMTP session | EHLO/HELO, MAIL, RCPT, DATA, RSET, QUIT, pipelining not supported, one process per connection | `smtpd.o9` `processCommand`, `run`, listener at `main` |
+| ESMTP extensions | `SIZE`, `STARTTLS`, `AUTH PLAIN LOGIN` (TLS-gated), `8BITMIME`, `ENHANCEDSTATUSCODES`, `HELP` | `smtpd.o9:2263-2273` |
+| Envelope validation | `SIZE=` bound, 100-recipient cap, duplicate-recipient answer, `Received:`/`Date:`/`Message-ID:` added | `smtpd.o9:2348`, `:2057-2072` |
+| Recipient policy | Single local domain; unknown local part → `550 5.1.1`; no relay | `smtpd.o9:1662` `validateRecipient` |
+| STARTTLS server | Certificate from a path, key from factotum `service=tls`, session reset after upgrade | `smtpd.o9` `SmtpTlsWrapRaw`, EHLO block |
+| Submission AUTH | `AUTH PLAIN LOGIN` only after TLS, per-connection and per-user limits with backoff, equal cost for unknown users | `smtpd.o9:2145` `authVerify`, `submission.o9:54` `SubmissionCheckRaw` |
+| DKIM signing | RSA-SHA256, simple/relaxed canonicalisation, explicit `h=`, duplicate-header bottom-up, streaming file signer, self-check | `security.o9:77` `DkimSignEx`, `:548` `DkimSignFileExRaw` |
+| DKIM verification | Up to 8 signatures, identity and expiry checks, `From` coverage required | `security.o9:2090` `DkimVerifyAny` |
+| SPF | ip4/ip6/a/mx/exists/ptr/include/redirect/all, macros, lookup limits | `security.o9:3121` `SpfVerifyClient` |
+| DMARC | Policy fetch, org domain via PSL, alignment, `sp=`, `pct=`, reject at wire | `security.o9:3519` `DmarcParseRaw`, `smtpd.o9:2039` |
+| Authentication-Results | RFC 8601 header prepended | `security.o9:3730`, `smtpd.o9:2064` |
+| DMARC reporting | Aggregate XML + gzip + MIME + rcpt sidecar, audit rotation with archive replay | `o9report.o9` |
+| Zero-knowledge ingress | Per-message ephemeral key, RSA-sealed, `O9SEAL3` chunks, server cannot re-read | `smtpd.o9` `sealHybridStream` |
+| Mailbox | 9P view, AppUser challenge-response, quota, idle lock, interrupted-write recovery, sharded 65,536-leaf store, dedup index | `mailfs.o9`, `docs/DESIGN.md:231` |
+| Folders and counts | Inbox/Sent/Drafts/Trash/Archive, per-folder total/unread with lock, reconcile, atomic replace | `counts.o9`, `mailfs.o9:4298` `countsReconcile`, `:4816` `purgeTrash` |
+| Outbound client | MX lookup (lowest preference only), opportunistic STARTTLS, optional pin, DKIM sign, streaming send | `smtpclient.o9:250-300`, `smtpout.o9` |
+| Queue | Backoff 60s→24h, durable state, sealed `O9QUEUE2`, per-recipient isolation, bounce on 5xx/limit | `mailq.o9:711` `MailqOneRaw`, `queuecrypt.o9:74` |
+| Abuse limits | Per-IP and per-recipient token buckets, per-mailbox quota, AUTH failure limits | `ratelimit.o9`, `smtpd.o9`, `submission.o9` |
+| Backups | Full ciphertext copy, SHA-256 manifest, copy re-read and verified, refuses destination inside source | `o9backup.o9:10` `BackupTreeRaw` |
+| Admin | GUI console (services, keys, enrollment, audit tail, vault stats), headless verification | `o9admin.o9` |
+| Client | Native GUI client over the 9P view, paged 50 rows, drafts, send | `o9mail.o9` |
+| Scale | 1M target design, keyset paging, measured 50k; 1M blocked by the test image's store size | `docs/DESIGN.md:231`, `test/test_scale_qemu.py` |
+| Tests | 12 offline unit binaries, 4 QEMU harnesses, independent DKIM oracle | `test_*.o9`, `test/` |
+
+Verification that backs the table: `test_sec.o9`, `test_dkim_canon.o9`,
+`test_dmarc.o9`, `test_spf.o9`, `test_from.o9`, `test_auth.o9`, `test_rate.o9`,
+`test_queuecrypt.o9`, `test_mailfs_meta.o9`, `test_mailfs_recover.o9`,
+`test_seal2.o9`, `test_vault_chunk.o9`; `test/test_mailfs_qemu.py`,
+`test/test_mailbox_cap_qemu.py`, `test/test_multiuser_qemu.py`,
+`test/test_scale_qemu.py`.
+
+---
+
+## 2. Production requirements the service does not meet
+
+Each item states the requirement, what happens today, and the consequence.
+The slice that closes it is in section 3.
+
+### 2.1 SMTP and submission compliance
+
+| Requirement | Today | Consequence |
+|---|---|---|
+| Try every MX host in preference order (RFC 5321 §5.1) | `smtpclient.o9:250-300` keeps only the lowest-preference host | A dead primary MX loses the delivery for that attempt; a domain with one broken host is unreachable until manual intervention |
+| NULL MX and implicit MX (`A`/`AAAA`) | No `MX 0 .` handling; falls back to the domain `A` record only when no MX answer arrives | Mail to a null-MX domain is attempted and fails slowly instead of failing fast with a clear bounce |
+| SMTP AUTH when submitting to a smarthost | `smtpclient.o9` never sends `AUTH` | Most commercial smarthosts refuse; o9mail cannot relay through a provider submission endpoint |
+| Submission as a distinct service (port 587, AUTH required there, no AUTH on 25) | One listener, AUTH enabled by `O9MAIL_AUTH` on that listener | No way to separate an open-port-25 listener from an authenticated submission listener |
+| Implicit TLS on 465 | STARTTLS only | Clients and providers that only offer 465 cannot submit |
+| PIPELINING, CHUNKING/BDAT, SMTPUTF8, DSN (`RET=`, `ENVID=`) | None advertised or parsed | Lower throughput on bulk senders; no DSN contract; no internationalised addresses |
+| IPv6 transport (RFC 5321 §5.1) | `smtpd.o9:26` announces `tcp!*!port` only; `smtpclient.o9` dials `tcp!`; only SPF (`security.o9`) is IPv6-aware | An IPv6-only peer cannot deliver to this host, and outbound mail to an IPv6-only MX fails |
+| MSA semantics for authenticated mail (`Received` shows the authenticated principal, envelope bound to it) | Sender binding exists, `Received` records HELO and IP only | Audit trail does not say which authenticated user submitted a message |
+
+### 2.2 Transport security
+
+| Requirement | Today | Consequence |
+|---|---|---|
+| MTA-STS (RFC 8461) and DANE/TLSA policy for outbound delivery | Opportunistic STARTTLS; without `-pin` any certificate is accepted | A network attacker can strip TLS or present any certificate and read mail in transit |
+| Certificate verification by default (CA or DANE) | Pin file only, opt-in per run | Same as above for the default deployment |
+| Policy for inbound TLS (advertise MTA-STS/HTTPS records, enforce on 25) | Not published, not enforced | Remote senders are not told to require TLS |
+| TLS certificate rotation and expiry monitoring | Certificate path from argv, key in factotum, no expiry check or alert | Silent outage when the certificate expires |
+| 9P transport confidentiality | AppUser authenticates the client, the 9P wire is not encrypted (README "Security Boundary") | Any network mount leaks message plaintext |
+
+### 2.3 Message authentication
+
+| Requirement | Today | Consequence |
+|---|---|---|
+| ARC (RFC 8617) sealing when forwarding and validation when receiving | None (`ARC` appears only as `Archive`) | Forwarded mail from a DMARC `p=reject` domain is rejected downstream; mailing lists break |
+| SPF check of HELO identity and of the envelope sender at submission | Only `MAIL FROM` sender domain is evaluated | Weaker abuse signal than a production MTA |
+| DKIM key rotation with overlapping selectors | `o9dkim.o9` generates a key and records; rotation is manual | Operators keep one key forever or break signatures during rotation |
+| DMARC `ruf=` (forensic) | Deliberately not generated | Acceptable choice, documented |
+| Outbound DMARC reporting on a schedule | `o9report` run by hand | Reporting stops unless the operator remembers |
+
+### 2.4 Queue, retries, bounces
+
+| Requirement | Today | Consequence |
+|---|---|---|
+| RFC 3464 DSN bounces (`multipart/report`, `message/delivery-status`) | `mailq.o9` `MailqBounceText` builds a `text/plain` bounce | Bounces are not machine-parseable; many senders ignore them |
+| Bounce address handling (null sender, no bounce loops) | Null sender and `X-O9-Bounce` loop guard exist | Good already; must be preserved by the DSN slice |
+| Queue inspection and administration | Files on disk only | No way to see why a message is stuck, flush, or delete one entry without `ls`/`rm` |
+| Per-destination scheduling and connection reuse | One message at a time, one connection per attempt | Slow recovery for many messages to the same domain |
+| Retry policy visibility | Backoff schedule fixed in code, one global attempt count | No per-destination or per-recipient policy |
+| Queue integrity check on start | Decrypt failure budget exists (retires to `.failed`) | Good; extend to a `mailq -check` mode |
+
+### 2.5 Mailbox access for clients
+
+| Requirement | Today | Consequence |
+|---|---|---|
+| Standard MUA access (IMAP4rev1 and/or POP3) | None; `upas-sync.o9` only imports *from* IMAPS | No Thunderbird/Apple Mail/phone client; only 9front clients using the 9P view |
+| Search, threading, flags beyond read/unread | Metadata sidecars with from/to/subject/date; no search or thread index | Clients cannot search; large mailboxes are navigable only by paging |
+| Server-side filtering (Sieve or equivalent), vacation replies | None | User rules must run in the client |
+| Aliases, catch-all, lists | Single local part per enrollment entry | No role addresses (`postmaster@`, `abuse@`) unless enrolled as users |
+
+### 2.6 Spam and abuse
+
+| Requirement | Today | Consequence |
+|---|---|---|
+| Content spam scoring | None; only SPF/DKIM/DMARC and rate limits | Spam that passes authentication reaches inboxes |
+| DNSBL/URI DNSBL, greylisting, reputation | None | No cheap early rejection |
+| Outbound abuse controls (per-user send rate, recipient caps) | Inbound rate limits only | A compromised account can pump mail through the queue |
+| Per-user or per-domain policy for quarantine | DMARC `p=` only | No quarantine folder or admin review |
+
+### 2.7 Backups and restore
+
+| Requirement | Today | Consequence |
+|---|---|---|
+| Tested restore into a fresh store | Copy + manifest + verify; "readable by the same mailfs" is documented, not tested | Restore is a manual, unverified procedure |
+| Incremental or snapshot backup | Full copy only | 1M message mailboxes re-copy entirely |
+| Backup verification command | Copies are verified during the backup run | No way to audit an old backup without a restore |
+
+### 2.8 Multi-domain and routing
+
+| Requirement | Today | Consequence |
+|---|---|---|
+| Virtual domains (several local domains, per-domain DKIM/SPF/DMARC, per-domain users) | One `domain` argument decides every recipient (`smtpd.o9:1662`) | One server per domain, or a rewrite |
+| Per-domain DKIM key selection at send | `<mailRoot>/dkim_<domain>.key` lookup exists | Works, but only for the single local domain |
+| Per-user aliases and forwarding | None | No forwarding, so no ARC requirement is met either |
+| Routing table (relay domains, smart-host per domain) | One smarthost for all mail | Mixed routing not possible |
+
+### 2.9 Administration and observability
+
+| Requirement | Today | Consequence |
+|---|---|---|
+| Health/status endpoint (queue depth, last delivery, TLS expiry) | GUI console and audit files | No scriptable monitoring or alerting |
+| Structured logs with rotation | `smtpd` text log to a file, operator-configured; `o9report rotate` covers audit only | Disk growth and no retention policy for the daemon log |
+| Queue and mailbox metrics over time | Counters are per event file | No dashboards, no trending |
+| Configuration as files with validation | Environment variables and argv | No `smtpd.conf`-style validated config, no reload |
+| Multi-admin access control | GUI acts as the OS user | No role separation |
+
+### 2.10 Scale and storage
+
+| Requirement | Today | Consequence |
+|---|---|---|
+| 1M messages per user on real hardware | Design supports it; the test image's filesystem fills at **274,339 messages** (2 files per message: `.enc` + `.meta`) | The 1M acceptance test cannot run on the current image; the real limit is the filesystem, not the index |
+| Listing cost independent of mailbox size | Keyset paging is per-shard: 22 ms per 50-row page at 274k and 9.7 ms at 50k (listing plus cursor read) | Good; the walk must stay bounded as the store grows |
+| Whole-mailbox listing for external tools | Monolithic `index.tab` (1.68 s at 50k, ~44 MB at 1M) | O(N) reads for any consumer that wants the whole index |
+| Message body storage efficiency | One file per message plus one sidecar | ~8 KB of blocks per message on the test image, which is what limits the store |
+
+### 2.11 Engineering practice
+
+| Requirement | Today | Consequence |
+|---|---|---|
+| CI on every commit | Manual runs; QEMU harnesses need an image | Regressions are caught late, as the review history shows |
+| Fuzzing of the parsers (address extraction, DKIM tags, MIME, base64) | None | Parser bugs are found by review only |
+| Interop tests against real MTAs | Helper scripts (`test/live_starttls.py`, `test/live_imaps.py`) that need external peers | No repeatable interop gate |
+| Reproducible 1M performance gate | Opt-in, blocked by the image size | Performance regressions at scale are invisible |
+
+---
+
+## 3. Prioritized slices
+
+Rules for every slice: test first, one commit, the test must fail before the
+change and pass after. "Test" names the file that must exist (new or extended)
+and the assertion that proves the slice.
+
+### P0 — needed before this service faces the public internet
+
+**P0.1 Outbound TLS policy and certificate verification**
+- Why: today any certificate is accepted without a pin (section 2.2); mail can be read in transit.
+- Work: in `smtpclient.o9`, verify the peer chain against a trust store (or a DANE answer), add `-requiretls`/`O9MAIL_TLS_POLICY=require|opportunistic`, refuse to send in clear text when the policy is `require`, record the TLS result in the queue state and in a `Received` comment.
+- Test: extend `test/test_mailbox_cap_qemu.py` with a host-side stub SMTP server on `10.0.2.2` (the same host-probe pattern as `auth_wire`): one run presents a wrong certificate and must produce `451` with the message still queued, one presents no STARTTLS and must be refused under `require`, one presents the right certificate and must deliver.
+- Done when: both refusal cases leave the entry queued and the delivery case passes, on a run where the stub's certificate is self-signed.
+
+**P0.2 MX failover, NULL MX, implicit MX, IPv6 transport**
+- Why: `smtpclient.o9:250-300` uses only the lowest-preference host, and both sides are IPv4-only (section 2.1).
+- Work: parse the whole MX answer, sort by preference, try each host on connection failure or `4xx` greeting, stop on `5xx`; treat `MX 0 .` as a permanent failure; fall back to `A`/`AAAA` when no MX record exists; `smtpd` gains a `/net/tcp6` listener when `O9MAIL_IPV6=1`, and `smtpclient` prefers `AAAA` then `A` (or the reverse with a knob).
+- Test: host-side stub harness with three IPv4 listeners: the first refuses the connection, the second drops mid-DATA, the third accepts; assert the third receives the message, that a null-MX domain bounces without a connection attempt, and that a guest with `O9MAIL_IPV6=1` accepts a v6 connection on `::1` (qemu user networking carries IPv6 on recent versions; otherwise a tap network is needed and the test says so).
+- Done when: one queued message reaches the third host, the null-MX case bounces immediately, and the v6 listener accepts a session.
+
+**P0.3 Smarthost submission AUTH and a submission listener**
+- Why: no AUTH in `smtpclient.o9`; one listener for inbound and submission (section 2.1).
+- Work: `AUTH PLAIN`/`LOGIN` with credentials from factotum (`proto=pass service=smtp`), used when `-s` is given and the smarthost advertises AUTH; a second `smtpd` instance model documented (port 587, `O9MAIL_AUTH=1`, AUTH required) with `O9MAIL_AUTH_REQUIRED=1` so unauthenticated `MAIL FROM` gets `530`.
+- Test: host-side stub that requires AUTH before `MAIL FROM`; assert the guest authenticates and delivers; a second case where the stub rejects the password and the message stays queued with the `535` recorded. Also a QEMU case where `smtpd` is started with `O9MAIL_AUTH_REQUIRED=1` and a clean session is refused with `530`.
+- Done when: both stub cases pass and the required-AUTH listener refuses a session without AUTH.
+
+**P0.4 9P transport confidentiality for remote mounts**
+- Why: README states the 9P wire is unencrypted (section 2.2).
+- Work: either document a supported TLS tunnel for 9P mounts (e.g. `tlsclient` on a `net` dial) with a tested recipe, or implement a wrapping service. Decide with Scott: the cheapest correct answer may be a documented, tested `tlsclient`-over-TCP mount path for remote clients.
+- Test: a QEMU harness that mounts the exported view over a TLS-wrapped connection and reads one message; assert the plaintext never appears on a sniffed socket (host-side tap on the loopback of the tunnel).
+- Done when: the remote mount reads mail and the host tap sees only TLS records.
+
+**P0.5 Backups: tested restore and a verify command**
+- Why: restore is untested (section 2.7).
+- Work: `o9backup` gains `-verify <dest>` (re-hash every file against the manifest) and the documentation gains a restore recipe; add `o9restore` only if the recipe needs it. Restore must produce a store `mailfs` accepts: counts reconciled, dedup rebuilt (`dedup/ready` removed), flags and sidecars present.
+- Test: in `test/test_mailbox_cap_qemu.py`, after the existing backup stage: corrupt one byte in the copy, run `-verify` and expect a named failure; restore a clean copy into a second root, point `mailfs` at it, unlock, and assert index count, folder counts and one message body match the source.
+- Done when: verify fails on the corrupted copy and the restored store lists and reads the same messages.
+
+**P0.6 Queue administration and DSN bounces**
+- Why: no queue tooling and text-only bounces (section 2.4).
+- Work: `mailq -l` (list id, attempts, next attempt, last error, size), `mailq -f <id>` (flush now), `mailq -d <id>` (delete), and `MailqBounceText` becomes `multipart/report; report-type=delivery-status` with a `message/delivery-status` part (RFC 3464) plus the original as `message/rfc822`, preserving the null sender and the loop guard.
+- Test: extend `test_queuecrypt.o9` for the MIME structure (parse the parts, assert `report-type`, `Final-Recipient`, `Action: failed`, `Status: 5.x.x`) and the QEMU queue stage for `-l`/`-f`/`-d` against a sealed entry.
+- Done when: the bounce parses as a DSN and the three queue verbs change the spool as described.
+
+### P1 — required for a credible production service
+
+**P1.1 Virtual domains and per-domain routing**
+- Why: one local domain today (section 2.8).
+- Work: a domain table (`<mailRoot>/domains.tab`: domain, dkim selector, optional smarthost), `smtpd` validates recipients against it, `mailfs`/`smtpout` pick the key and smarthost per sender domain.
+- Test: new `test/test_multidomain_qemu.py`: two domains, one user each; message to `b@two` on a listener of domain `one` is refused unless domain `two` is in the table; with both enrolled, delivery lands in the right mailbox and the outbound signature verifies with the `two` selector.
+- Done when: cross-domain refusal, in-domain delivery, and per-domain signing all pass in one run.
+
+**P1.2 ARC sealing and validation**
+- Why: forwarding breaks DMARC; mailing lists break (section 2.3).
+- Work: `ArcSeal` on outbound forward (instance, `cv`, `as`/`ams`/`aar`), `ArcVerify` on inbound with chain validation and `Authentication-Results` of the sealed set; a forwarding path that adds a seal when `From` is not local.
+- Test: extend `test_dkim_canon.o9` with ARC vectors generated by an independent implementation in `test/dkim_oracle.py` (seal, verify, broken chain, tampered `cv`), plus a QEMU forward case.
+- Done when: the independent vectors verify and a tampered seal fails.
+
+**P1.3 Spam and abuse controls**
+- Why: no content filtering, no DNSBL, no outbound limits (section 2.6).
+- Work: DNSBL check on the client IP and on URLs observed in `Received` headers, greylisting state keyed by `(ip, sender, rcpt)` in `O9MAIL_RATE_DIR`, `O9MAIL_SPAM_REJECT`/`O9MAIL_SPAM_TAG` policy, and per-user outbound rate limits in `mailfs` `outbox/send` reusing `ratelimit.o9`.
+- Test: point the guest's resolver at the host (`/lib/ndb/local` naming `10.0.2.2`, or `O9MAIL_DNS` if the slice adds one) and run stub DNS servers on the host for the DNSBL zones; assert listed → `550`, greylisted → `451` then accepted on retry, tagged → header added; and an outbox burst above the per-user rate is refused with a visible status.
+- Done when: the four behaviours pass against stubs, with no network dependence.
+
+**P1.4 IMAP4rev1 (or POP3) access for standard clients**
+- Why: no standard client access (section 2.5).
+- Work: an IMAP server over the mailfs view (SELECT/EXAMINE, FETCH ENVELOPE/BODY, STORE flags, APPEND to Drafts/Sent, UID keyset), STARTTLS with the same certificate path, AUTH PLAIN against `submission.o9` verifiers. POP3 is the smaller alternative if only download is needed; decide with Scott.
+- Test: `test/test_imap_qemu.py` using Python's `imaplib` from the host over a qemu hostfwd: login, LIST, SELECT INBOX, FETCH 1 (BODY[]), STORE \Seen, APPEND a draft, search by header; assert counts change accordingly in `counts.tab`.
+- Done when: the Python client completes the scripted session and the mailbox state matches.
+
+**P1.5 Observability: status, metrics, log rotation**
+- Why: no scriptable health or metrics (section 2.9).
+- Work: `o9mail-status` (or `o9admin -status`) printing queue depth, oldest queued age, per-folder counts, last delivery result, TLS certificate expiry, dedup/clean state as `key value` lines; rotation for the `smtpd` log with retention; optional `/srv/o9mail.metrics` text file.
+- Test: extend the QEMU harness: after a scripted run assert the status output matches known values (queue 0, two messages, certificate days > 0), and that a rotated daemon log keeps N files.
+- Done when: the status values equal the mailbox state the test just created.
+
+**P1.6 Scale: 1M acceptance and store efficiency**
+- Why: the 1M walk cannot run on the test image; the store costs ~8 KB per message (section 2.10).
+- Work: (a) make the test image's store large enough (build the image with a larger `cwfs`/`fossil` partition, or add a second disk the harness formats) so the 1M stage can complete; (b) reduce per-message block cost (sidecar packed into the `.enc` envelope, or one 4 KiB block shared by four messages' metadata); (c) replace or page `index.tab` so whole-mailbox consumers do not read 44 MB.
+- Test: `O9MAIL_SCALE_1M=1 test/test_scale_qemu.py` with the restored walk: 20,000 pages, every page full except the last, `count == index count`, and a wall-clock budget per page.
+- Done when: the 1M run completes on the harness host and the walk visits exactly 1,000,000 messages.
+
+### P2 — polish and hardening
+
+**P2.1 ESMTP completeness**: PIPELINING, CHUNKING/BDAT, SMTPUTF8, DSN parameters. Test: extend the host stub to pipelined commands and a `BDAT` transfer; assert one message accepted and `SMTPUTF8` addresses round-trip.
+**P2.2 MTA-STS and DANE**: fetch and cache `_mta-sts.<domain>` policy, publish our own, TLSA lookup and enforcement. Test: stub HTTPS/DNS servers from the host; policy applies and a policy violation is refused.
+**P2.3 Implicit TLS (465) and a submission profile**. Test: host-side `ssl` client connects with TLS first and submits authenticated mail.
+**P2.4 DKIM key rotation with overlapping selectors**: `o9dkim -rotate` writing `dkim_<domain>_<n>.key` and a selector pointer; test that old and new selectors both verify during the overlap.
+**P2.5 Scheduled DMARC reporting**: `o9report` mode that sends the aggregate report through `mailq` with the domain key; test with a stub MX.
+**P2.6 Server-side filtering (Sieve subset) and vacation**: rules file per user applied at delivery/move; test rules against a scripted inbox.
+**P2.7 Aliases, role addresses, catch-all**: `aliases.tab` resolved in `smtpd` `validateRecipient`; test role address delivery and loop refusal.
+**P2.8 CI and fuzzing**: run the offline suite and a subset of the QEMU harness in CI; fuzz `extractAddress`, DKIM tag parsing and base64 decoders with `go test -fuzz`-style harnesses or a deterministic corpus. Test: the fuzz corpus runs clean under the sanitizer build.
+**P2.9 Multi-admin roles**: separate read-only audit access from key/service control. Test: a second principal can read audit but not enroll or issue keys.
+
+---
+
+## 4. Accepted constraints (not gaps)
+
+- Per-user `mailfs` and factotum: a shared process is an escrow deployment. Not planned to change without a device-held key design.
+- Forensic DMARC reports (`ruf=`) are not generated by design.
+- The DKIM key is a domain service key, not a user key.
+- The 9P view is the native client API; IMAP (P1.4) is an adapter over it, not a replacement.
+
+## 5. Decisions needed from Scott
+
+1. Client story: IMAP4rev1 server (P1.4) or is 9P plus the native client the target, with `upas/fs` for other clients?
+2. 9P remote access (P0.4): documented TLS tunnel, or a new authenticated transport?
+3. 1M acceptance (P1.6): enlarge the test image, or reduce per-message storage first?
+4. Virtual domains (P1.1): is multi-domain in scope for 2026, or is one domain per node the intended deployment?
+5. Spam policy default (P1.3): reject, tag, or quarantine for unauthenticated mail that fails SPF and DKIM?
