@@ -321,7 +321,20 @@ def main():
                         "dedup/clean did not skip the bucket scan: "
                         f"clean={clean_ms:.0f} scan={scan_ms:.0f}")
 
-                limit = 8.0
+                # Measured 50k/1k ratios: unloaded runs gave deliver 1.06-1.16,
+                # dedup 1.12-1.17, select_read 1.01-1.05, page50 0.74-0.82,
+                # quota 1.06; the same measurements taken while a 1M stage ran
+                # in the background read deliver 1.70 and dedup 2.35, which is
+                # host load, not growth.  Each bound sits above the worst
+                # number seen for that operation, with a documentable reason
+                # where it is looser.
+                limits = {
+                    "deliver": 2.5,   # 1.70 under load, 1.16 idle
+                    "dedup": 3.0,     # 2.35 under load, 1.17 idle
+                    "select_read": 2.0,
+                    "page50": 2.0,    # measured below 1.0 at 50k
+                    "quota": 2.0,
+                }
                 walks50 = re.search(
                     r"(?m)^scale-fullwalk-count stage=50000 count=(\d+) "
                     r"pages=(\d+) last=(\d+) short=(\d+) order=(\d+) cap=(\d+)"
@@ -346,6 +359,7 @@ def main():
                     for op in ("deliver", "dedup", "select_read", "page50", "quota"):
                         if b1[op] > 0:
                             ratio = b50[op] / b1[op]
+                            limit = limits[op]
                             print(f"ratio-{op}-50k-over-1k {ratio:.2f} "
                                   f"limit={limit:.2f}")
                             if ratio > limit:
