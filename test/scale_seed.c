@@ -697,7 +697,8 @@ bench(char *mnt, char *stage, char *samplefile, char *pidstr, int fullwalk)
 	Sample s[256];
 	long len, used, limit, prevused;
 	int ns, i, k, ok, nids, fullcount;
-	vlong t0, d[5][20];
+	int pages, lastpage, shortpage, badorder, capped;
+	vlong t0, tw, tabms, nextms, d[5][20];
 	double med[5], avg[5];
 	int okc[5];
 	long before, after;
@@ -854,37 +855,76 @@ bench(char *mnt, char *stage, char *samplefile, char *pidstr, int fullwalk)
 		before, after);
 
 	if(fullwalk){
+		/* Visit every message once, fifty rows to a page, and check that
+		 * every page but the last is exactly full.  Timings are split so a
+		 * slow run says whether the listing or the cursor read is at fault. */
 		fullcount = 0;
+		pages = 0;
+		lastpage = 0;
+		shortpage = 0;
+		badorder = 0;
+		capped = 0;
+		tabms = 0;
+		nextms = 0;
 		strcpy(cursor, "-");
 		last[0] = 0;
-		for(k = 0; k < 200; k++){
+		tw = nsec();
+		for(;;){
 			snprint(path, sizeof path, "%s/0/view/inbox/page.ctl", mnt);
-			snprint(cmd, sizeof cmd, "after %s 1000\n", cursor);
+			snprint(cmd, sizeof cmd, "after %s 50\n", cursor);
+			t0 = nsec();
 			if(writeall(path, cmd, strlen(cmd)) < 0) break;
 			snprint(path, sizeof path, "%s/0/view/inbox/page.tab", mnt);
 			buf = readall(path, &len);
+			tabms += nsec() - t0;
 			if(buf == nil) break;
 			nids = parse_ids(buf, ids, 1000);
 			free(buf);
 			if(nids <= 0) break;
 			for(i = 0; i < nids; i++){
-				if(!ishex32(ids[i])) break;
-				if(fullcount > 0 && strcmp(last, ids[i]) >= 0) break;
+				if(!ishex32(ids[i])){
+					badorder++;
+					break;
+				}
+				if(fullcount > 0 && strcmp(last, ids[i]) >= 0){
+					badorder++;
+					break;
+				}
 				snprint(last, sizeof last, "%s", ids[i]);
 				fullcount++;
 			}
+			t0 = nsec();
 			snprint(path, sizeof path, "%s/0/view/inbox/page.next", mnt);
 			buf = readall(path, &len);
+			nextms += nsec() - t0;
 			if(buf == nil) break;
 			while(len > 0 && (buf[len-1] == '\n' || buf[len-1] == '\r' || buf[len-1] == ' '))
 				buf[--len] = 0;
-			if(len == 0){ free(buf); break; }
+			pages++;
+			lastpage = nids;
+			if(len > 0 && nids != 50)
+				shortpage++;
+			if(len == 0){
+				free(buf);
+				break;
+			}
+			if(pages % 1000 == 0)
+				print("scale-fullwalk-progress pages=%d rows=%d ms=%.0f\n",
+					pages, fullcount, (nsec() - tw) / 1000000.0);
+			if(pages >= 200000){
+				capped = 1;
+				free(buf);
+				break;
+			}
 			snprint(cursor, sizeof cursor, "%s", buf);
 			free(buf);
 		}
-		print("scale-fullwalk-count %d\n", fullcount);
+		print("scale-fullwalk-count stage=%s count=%d pages=%d last=%d "
+		      "short=%d order=%d cap=%d tab_ms=%.0f next_ms=%.0f ms=%.0f\n",
+			stage, fullcount, pages, lastpage, shortpage, badorder, capped,
+			tabms / 1000000.0, nextms / 1000000.0, (nsec() - tw) / 1000000.0);
 	}
-	if(strcmp(stage, "1000000") != 0){
+	{
 		t0 = nsec();
 		snprint(path, sizeof path, "%s/0/view/inbox/index.tab", mnt);
 		buf = readall(path, &len);
@@ -901,8 +941,8 @@ bench(char *mnt, char *stage, char *samplefile, char *pidstr, int fullwalk)
 					fullcount++;
 			}
 			free(buf);
-			print("scale-index-count %d index_ms=%.2f\n", fullcount,
-				(nsec() - t0) / 1000000.0);
+			print("scale-index-count stage=%s count=%d index_ms=%.2f\n",
+				stage, fullcount, (nsec() - t0) / 1000000.0);
 		}
 
 	}

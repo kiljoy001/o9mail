@@ -236,11 +236,17 @@ def main():
                                    "correct-passphrase-123 50020 999999 "
                                    "/tmp/scale-dedup.hex /tmp/scale-samples", 3600)
                     print(f"scale-add-1000000-ms {add_ms:.0f}")
+                    log.flush()
+                    if "scale-seed: messages=949980" not in \
+                       logpath.read_text(errors="replace"):
+                        raise AssertionError(
+                            "1M seed did not store 949980 messages in this "
+                            "add; the guest store is too small")
                     logname = start_and_unlock(1000000)
                     bench_cmd = ("pid=`{cat /tmp/scale-mailfs.pid}; "
                                  "/tmp/scale-seed bench /tmp/scalemnt 1000000 "
-                                 "/tmp/scale-samples $pid 0")
-                    guest(bench_cmd, 600)
+                                 "/tmp/scale-samples $pid 1")
+                    guest(bench_cmd, 3600)
                     guest(f"cat {logname}")
                     stop_mailfs(1000000)
 
@@ -296,12 +302,14 @@ def main():
                         raise AssertionError(f"stage {st} did not log 20 dedup hits")
                     if not re.search(rf"(?m)^scale-rebuild-{st} 0\r?$", transcript):
                         raise AssertionError(f"stage {st} unexpectedly rebuilt dedup")
-                if not re.search(r"(?m)^scale-fullwalk-count 50020\r?$", transcript):
+                if not re.search(r"(?m)^scale-fullwalk-count stage=50000 count=50020 ",
+                                 transcript):
                     raise AssertionError("50k full page walk did not see 50020 messages")
-                if not re.search(r"(?m)^scale-index-count 50020 index_ms=[\d.]+", transcript):
+                if not re.search(r"(?m)^scale-index-count stage=50000 count=50020 "
+                                 r"index_ms=[\d.]+", transcript):
                     raise AssertionError("50k index.tab did not list 50020 messages")
-                for m in re.finditer(r"(?m)^scale-index-count 50020 index_ms=([\d.]+)",
-                                     transcript):
+                for m in re.finditer(r"(?m)^scale-index-count stage=50000 "
+                                     r"count=50020 index_ms=([\d.]+)", transcript):
                     print(f"scale-index-50k-ms {float(m.group(1)):.2f}")
                 clean_ms = unlock_times.get("50000-clean")
                 scan_ms = unlock_times.get("50000-scan")
@@ -314,6 +322,25 @@ def main():
                         f"clean={clean_ms:.0f} scan={scan_ms:.0f}")
 
                 limit = 8.0
+                walks50 = re.search(
+                    r"(?m)^scale-fullwalk-count stage=50000 count=(\d+) "
+                    r"pages=(\d+) last=(\d+) short=(\d+) order=(\d+) cap=(\d+)"
+                    r".*$", transcript)
+                if walks50 is None:
+                    raise AssertionError("50k full walk did not report")
+                c50, p50 = int(walks50.group(1)), int(walks50.group(2))
+                l50, s50 = int(walks50.group(3)), int(walks50.group(4))
+                o50, k50 = int(walks50.group(5)), int(walks50.group(6))
+                if s50 or o50 or k50 or p50 != (c50 + 49) // 50:
+                    raise AssertionError(
+                        f"50k full walk page faults: pages={p50} count={c50} "
+                        f"short={s50} order={o50} cap={k50}")
+                w50 = c50 % 50
+                if w50 == 0:
+                    w50 = 50
+                if l50 != w50:
+                    raise AssertionError(
+                        f"50k last page held {l50} rows, expected {w50}")
                 if 50000 in bench and 1000 in bench:
                     b1, b50 = bench[1000], bench[50000]
                     for op in ("deliver", "dedup", "select_read", "page50", "quota"):
@@ -333,6 +360,41 @@ def main():
                     if b1m["ok"] != [20, 20, 20, 20, 20]:
                         raise AssertionError(
                             f"1M operation failures: {b1m['ok']}")
+                    walks = {}
+                    for m in re.finditer(
+                            r"(?m)^scale-fullwalk-count stage=(\d+) count=(\d+) "
+                            r"pages=(\d+) last=(\d+) short=(\d+) order=(\d+) "
+                            r"cap=(\d+) tab_ms=([\d.]+) next_ms=([\d.]+) "
+                            r"ms=([\d.]+)\r?$", transcript):
+                        walks[int(m.group(1))] = m
+                    walk = walks.get(1000000)
+                    if walk is None:
+                        raise AssertionError("1M full walk did not report")
+                    count, pages = int(walk.group(2)), int(walk.group(3))
+                    last, short = int(walk.group(4)), int(walk.group(5))
+                    order, cap = int(walk.group(6)), int(walk.group(7))
+                    index = re.search(
+                        r"(?m)^scale-index-count stage=1000000 count=(\d+) "
+                        r"index_ms=([\d.]+)\r?$", transcript)
+                    if index is None:
+                        raise AssertionError("1M index.tab did not report")
+                    if int(index.group(1)) != count:
+                        raise AssertionError(
+                            f"full walk saw {count} messages, index lists "
+                            f"{index.group(1)}")
+                    if short or order or cap:
+                        raise AssertionError(
+                            f"full walk page faults: short={short} order={order} "
+                            f"cap={cap}")
+                    if pages != (count + 49) // 50:
+                        raise AssertionError(
+                            f"full walk used {pages} pages for {count} messages")
+                    want = count % 50
+                    if want == 0:
+                        want = 50
+                    if last != want:
+                        raise AssertionError(
+                            f"last page held {last} rows, expected {want}")
                     print("O9MAIL SCALE 1M PASS: "
                           f"page50={b1m['page50']:.2f}ms "
                           f"mem={b1m['mem_after']}KB")
