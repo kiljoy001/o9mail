@@ -5,9 +5,13 @@
 import "stdlib/process.o9";
 import "stdlib/string.o9";
 
-function BackupTreeRaw(string srcRoot, string dstRoot) int64 {
+// Returns "<files> <verified>" so the caller can see whether every copy was
+// read back and matched the digest of the file it came from.
+function BackupTreeRaw(string srcRoot, string dstRoot) string {
     use { sec }
     int64 files;
+    int64 verified;
+    string out;
     c {
         typedef struct Item Item;
         struct Item {
@@ -22,13 +26,23 @@ function BackupTreeRaw(string srcRoot, string dstRoot) int64 {
         uchar dig[32];
         char *src = o9_string_cstr(srcRoot);
         char *dst = o9_string_cstr(dstRoot);
-        int mfd, i, n, fd, ofd;
-        vlong total;
+        int mfd, i, n, fd;
+        vlong total, bufsize;
         Dir *ents, *dd;
 
         files = 0;
-        buf = malloc(65536);
+        verified = 0;
+        out = o9_string_from_c("0 0");
+        bufsize = 65536;
+        buf = malloc(bufsize);
         if(src != nil && dst != nil && buf != nil){
+            vlong sl = strlen(src);
+            if(strncmp(dst, src, sl) == 0 &&
+               (dst[sl] == 0 || dst[sl] == '/')){
+                /* Copying a tree into itself walks the copy as it grows. */
+                print("o9backup: refusing to back up %s into itself\n", src);
+                goto bdone;
+            }
             create(dst, OREAD, DMDIR|0700);
             snprint(manifest, sizeof manifest, "%s/MANIFEST", dst);
             mfd = create(manifest, OWRITE|OTRUNC, 0600);
@@ -107,7 +121,7 @@ function BackupTreeRaw(string srcRoot, string dstRoot) int64 {
                         }
                         total = 0;
                         while(ok){
-                            vlong r = read(in, buf, sizeof buf);
+                            vlong r = read(in, buf, bufsize);
                             if(r < 0){
                                 ok = 0;
                                 break;
@@ -126,14 +140,58 @@ function BackupTreeRaw(string srcRoot, string dstRoot) int64 {
                         if(in >= 0) close(in);
                         if(out >= 0) close(out);
                         if(ok){
+                            /* Read the copy back and compare it with the
+                             * digest of the bytes that were hashed on the way
+                             * out, so a short or torn copy is caught now and
+                             * not when a restore needs it. */
+                            int vfd;
+                            int same;
+                            DigestState *vs;
+                            uchar vdig[32];
+                            same = 1;
+                            vfd = open(it.d, OREAD);
+                            vs = nil;
+                            if(vfd < 0)
+                                same = 0;
+                            else {
+                                vs = sha2_256((uchar*)"", 0, nil, nil);
+                                if(vs == nil)
+                                    same = 0;
+                            }
+                            while(same && vs != nil){
+                                vlong r = read(vfd, buf, bufsize);
+                                if(r < 0){
+                                    same = 0;
+                                    break;
+                                }
+                                if(r == 0)
+                                    break;
+                                sha2_256((uchar*)buf, r, nil, vs);
+                            }
+                            if(vfd >= 0)
+                                close(vfd);
+                            if(same && vs != nil){
+                                sha2_256(nil, 0, vdig, vs);
+                                if(memcmp(vdig, dig, 32) != 0)
+                                    same = 0;
+                            }
+                            if(!same){
+                                print("o9backup: copy of %s does not match\n", it.s);
+                                remove(it.d);
+                                ok = 0;
+                            }
+                        }
+                        if(ok){
                             for(i = 0; i < 32; i++)
                                 snprint(hex + 2*i, 3, "%.2x", dig[i]);
                             hex[64] = 0;
                             snprint(line, sizeof line, "%s %lo %s\n", hex,
                                 (long)(dd->mode & 0777),
                                 it.d + strlen(dst) + 1);
-                            if(write(mfd, line, strlen(line)) == strlen(line))
+                            if(write(mfd, line, strlen(line)) == strlen(line)){
                                 files++;
+                                verified++;
+                            }
                         }
                         free(dd);
                     }
@@ -143,12 +201,16 @@ function BackupTreeRaw(string srcRoot, string dstRoot) int64 {
             }
             if(stk != nil) free(stk);
             if(mfd >= 0) close(mfd);
-            free(src);
-            free(dst);
-            free(buf);
+            snprint(line, sizeof line, "%lld %lld", files, verified);
+            o9_string_release(out);
+            out = o9_string_from_c(line);
         }
+    bdone:;
+        free(src);
+        free(dst);
+        free(buf);
     }
-    return files;
+    return out;
 }
 
 main {
@@ -167,10 +229,14 @@ main {
     if(src == nil || len(src) == 0 || dst == nil || len(dst) == 0) {
         print("usage: o9backup [o9backup] <mailRoot> <destRoot>\n");
     } else {
-        Task<int64> t = spawn BackupTreeRaw(src, dst);
-        int64 n = t.take();
-        print("o9backup: files=", intstr(n), " dest=", dst, "\n");
-        if(n <= 0) {
+        Task<string> t = spawn BackupTreeRaw(src, dst);
+        string r = t.take();
+        String rs = new String(r);
+        string files = rs.field(" ", 0);
+        string verified = rs.field(" ", 1);
+        print("o9backup: files=", files, " verified=", verified,
+            " dest=", dst, "\n");
+        if(cmp(files, "0") == 0) {
             print("o9backup: nothing copied\n");
         }
     }

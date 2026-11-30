@@ -330,6 +330,20 @@ def main():
                     "/tmp/o9backup-bin o9backup /tmp/capstore /tmp/capbackup",
                     "echo cap-backup-cmp `{cmp /tmp/capstore/alice/quota.used /tmp/capbackup/alice/quota.used && echo OK}",
                     "echo cap-backup-manifest `{wc -l < /tmp/capbackup/MANIFEST}",
+                    ("cat >/tmp/cap-backup.rc <<'EOF'\n"
+                     "cat /dev/null >/tmp/cap-backup-present\n"
+                     "for(f in `{awk '{print $3}' /tmp/capbackup/MANIFEST}) {\n"
+                     "if(test -e /tmp/capbackup/$f) echo $f >>/tmp/cap-backup-present\n"
+                     "}\n"
+                     "echo cap-backup-present `{wc -l < /tmp/cap-backup-present}\n"
+                     "echo cap-backup-plain `{grep -l 'cap-msg-' /tmp/capbackup/alice/[0-9a-f][0-9a-f]/[0-9a-f][0-9a-f]/*.enc >[2]/dev/null | wc -l}\n"
+                     "mkdir /tmp/bksrc >[2]/dev/null\n"
+                     "echo hello >/tmp/bksrc/f\n"
+                     "/tmp/o9backup-bin o9backup /tmp/bksrc /tmp/bksrc/sub >>/tmp/cap-backup-in.log >[2=1]\n"
+                     "if(test -e /tmp/bksrc/sub) echo cap-backup-inside\n"
+                     "echo cap-backup-refused `{grep -c 'refusing' /tmp/cap-backup-in.log}\n"
+                     "EOF\n"
+                     "rc /tmp/cap-backup.rc"),
                     "cat /tmp/mailmnt/0/view/inbox/counts.tab >/tmp/cap-counts-290.tab",
                     "echo cap-counts-290 `{grep '^Inbox ' /tmp/cap-counts-290.tab}",
                     "echo 'after - 5' >/tmp/mailmnt/0/view/inbox/page.ctl",
@@ -686,10 +700,30 @@ def main():
                     return re.search(r"(?m)^" + re.escape(text) + r"\r?$",
                                      transcript) is not None
 
-                if not re.search(r"(?m)^o9backup: files=[1-9][0-9]*", transcript):
-                    raise AssertionError("backup copied no files")
+                copied = re.search(
+                    r"(?m)^o9backup: files=(\d+) verified=(\d+) dest=", transcript)
+                if copied is None:
+                    raise AssertionError("backup did not report verified copies")
+                if copied.group(1) != copied.group(2) or copied.group(1) == "0":
+                    raise AssertionError(
+                        "backup verified %s of %s copies"
+                        % (copied.group(2), copied.group(1)))
                 if not has_line("cap-backup-cmp OK"):
                     raise AssertionError("backup copy differs from the source")
+                manifest = re.search(r"(?m)^cap-backup-manifest (\d+)\r?$", transcript)
+                present = re.search(r"(?m)^cap-backup-present (\d+)\r?$", transcript)
+                if manifest is None or present is None:
+                    raise AssertionError("backup manifest was not compared")
+                if manifest.group(1) != present.group(1):
+                    raise AssertionError(
+                        "manifest lists %s files but %s are present"
+                        % (manifest.group(1), present.group(1)))
+                if not has_line("cap-backup-plain 0"):
+                    raise AssertionError("backup contains a plaintext message")
+                if has_line("cap-backup-inside"):
+                    raise AssertionError("backup copied a tree into itself")
+                if not has_line("cap-backup-refused 1"):
+                    raise AssertionError("backup did not refuse a destination inside its source")
                 if not has_line("QUEUE PASS"):
                     raise AssertionError("queue chunk format check failed")
                 if not has_line("AUTH PASS"):
