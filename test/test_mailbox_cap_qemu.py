@@ -440,7 +440,7 @@ def main():
                     "test ! -e $frec && echo FLAT-SIMULATED",
                     "rm -f /tmp/capstore/alice/dedup/ready",
                     "cat /tmp/capfs.log",
-                    "O9MAIL_TRASH_DAYS=1 O9MAIL_TRASH_NOW=2000000000 /tmp/mailfs mailcap /tmp/capstore /tmp/keys-alice.tab </dev/null >/tmp/capfs2.log >[2=1] & echo $apid >/tmp/capfs2.pid",
+                    "O9MAIL_TRASH_DAYS=1 O9MAIL_TRASH_TEST=1 O9MAIL_TRASH_NOW=2000000000 /tmp/mailfs mailcap /tmp/capstore /tmp/keys-alice.tab </dev/null >/tmp/capfs2.log >[2=1] & echo $apid >/tmp/capfs2.pid",
                     "sleep 2",
                     "chmod 666 /srv/mailcap",
                     "mount /srv/mailcap /tmp/mailmnt",
@@ -501,6 +501,45 @@ def main():
                     "echo cap-trash `{grep '^Trash ' /tmp/cap-trash-counts.tab}",
                     "echo cap-trash-inbox `{grep '^Inbox ' /tmp/cap-trash-counts.tab}",
                     "echo cap-trash-files `{ls " + shard_files + " | wc -l}",
+                    ("cat >/tmp/cap-trash.rc <<'EOF'\n"
+                     "u=/tmp/capstore/alice\n"
+                     "idx=/tmp/cap-index-300.tab\n"
+                     "view=/tmp/mailmnt/0/view/inbox\n"
+                     "m2=`{awk '/^id=/{sub(/^id=/,\"\");print}' $idx | sed -n '2p'}\n"
+                     "m3=`{awk '/^id=/{sub(/^id=/,\"\");print}' $idx | sed -n '3p'}\n"
+                     "m4=`{awk '/^id=/{sub(/^id=/,\"\");print}' $idx | sed -n '4p'}\n"
+                     "a2=`{echo $m2 | awk '{print substr($0,1,2)}'}\n"
+                     "b2=`{echo $m2 | awk '{print substr($0,3,2)}'}\n"
+                     "a3=`{echo $m3 | awk '{print substr($0,1,2)}'}\n"
+                     "b3=`{echo $m3 | awk '{print substr($0,3,2)}'}\n"
+                     "a4=`{echo $m4 | awk '{print substr($0,1,2)}'}\n"
+                     "b4=`{echo $m4 | awk '{print substr($0,3,2)}'}\n"
+
+                     "echo $m2 >$view/select\n"
+                     "echo Trash >$view/move\n"
+                     "echo Inbox >$view/move\n"
+                     "mkdir -p $u/trash/$a2/$b2\n"
+                     "echo 1 >$u/trash/$a2/$b2/$m2\n"
+                     "mkdir -p $u/trash/$a3/$b3\n"
+                     "echo 1 >$u/trash/$a3/$b3/$m3\n"
+                     "echo $m4 >$view/select\n"
+                     "echo Trash >$view/move\n"
+                     "echo 1999999999 >$u/trash/$a4/$b4/$m4\n"
+                     "mkdir -p $u/trash/de/ad\n"
+                     "echo 1 >$u/trash/de/ad/deadbeefdeadbeefdeadbeefdeadbeef\n"
+                     "echo purge >$view/purge\n"
+                     "if(test -e $u/$a2/$b2/$m2.enc) echo cap-trash-kept-movedback\n"
+                     "if(test -e $u/$a3/$b3/$m3.enc) echo cap-trash-kept-inbox\n"
+                     "if(test -e $u/$a4/$b4/$m4.enc) echo cap-trash-kept-unexpired\n"
+                     "if(test -e $u/trash/$a4/$b4/$m4) echo cap-trash-marker-kept\n"
+                     "if(test -e $u/trash/de/ad/deadbeefdeadbeefdeadbeefdeadbeef) "
+                     "echo cap-trash-marker-orphan\n"
+                     "if(test -e $u/trash/$a3/$b3/$m3) echo cap-trash-stale-marker\n"
+                     "echo $m4 >$view/select\n"
+                     "echo Inbox >$view/move\n"
+                     "echo cap-trash-after `{grep '^Trash ' $view/counts.tab}\n"
+                     "EOF\n"
+                     "rc /tmp/cap-trash.rc"),
                     "rm -f /tmp/o9queue/*",
                     "/tmp/mail-smtpd smtpd tcp!*!2559 cirno /tmp/keys-alice.tab /tmp/capstore /tmp/capstore/spool >/tmp/cap-smtpd-queue.log >[2=1] &",
                     "sleep 2",
@@ -659,6 +698,28 @@ def main():
                     raise AssertionError("mailq left the sealed entry behind")
                 if not has_line("cap-queue-plain 0"):
                     raise AssertionError("mailq left a plaintext temporary")
+                failures = []
+                if not has_line("cap-trash-kept-movedback"):
+                    failures.append(
+                        "purge deleted a message that was moved back out of Trash")
+                if not has_line("cap-trash-kept-inbox"):
+                    failures.append(
+                        "purge deleted a message that was never in Trash")
+                if not has_line("cap-trash-kept-unexpired"):
+                    failures.append("purge deleted an unexpired Trash message")
+                if not has_line("cap-trash-marker-kept"):
+                    failures.append("purge dropped the marker of a kept entry")
+                if not has_line("cap-trash Trash 0 0"):
+                    failures.append("purge kept the expired Trash entry")
+                if not has_line("cap-trash-after Trash 0 0"):
+                    failures.append("purge left Trash counts unsettled")
+                if has_line("cap-trash-marker-orphan"):
+                    failures.append("purge left a marker without its message")
+                if has_line("cap-trash-stale-marker"):
+                    failures.append(
+                        "purge kept a marker for a non-Trash message")
+                if failures:
+                    raise AssertionError("; ".join(failures))
                 if not has_line("cap-queue-inbox Inbox 300 300"):
                     raise AssertionError("queued delivery did not reach the mailbox")
                 if "mailq: delivered 1 message(s)" not in transcript:

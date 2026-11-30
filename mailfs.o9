@@ -3399,11 +3399,22 @@ function MailTrashUnmarkRaw(string userDir, string mid) int64 {
         char *u = o9_string_cstr(userDir);
         char *m = o9_string_cstr(mid);
         char p[1500];
+        int fd;
+
         ok = -1;
         if(u != nil && m != nil && strlen(m) == 32){
             snprint(p, sizeof p, "%s/trash/%c%c/%c%c/%s",
                 u, m[0], m[1], m[2], m[3], m);
-            ok = remove(p);
+            fd = open(p, OREAD);
+            if(fd >= 0){
+                close(fd);
+                ok = 0;
+                if(remove(p) != 0)
+                    ok = -1;
+            } else {
+                /* No marker to remove is not a failure. */
+                ok = 0;
+            }
         }
         if(u != nil) free(u);
         if(m != nil) free(m);
@@ -4759,7 +4770,13 @@ class MailView {
         if(days <= 0) {
             return 0;
         }
-        int64 now = spawn MailEnvIntRaw("O9MAIL_TRASH_NOW", 0).take();
+        /* The clock is fixed only for tests; production always uses the
+         * current time so a crafted environment cannot age a message. */
+        int64 now = 0;
+        int64 testClock = spawn MailEnvIntRaw("O9MAIL_TRASH_TEST", 0).take();
+        if(testClock > 0) {
+            now = spawn MailEnvIntRaw("O9MAIL_TRASH_NOW", 0).take();
+        }
         if(now <= 0) {
             Task<int64> nt = spawn MailNowRaw();
             now = nt.take();
@@ -4771,8 +4788,16 @@ class MailView {
         int64 purged = 0;
         while(i < total) {
             string mid = spawn MailSliceRaw(ids, i * 33, 32).take();
+            i = i + 1;
             string opened = openEnvelopeReadOnly(id, principal, mid);
-            if(opened != nil) {
+            if(opened == nil) {
+                /* The marker outlived its message; drop the marker. */
+                disk.trashUnmark(userDir(principal), mid);
+            } else if(cmp(folderOfOpened(opened), "Trash") != 0) {
+                /* Retention applies only while the message is in Trash; a
+                 * marker that survived a move-out must not delete it. */
+                disk.trashUnmark(userDir(principal), mid);
+            } else {
                 string source = disk.origin(opened);
                 string encPath = resolveMsgPath(principal, mid);
                 int64 oldSize = disk.fileSize(encPath);
@@ -4780,25 +4805,29 @@ class MailView {
                 bool wasUnread = !disk.flagExists(userDir(principal), mid);
                 int64 udelta = 0;
                 if(wasUnread) { udelta = -1; }
-                if(disk.remove(encPath) == 0) {
-                    disk.flagRemove(userDir(principal), mid);
-                    disk.metaRemove(userDir(principal), mid);
-                    disk.trashUnmark(userDir(principal), mid);
-                    if(source != nil && len(source) > 0) {
-                        string dk = dedupKeys.get(id);
-                        if(dk != nil && len(dk) == 64) {
-                            string tag = disk.dedupTag(dk, source);
-                            if(tag != nil) {
-                                dedupRemove(principal, tag, mid);
+                /* Unmark first so a marker never outlives its message. */
+                if(disk.trashUnmark(userDir(principal), mid) == 0) {
+                    if(disk.remove(encPath) != 0) {
+                        /* Put the entry back so a later pass retries it. */
+                        disk.trashMark(userDir(principal), mid, now);
+                    } else {
+                        disk.flagRemove(userDir(principal), mid);
+                        disk.metaRemove(userDir(principal), mid);
+                        if(source != nil && len(source) > 0) {
+                            string dk = dedupKeys.get(id);
+                            if(dk != nil && len(dk) == 64) {
+                                string tag = disk.dedupTag(dk, source);
+                                if(tag != nil) {
+                                    dedupRemove(principal, tag, mid);
+                                }
                             }
                         }
+                        quotaAdjust(principal, -oldSize);
+                        disk.countsAdjust(userDir(principal), "Trash", -1, udelta);
+                        purged = purged + 1;
                     }
-                    quotaAdjust(principal, -oldSize);
-                    disk.countsAdjust(userDir(principal), "Trash", -1, udelta);
-                    purged = purged + 1;
                 }
             }
-            i = i + 1;
         }
         return purged;
     }
@@ -6350,7 +6379,9 @@ class MailView {
                 Task<int64> nt = spawn MailNowRaw();
                 disk.trashMark(userDir(principal), mid, nt.take());
             } else if(cmp(fromFolder, "Trash") == 0) {
-                disk.trashUnmark(userDir(principal), mid);
+                if(disk.trashUnmark(userDir(principal), mid) != 0) {
+                    return -1;
+                }
             }
             return len(text);
         }
