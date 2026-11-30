@@ -560,7 +560,16 @@ function MailqOneInner(string spool, string id, string smarthost, int64 port, st
             Task<int64> qw = spawn SmtpQueueWriteFileRaw(spool, newId, sender, retryRcpts, path, payloadOff);
             if(qw.take() < 0) {
                 print("mailq: could not rewrite ", id, " for retry\n");
-                return 3;
+                Task<int64> bo = spawn MailqBackoffRaw(attempts);
+                int64 d = bo.take();
+                string st = cat(intstr(attempts), " ");
+                st = cat(st, intstr(now + d));
+                st = cat(st, " ");
+                st = cat(st, retryErr);
+                st = cat(st, "\n");
+                Task<int64> w = spawn MailqWriteRaw(statePath, st);
+                w.take();
+                return 5;
             }
             Task<int64> rmOld = spawn MailqRemoveRaw(path);
             rmOld.take();
@@ -579,7 +588,7 @@ function MailqOneInner(string spool, string id, string smarthost, int64 port, st
             if(splitDelivered > 0) {
                 return 1;
             }
-            return 2;
+            return 4;
         }
     }
 
@@ -635,7 +644,11 @@ function MailqOneRaw(string spool, string id, string smarthost, int64 port, stri
     if(sealed.take() != 1) {
         Task<int64> r = spawn MailqOneInner(spool, id, smarthost, port, domain,
             maxAttempts, pinFile, eml);
-        return r.take();
+        int64 rc = r.take();
+        if(rc == 4 || rc == 5) {
+            return 2;
+        }
+        return rc;
     }
     Task<string> kt = spawn QueueKeyForPathRaw(eml);
     string key = kt.take();
@@ -650,9 +663,12 @@ function MailqOneRaw(string spool, string id, string smarthost, int64 port, stri
     int64 rc = r.take();
     Task<int64> rm = spawn MailqRemoveRaw(plain);
     rm.take();
-    if(rc != 0) {
+    if(rc == 1 || rc == 3 || rc == 4) {
         Task<int64> re = spawn MailqRemoveRaw(eml);
         re.take();
+    }
+    if(rc == 4 || rc == 5) {
+        return 2;
     }
     return rc;
 }

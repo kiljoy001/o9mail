@@ -372,6 +372,11 @@ def main():
                     "O9MAIL_QUEUE_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef /tmp/mail-smtpout smtpout -q /tmp/o9queue -s 10.0.2.15 -p 2562 -d cirno sender@cirno alice@cirno /tmp/cap-queue.eml",
                     "ls /tmp/o9queue >[2=1]",
                     "echo cap-queue-sealed `{grep -l 'O9QUEUE2' /tmp/o9queue/*.eml}",
+                    "O9MAIL_QUEUE_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef /tmp/mailq mailq -o /tmp/o9queue -s 10.0.2.15 -p 2562 -d cirno -1",
+                    "echo cap-queue-resched `{ls /tmp/o9queue | grep -c 'eml$'}",
+                    "echo cap-queue-resched-sealed `{grep -l 'O9QUEUE2' /tmp/o9queue/*.eml}",
+                    "echo cap-queue-resched-plain `{ls /tmp/o9queue | grep -c 'plain$'}",
+                    "rm -f /tmp/o9queue/*.state",
                     "O9MAIL_QUEUE_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef /tmp/mailq mailq -o /tmp/o9queue -s 10.0.2.15 -p 2559 -d cirno -1",
                     "echo cap-queue-left `{ls /tmp/o9queue | grep -c 'eml$'}",
                     "echo cap-queue-plain `{ls /tmp/o9queue | grep -c 'plain$'}",
@@ -496,6 +501,12 @@ def main():
                         f"min={lo}KB max={hi}KB delta={hi-lo}KB")
                 if not re.search(r"cap-queue-sealed /tmp/o9queue/\S+\.eml", transcript):
                     raise AssertionError("queued entry was not sealed")
+                if not has_line("cap-queue-resched 1"):
+                    raise AssertionError("reschedule removed the sealed entry")
+                if not re.search(r"cap-queue-resched-sealed /tmp/o9queue/\S+\.eml", transcript):
+                    raise AssertionError("rescheduled entry is no longer sealed")
+                if not has_line("cap-queue-resched-plain 0"):
+                    raise AssertionError("reschedule left a plaintext temporary")
                 if not has_line("cap-queue-left 0"):
                     raise AssertionError("mailq left the sealed entry behind")
                 if not has_line("cap-queue-plain 0"):
