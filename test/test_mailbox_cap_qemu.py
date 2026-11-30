@@ -588,6 +588,8 @@ def main():
                 auth_wire(12561, "alice", "secret")
                 guest("echo cap-authfail-ghosts "
                       "`{ls /tmp/capstore/.authfail/ghost* >[2]/dev/null | wc -l}")
+                guest("/tmp/o9passwd-bin o9passwd >/tmp/cap-usage.txt >[2=1]")
+                guest("cat /tmp/cap-usage.txt")
                 transcript = logpath.read_text(errors="replace")
 
                 def has_line(text):
@@ -734,6 +736,10 @@ def main():
                     failures.append(
                         "authentication failures left per-user files for "
                         "unknown names")
+                if ("usage: o9passwd <mailRoot> <local>  "
+                        "(password on stdin)") not in transcript:
+                    failures.append("o9passwd usage text does not match its "
+                                    "arguments")
                 if failures:
                     raise AssertionError("; ".join(failures))
                 if not has_line("cap-queue-inbox Inbox 300 300"):

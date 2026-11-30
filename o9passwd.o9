@@ -11,7 +11,7 @@ main {
     Task<string> a2 = spawn ProcessArgRaw(2);
     string local = a2.await();
     if(root == nil || len(root) == 0 || local == nil || len(local) == 0) {
-        print("usage: o9passwd o9passwd <mailRoot> <local>  (password on stdin)\n");
+        print("usage: o9passwd <mailRoot> <local>  (password on stdin)\n");
     } else {
         string raw = readfile("/fd/0");
         if(raw == nil) {
