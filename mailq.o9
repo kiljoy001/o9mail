@@ -710,6 +710,11 @@ function MailqOneRaw(string spool, string id, string smarthost, int64 port, stri
     string statePath = cat(cat(cat(spool, "/"), id), ".state");
     Task<int64> sealed = spawn QueueSealedRaw(eml);
     if(sealed.take() != 1) {
+        Task<string> kt = spawn QueueKeyForPathRaw(eml);
+        if(len(kt.take()) > 0) {
+            print("mailq: refusing unsealed ", eml, " while a queue key is configured\n");
+            return 0;
+        }
         Task<int64> r = spawn MailqOneInner(spool, id, smarthost, port, domain,
             maxAttempts, pinFile, eml);
         int64 rc = r.take();

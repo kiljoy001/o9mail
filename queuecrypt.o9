@@ -8,30 +8,44 @@
 // reordering and appending all fail.  The key is O9MAIL_QUEUE_KEY (64 hex)
 // or <queueDir>/.key, domain-separated with HMAC-SHA256("o9queue").
 
+// Trim trailing white space so a key file or environment value that ends in
+// a newline still yields exactly the 64 hex digits.
 function QueueKeyRaw(string queueDir) string {
     string out;
     c {
         char *d = o9_string_cstr(queueDir);
         char p[1400], buf[128];
         char *v;
+        vlong n;
         int fd;
 
         out = o9_string_from_c("");
         v = getenv("O9MAIL_QUEUE_KEY");
-        if(v != nil && strlen(v) == 64){
-            out = o9_string_from_c(v);
-        } else if(d != nil){
+        if(v != nil)
+            snprint(buf, sizeof buf, "%s", v);
+        else
+            buf[0] = 0;
+        n = strlen(buf);
+        while(n > 0 && (buf[n-1] == '\n' || buf[n-1] == '\r' ||
+                        buf[n-1] == ' ' || buf[n-1] == '\t'))
+            buf[--n] = 0;
+        if(n == 0 && d != nil){
             snprint(p, sizeof p, "%s/.key", d);
             fd = open(p, OREAD);
             if(fd >= 0){
                 vlong r = read(fd, buf, sizeof buf - 1);
                 close(fd);
-                if(r >= 64){
+                if(r > 0){
                     buf[r] = 0;
-                    out = o9_string_from_c(buf);
+                    n = strlen(buf);
+                    while(n > 0 && (buf[n-1] == '\n' || buf[n-1] == '\r' ||
+                                    buf[n-1] == ' ' || buf[n-1] == '\t'))
+                        buf[--n] = 0;
                 }
             }
         }
+        if(n > 0)
+            out = o9_string_from_c(buf);
         if(d != nil) free(d);
     }
     return out;
@@ -313,13 +327,20 @@ function QueueKeyForPathRaw(string path) string {
         char *p = o9_string_cstr(path);
         char dir[1400], kp[1500], buf[128], *slash;
         char *v;
+        vlong n;
         int fd;
 
         out = o9_string_from_c("");
         v = getenv("O9MAIL_QUEUE_KEY");
-        if(v != nil && strlen(v) == 64){
-            out = o9_string_from_c(v);
-        } else if(p != nil){
+        if(v != nil)
+            snprint(buf, sizeof buf, "%s", v);
+        else
+            buf[0] = 0;
+        n = strlen(buf);
+        while(n > 0 && (buf[n-1] == '\n' || buf[n-1] == '\r' ||
+                        buf[n-1] == ' ' || buf[n-1] == '\t'))
+            buf[--n] = 0;
+        if(n == 0 && p != nil){
             snprint(dir, sizeof dir, "%s", p);
             slash = strrchr(dir, '/');
             if(slash != nil){
@@ -329,14 +350,19 @@ function QueueKeyForPathRaw(string path) string {
                 if(fd >= 0){
                     vlong r = read(fd, buf, sizeof buf - 1);
                     close(fd);
-                    if(r >= 64){
+                    if(r > 0){
                         buf[r] = 0;
-                        out = o9_string_from_c(buf);
+                        n = strlen(buf);
+                        while(n > 0 && (buf[n-1] == '\n' || buf[n-1] == '\r' ||
+                                        buf[n-1] == ' ' || buf[n-1] == '\t'))
+                            buf[--n] = 0;
                     }
                 }
             }
-            free(p);
         }
+        if(n > 0)
+            out = o9_string_from_c(buf);
+        if(p != nil) free(p);
     }
     return out;
 }

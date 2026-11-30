@@ -343,6 +343,8 @@ main {
                             Task<int64> q = spawn SmtpQueueWriteFileRaw(queueDir, qid, sender, to, sendPath, 0);
                             if(q.take() >= 0) {
                                 print("smtpout: queued as ", qid, " in ", queueDir, "\n");
+                            } else {
+                                print("smtpout: error: could not queue message in ", queueDir, "\n");
                             }
                         }
                     } else {
@@ -373,6 +375,8 @@ main {
                                     Task<int64> q = spawn SmtpQueueWriteFileRaw(queueDir, qid, sender, one, sendPath, 0);
                                     if(q.take() >= 0) {
                                         print("smtpout: queued as ", qid, " in ", queueDir, "\n");
+                                    } else {
+                                        print("smtpout: error: could not queue message in ", queueDir, "\n");
                                     }
                                 }
                             } else {

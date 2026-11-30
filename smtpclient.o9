@@ -751,10 +751,11 @@ function SmtpQueueRemoveRaw(string path) int64 {
     return ok;
 }
 
-function SmtpQueueWritePlainRaw(string queueDir, string id, string sender, string rcpt, string path, int64 bodyOffset) int64 {
+// Write the queue entry under the given name, atomically.
+function SmtpQueueWritePlainRaw(string queueDir, string id, string sender, string rcpt, string path, int64 bodyOffset, string name) int64 {
     int64 out;
     c {
-        char *dir, *mid, *s, *r, *p;
+        char *dir, *mid, *s, *r, *p, *nm;
         char qpath[256], tmp[256], base[64];
         char buf[4096];
         int fd = -1, bfd = -1, n;
@@ -768,8 +769,9 @@ function SmtpQueueWritePlainRaw(string queueDir, string id, string sender, strin
         s = o9_string_cstr(sender);
         r = o9_string_cstr(rcpt);
         p = o9_string_cstr(path);
+        nm = o9_string_cstr(name);
 
-        if(dir != nil && mid != nil && p != nil){
+        if(dir != nil && mid != nil && p != nil && nm != nil){
             st = dirstat(dir);
             if(st == nil){
                 fd = create(dir, OREAD, DMDIR|0700);
@@ -780,7 +782,7 @@ function SmtpQueueWritePlainRaw(string queueDir, string id, string sender, strin
                 free(st);
             }
 
-            snprint(base, sizeof base, "%s.eml", mid);
+            snprint(base, sizeof base, "%s", nm);
             snprint(qpath, sizeof qpath, "%s/%s", dir, base);
             snprint(tmp, sizeof tmp, "%s/.%s.tmp", dir, mid);
             fd = create(tmp, OWRITE, 0600);
@@ -838,35 +840,83 @@ function SmtpQueueWritePlainRaw(string queueDir, string id, string sender, strin
         if(s != nil) free(s);
         if(r != nil) free(r);
         if(p != nil) free(p);
+        if(nm != nil) free(nm);
     }
     return out;
 }
 
+// Rename a file inside the queue directory.
+function SmtpQueueRenameRaw(string queueDir, string from, string to) int64 {
+    int64 ok;
+    c {
+        char *d = o9_string_cstr(queueDir);
+        char *f = o9_string_cstr(from);
+        char *t = o9_string_cstr(to);
+        char fp[1600];
+        Dir *dt;
+
+        ok = -1;
+        if(d != nil && f != nil && t != nil){
+            snprint(fp, sizeof fp, "%s/%s", d, f);
+            dt = dirstat(fp);
+            if(dt != nil){
+                dt->name = t;
+                if(dirwstat(fp, dt) >= 0)
+                    ok = 0;
+                free(dt);
+            }
+        }
+        if(d != nil) free(d);
+        if(f != nil) free(f);
+        if(t != nil) free(t);
+    }
+    return ok;
+}
+
 function SmtpQueueWriteFileRaw(string queueDir, string id, string sender, string rcpt, string path, int64 bodyOffset) int64 {
-    Task<int64> w = spawn SmtpQueueWritePlainRaw(queueDir, id, sender, rcpt, path, bodyOffset);
+    string plainName = cat(".", cat(id, ".plain"));
+    Task<int64> w = spawn SmtpQueueWritePlainRaw(queueDir, id, sender, rcpt, path, bodyOffset, plainName);
     int64 out = w.take();
     if(out < 0) {
         return out;
     }
+    string plainPath = cat(queueDir, cat("/", plainName));
+    string finalName = cat(id, ".eml");
     Task<string> kt = spawn QueueKeyRaw(queueDir);
     string key = kt.take();
-    if(key == nil || len(key) != 64) {
+    if(len(key) > 0) {
+        /* A configured key that cannot be used refuses the message instead of
+         * leaving it in the clear. */
+        if(len(key) != 64) {
+            Task<int64> r0 = spawn SmtpQueueRemoveRaw(plainPath);
+            r0.take();
+            return -1;
+        }
+        string sealName = cat(".", cat(id, ".seal"));
+        string sealPath = cat(queueDir, cat("/", sealName));
+        Task<int64> st = spawn QueueSealFileRaw(plainPath, sealPath, key);
+        if(st.take() != 0) {
+            Task<int64> r1 = spawn SmtpQueueRemoveRaw(sealPath);
+            r1.take();
+            Task<int64> r2 = spawn SmtpQueueRemoveRaw(plainPath);
+            r2.take();
+            return -1;
+        }
+        Task<int64> r3 = spawn SmtpQueueRemoveRaw(plainPath);
+        r3.take();
+        /* Only the sealed bytes ever reach the name mailq scans. */
+        Task<int64> rn = spawn SmtpQueueRenameRaw(queueDir, sealName, finalName);
+        if(rn.take() != 0) {
+            Task<int64> r4 = spawn SmtpQueueRemoveRaw(sealPath);
+            r4.take();
+            return -1;
+        }
         return out;
     }
-    string qpath = cat(queueDir, cat("/", cat(id, ".eml")));
-    string seal = cat(queueDir, cat("/.", cat(id, ".seal")));
-    Task<int64> st = spawn QueueSealFileRaw(qpath, seal, key);
-    if(st.take() != 0) {
-        Task<int64> r1 = spawn SmtpQueueRemoveRaw(seal);
-        r1.take();
-        Task<int64> r2 = spawn SmtpQueueRemoveRaw(qpath);
-        r2.take();
-        return -1;
-    }
-    Task<int64> rt = spawn QueueReplaceRaw(qpath, seal);
-    if(rt.take() != 0) {
-        Task<int64> r3 = spawn SmtpQueueRemoveRaw(seal);
-        r3.take();
+    Task<int64> rn2 = spawn SmtpQueueRenameRaw(queueDir, plainName, finalName);
+    if(rn2.take() != 0) {
+        Task<int64> r5 = spawn SmtpQueueRemoveRaw(plainPath);
+        r5.take();
         return -1;
     }
     return out;

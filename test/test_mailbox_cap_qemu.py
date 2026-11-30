@@ -602,6 +602,24 @@ def main():
                     "O9MAIL_QUEUE_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef /tmp/mailq mailq -o /tmp/o9queue3 -s 10.0.2.15 -p 2559 -d cirno -n 2 -1 >>/tmp/cap-mailq3.log >[2=1]",
                     "echo cap-decrypt-gaveup `{grep -l O9QUEUE2 /tmp/o9queue3/*.failed >[2]/dev/null | wc -l}",
                     "echo cap-decrypt-left `{ls /tmp/o9queue3/*.eml >[2]/dev/null | wc -l}",
+                    # Finding 4: a key file with a trailing newline still seals,
+                    # an unusable key queues nothing, and mailq refuses an
+                    # unsealed entry while a key is configured.
+                    "echo 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef >/tmp/o9queue4/.key",
+                    "/tmp/mail-smtpout smtpout -q /tmp/o9queue4 -s 10.0.2.15 -p 9999 -d cirno sender@cirno alice@cirno /tmp/cap-queue.eml",
+                    "echo cap-key-sealed `{grep -l O9QUEUE2 /tmp/o9queue4/*.eml >[2]/dev/null | wc -l}",
+                    "echo zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz >/tmp/o9queue5/.key",
+                    "/tmp/mail-smtpout smtpout -q /tmp/o9queue5 -s 10.0.2.15 -p 9999 -d cirno sender@cirno alice@cirno /tmp/cap-queue.eml >>/tmp/cap-smtpout5.log >[2=1]",
+                    "echo cap-badkey-eml `{ls /tmp/o9queue5/*.eml >[2]/dev/null | wc -l}",
+                    "echo cap-badkey-temp `{ls /tmp/o9queue5/.?*.tmp /tmp/o9queue5/.?*.plain /tmp/o9queue5/.?*.seal >[2]/dev/null | wc -l}",
+                    "echo 'Return-Path: <sender@cirno>' >/tmp/o9queue4/deadbeefdeadbeefdeadbeefdeadbeef.eml",
+                    "echo 'X-Envelope-To: <alice@cirno>' >>/tmp/o9queue4/deadbeefdeadbeefdeadbeefdeadbeef.eml",
+                    "echo 'Subject: cap-unsealed' >>/tmp/o9queue4/deadbeefdeadbeefdeadbeefdeadbeef.eml",
+                    "echo '' >>/tmp/o9queue4/deadbeefdeadbeefdeadbeefdeadbeef.eml",
+                    "echo 'unsealed body' >>/tmp/o9queue4/deadbeefdeadbeefdeadbeefdeadbeef.eml",
+                    "/tmp/mailq mailq -o /tmp/o9queue4 -s 10.0.2.15 -p 2559 -d cirno -1 >>/tmp/cap-mailq4.log >[2=1]",
+                    "echo cap-unsealed-kept `{ls /tmp/o9queue4/deadbeefdeadbeefdeadbeefdeadbeef.eml | wc -l}",
+                    "echo cap-unsealed-warn `{grep -c 'refusing unsealed' /tmp/cap-mailq4.log}",
                     "cat /tmp/cap-smtpd-queue.log",
                     "echo secret | /tmp/o9passwd-bin o9passwd /tmp/capstore alice",
                     "auth/rsagen -t 'service=tls role=client owner=*' >/tmp/tls.key",
@@ -782,7 +800,17 @@ def main():
                         ("cap-decrypt-gaveup 1",
                          "repeated decryption failures never gave up"),
                         ("cap-decrypt-left 0",
-                         "the undecryptable entry was not retired")):
+                         "the undecryptable entry was not retired"),
+                        ("cap-key-sealed 1",
+                         "a key file ending in a newline left the entry plain"),
+                        ("cap-badkey-eml 0",
+                         "an unusable key still put a message in the queue"),
+                        ("cap-badkey-temp 0",
+                         "an unusable key left a temporary behind"),
+                        ("cap-unsealed-kept 1",
+                         "mailq accepted an unsealed entry beside a key"),
+                        ("cap-unsealed-warn 1",
+                         "mailq did not report the unsealed entry")):
                     if not has_line(line):
                         failures.append(why)
                 ghosts = re.search(r"(?m)^cap-authfail-ghosts (\d+)\r?$",
