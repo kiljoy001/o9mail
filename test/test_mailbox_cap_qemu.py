@@ -569,6 +569,20 @@ def main():
                     "echo cap-queue-plain `{ls /tmp/o9queue | grep -c 'plain$'}",
                     "cat /tmp/mailmnt/0/view/inbox/counts.tab >/tmp/cap-queue-counts.tab",
                     "echo cap-queue-inbox `{grep '^Inbox ' /tmp/cap-queue-counts.tab}",
+                    # Finding 2: a permanent failure keeps the entry sealed and
+                    # the bounce it writes is sealed too.
+                    "echo 'From: sender@cirno' >/tmp/cap-bounce.eml",
+                    "echo 'To: nobody@cirno' >>/tmp/cap-bounce.eml",
+                    "echo 'Subject: cap-bounce' >>/tmp/cap-bounce.eml",
+                    "echo '' >>/tmp/cap-bounce.eml",
+                    "echo 'cap-bounce-body' >>/tmp/cap-bounce.eml",
+                    "O9MAIL_QUEUE_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef /tmp/mail-smtpout smtpout -q /tmp/o9queue -s 10.0.2.15 -p 9999 -d cirno alice@cirno nobody@cirno /tmp/cap-bounce.eml",
+                    "O9MAIL_QUEUE_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef /tmp/mailq mailq -o /tmp/o9queue -s 10.0.2.15 -p 2559 -d cirno -1 >>/tmp/cap-mailq2.log >[2=1]",
+                    "echo cap-failed-sealed `{grep -l O9QUEUE2 /tmp/o9queue/*.failed >[2]/dev/null | wc -l}",
+                    "echo cap-bounce-sealed `{grep -l O9QUEUE2 /tmp/o9queue/*-bounce.eml >[2]/dev/null | wc -l}",
+                    "echo cap-failed-plain `{grep -l 'cap-bounce-body' /tmp/o9queue/* >[2]/dev/null | wc -l}",
+                    "echo cap-bounce-plain `{grep -l 'could not be delivered' /tmp/o9queue/* >[2]/dev/null | wc -l}",
+                    "O9MAIL_QUEUE_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef /tmp/mailq mailq -o /tmp/o9queue -s 10.0.2.15 -p 2559 -d cirno -1 >>/tmp/cap-mailq2.log >[2=1]",
                     "cat /tmp/cap-smtpd-queue.log",
                     "echo secret | /tmp/o9passwd-bin o9passwd /tmp/capstore alice",
                     "auth/rsagen -t 'service=tls role=client owner=*' >/tmp/tls.key",
@@ -730,6 +744,17 @@ def main():
                 if has_line("cap-trash-stale-marker"):
                     failures.append(
                         "purge kept a marker for a non-Trash message")
+                for line, why in (
+                        ("cap-failed-sealed 1",
+                         "a permanently failed entry was kept in plain text"),
+                        ("cap-bounce-sealed 1",
+                         "a bounce was queued in plain text"),
+                        ("cap-failed-plain 0",
+                         "the queue still holds a message body in plain text"),
+                        ("cap-bounce-plain 0",
+                         "a bounce body was written in plain text")):
+                    if not has_line(line):
+                        failures.append(why)
                 ghosts = re.search(r"(?m)^cap-authfail-ghosts (\d+)\r?$",
                                    transcript)
                 if ghosts is None or ghosts.group(1) != "0":

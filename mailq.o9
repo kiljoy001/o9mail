@@ -383,6 +383,34 @@ function MailqBounceText(string domain, string sender, string rcpt, string err, 
     return text;
 }
 
+// Seal a queue file in place when a key is configured.  A configured key that
+// is not 64 hex digits is refused rather than ignored, so nothing is written
+// in the clear.  0 means sealed, or no key at all; -1 means do not publish.
+function MailqSealQueueFileRaw(string path) int64 {
+    Task<string> kt = spawn QueueKeyForPathRaw(path);
+    string key = kt.take();
+    if(len(key) == 0) {
+        return 0;
+    }
+    if(len(key) != 64) {
+        return -1;
+    }
+    string seal = cat(path, ".seal");
+    Task<int64> st = spawn QueueSealFileRaw(path, seal, key);
+    if(st.take() != 0) {
+        Task<int64> r1 = spawn MailqRemoveRaw(seal);
+        r1.take();
+        return -1;
+    }
+    Task<int64> rt = spawn QueueReplaceRaw(path, seal);
+    if(rt.take() != 0) {
+        Task<int64> r2 = spawn MailqRemoveRaw(seal);
+        r2.take();
+        return -1;
+    }
+    return 0;
+}
+
 // Process one queued message.  Returns 0 when skipped, 1 when delivered,
 // 2 when rescheduled, and 3 when failed/bounced.
 
@@ -524,7 +552,14 @@ function MailqOneInner(string spool, string id, string smarthost, int64 port, st
                                 bounceIndex = bounceIndex + 1;
                                 Task<int64> bw = spawn MailqWriteRaw(bpath, btext);
                                 if(bw.take() == 0) {
-                                    print("mailq: split bounce queued for <", sender, "> (", oneRcpt, ")\n");
+                                    Task<int64> bs = spawn MailqSealQueueFileRaw(bpath);
+                                    if(bs.take() == 0) {
+                                        print("mailq: split bounce queued for <", sender, "> (", oneRcpt, ")\n");
+                                    } else {
+                                        Task<int64> rb = spawn MailqRemoveRaw(bpath);
+                                        rb.take();
+                                        print("mailq: split could not seal bounce for <", sender, ">\n");
+                                    }
                                 } else {
                                     print("mailq: split could not queue bounce for <", sender, ">\n");
                                 }
@@ -604,7 +639,14 @@ function MailqOneInner(string spool, string id, string smarthost, int64 port, st
             string bouncePath = cat(cat(cat(spool, "/"), id), "-bounce.eml");
             Task<int64> wrote = spawn MailqWriteRaw(bouncePath, bounce);
             if(wrote.take() == 0) {
-                print("mailq: bounce queued for <", sender, "> (", id, ")\n");
+                Task<int64> bs = spawn MailqSealQueueFileRaw(bouncePath);
+                if(bs.take() == 0) {
+                    print("mailq: bounce queued for <", sender, "> (", id, ")\n");
+                } else {
+                    Task<int64> rb = spawn MailqRemoveRaw(bouncePath);
+                    rb.take();
+                    print("mailq: could not seal bounce for <", sender, ">\n");
+                }
             } else {
                 print("mailq: could not queue bounce for <", sender, ">\n");
             }
@@ -612,9 +654,8 @@ function MailqOneInner(string spool, string id, string smarthost, int64 port, st
             print("mailq: dropping undeliverable bounce ", id, "\n");
         }
 
-        string failedName = cat(id, ".failed");
-        Task<int64> mv = spawn MailqRenameRaw(path, failedName);
-        mv.take();
+        // The message itself stays where it is: the caller keeps the sealed
+        // entry and removes only the plaintext working copy.
         string stateFailedName = cat(id, ".failed.state");
         Task<int64> mvs = spawn MailqRenameRaw(statePath, stateFailedName);
         mvs.take();
@@ -636,20 +677,26 @@ function MailqOneInner(string spool, string id, string smarthost, int64 port, st
 }
 
 // Decrypt a sealed entry to a private temporary for the duration of one
-// attempt, then remove it.  A delivered or failed entry also removes the
-// sealed original; a reschedule keeps it.
+// attempt, then remove it.  A delivered, failed or replaced entry also drops
+// the sealed original; a reschedule keeps it.
 function MailqOneRaw(string spool, string id, string smarthost, int64 port, string domain, int64 maxAttempts, string pinFile) int64 {
     string eml = cat(cat(cat(spool, "/"), id), ".eml");
+    string statePath = cat(cat(cat(spool, "/"), id), ".state");
     Task<int64> sealed = spawn QueueSealedRaw(eml);
     if(sealed.take() != 1) {
         Task<int64> r = spawn MailqOneInner(spool, id, smarthost, port, domain,
             maxAttempts, pinFile, eml);
         int64 rc = r.take();
+        if(rc == 3) {
+            Task<int64> mv = spawn MailqRenameRaw(eml, cat(id, ".failed"));
+            mv.take();
+        }
         if(rc == 4 || rc == 5) {
             return 2;
         }
         return rc;
     }
+
     Task<string> kt = spawn QueueKeyForPathRaw(eml);
     string key = kt.take();
     string plain = cat(cat(cat(spool, "/"), "."), cat(id, ".plain"));
@@ -663,7 +710,11 @@ function MailqOneRaw(string spool, string id, string smarthost, int64 port, stri
     int64 rc = r.take();
     Task<int64> rm = spawn MailqRemoveRaw(plain);
     rm.take();
-    if(rc == 1 || rc == 3 || rc == 4) {
+    if(rc == 3) {
+        // The sealed entry is the record of the failure; never the plaintext.
+        Task<int64> mv = spawn MailqRenameRaw(eml, cat(id, ".failed"));
+        mv.take();
+    } else if(rc == 1 || rc == 4) {
         Task<int64> re = spawn MailqRemoveRaw(eml);
         re.take();
     }
