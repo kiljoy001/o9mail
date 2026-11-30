@@ -169,6 +169,33 @@ function QueueTestAppendRaw(string path) int64 {
     return ok;
 }
 
+
+// Swap two equal sized regions, so a chunk can be moved out of order.
+function QueueTestSwapRaw(string path, int64 offA, int64 offB, int64 n) int64 {
+    int64 ok;
+    c {
+        char *p = o9_string_cstr(path);
+        char *a = malloc(n), *b = malloc(n);
+        int fd;
+        ok = -1;
+        if(p != nil && a != nil && b != nil){
+            fd = open(p, ORDWR);
+            if(fd >= 0){
+                if(seek(fd, offA, 0) >= 0 && read(fd, a, n) == n &&
+                   seek(fd, offB, 0) >= 0 && read(fd, b, n) == n &&
+                   seek(fd, offA, 0) >= 0 && write(fd, b, n) == n &&
+                   seek(fd, offB, 0) >= 0 && write(fd, a, n) == n)
+                    ok = 0;
+                close(fd);
+            }
+            free(p);
+        }
+        if(a != nil) free(a);
+        if(b != nil) free(b);
+    }
+    return ok;
+}
+
 main {
     string dir = "/tmp/o9q";
     string in = "/tmp/o9q/in";
@@ -213,5 +240,47 @@ main {
     Task<int64> ow = spawn QueueOpenFileRaw(enc, dec, badkey);
     if(ow.await() == 0) { print("QUEUE FAIL wrong key accepted\n"); pass = 0; }
 
-    if(pass == 1) { print("QUEUE PASS\n"); } else { print("QUEUE FAIL\n"); }
+    // A 2.5 MB message is three chunks: header 41 bytes, then two full
+    // 1 MiB blocks of 1048597 bytes each and a final short block.
+    cp = spawn QueueTestCopyRaw(enc, bad); cp.await();
+    Task<int64> hc = spawn QueueTestCorruptRaw(bad, 30);
+    hc.await();
+    Task<int64> oh = spawn QueueOpenFileRaw(bad, dec, key);
+    if(oh.await() == 0) { print("QUEUE FAIL header corruption accepted\n"); pass = 0; }
+
+    cp = spawn QueueTestCopyRaw(enc, bad); cp.await();
+    Task<int64> tc = spawn QueueTestCorruptRaw(bad, 1048643);
+    tc.await();
+    Task<int64> otc = spawn QueueOpenFileRaw(bad, dec, key);
+    if(otc.await() == 0) { print("QUEUE FAIL tag corruption accepted\n"); pass = 0; }
+
+    cp = spawn QueueTestCopyRaw(enc, bad); cp.await();
+    Task<int64> lc = spawn QueueTestCorruptRaw(bad, 1048639);
+    lc.await();
+    Task<int64> olc = spawn QueueOpenFileRaw(bad, dec, key);
+    if(olc.await() == 0) { print("QUEUE FAIL length corruption accepted\n"); pass = 0; }
+
+    cp = spawn QueueTestCopyRaw(enc, bad); cp.await();
+    Task<int64> bt = spawn QueueTestTruncateRaw(bad, 1048638);
+    bt.await();
+    Task<int64> obt = spawn QueueOpenFileRaw(bad, dec, key);
+    if(obt.await() == 0) { print("QUEUE FAIL boundary truncation accepted\n"); pass = 0; }
+
+    cp = spawn QueueTestCopyRaw(enc, bad); cp.await();
+    Task<int64> sw = spawn QueueTestSwapRaw(bad, 41, 1048638, 1048597);
+    sw.await();
+    Task<int64> osw = spawn QueueOpenFileRaw(bad, dec, key);
+    if(osw.await() == 0) { print("QUEUE FAIL chunk reorder accepted\n"); pass = 0; }
+
+    // An empty message must seal and open as an empty file.
+    Task<int64> ef = spawn QueueTestFillRaw(in, 0);
+    ef.await();
+    Task<int64> es = spawn QueueSealFileRaw(in, enc, key);
+    if(es.await() != 0) { print("QUEUE FAIL empty seal\n"); pass = 0; }
+    Task<int64> eo = spawn QueueOpenFileRaw(enc, dec, key);
+    if(eo.await() != 0) { print("QUEUE FAIL empty open\n"); pass = 0; }
+    Task<int64> ec = spawn QueueTestCmpRaw(in, dec);
+    if(ec.await() != 1) { print("QUEUE FAIL empty roundtrip\n"); pass = 0; }
+
+    if(pass == 1) { print("QUEUE PASS size=2500000 chunks=3 empty=1\n"); } else { print("QUEUE FAIL\n"); }
 }

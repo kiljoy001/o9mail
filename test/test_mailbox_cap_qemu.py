@@ -724,7 +724,8 @@ def main():
                     raise AssertionError("backup copied a tree into itself")
                 if not has_line("cap-backup-refused 1"):
                     raise AssertionError("backup did not refuse a destination inside its source")
-                if not has_line("QUEUE PASS"):
+                if not re.search(r"(?m)^QUEUE PASS size=2500000 chunks=3 empty=1\r?$",
+                                 transcript):
                     raise AssertionError("queue chunk format check failed")
                 if not has_line("AUTH PASS"):
                     raise AssertionError("submission verifier check failed")
