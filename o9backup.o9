@@ -213,6 +213,119 @@ function BackupTreeRaw(string srcRoot, string dstRoot) string {
     return out;
 }
 
+// Re-hash every file the MANIFEST lists and name each one that is missing or
+// changed.  Returns "<checked> <bad>" so the caller can report and decide.
+function BackupVerifyRaw(string dstRoot) string {
+    use { sec }
+    int64 checked;
+    int64 bad;
+    string out;
+    c {
+        char *dst;
+        char manifest[1600], path[2100];
+        char *lbuf, *fbuf, *p, *q;
+        char want[65], got[65];
+        uchar dig[32];
+        DigestState *st;
+        int mfd, fd, n, i, k, have;
+        char *rbuf;
+        vlong r;
+
+        checked = 0;
+        bad = 0;
+        out = o9_string_from_c("0 0");
+        dst = o9_string_cstr(dstRoot);
+        lbuf = malloc(4200);
+        rbuf = malloc(65536);
+        fbuf = malloc(65536);
+        if(dst != nil && lbuf != nil && rbuf != nil && fbuf != nil){
+            snprint(manifest, sizeof manifest, "%s/MANIFEST", dst);
+            mfd = open(manifest, OREAD);
+            if(mfd < 0){
+                print("o9backup: cannot read %s\n", manifest);
+            } else {
+                have = 0;
+                for(;;){
+                    n = read(mfd, rbuf, 65536);
+                    if(n < 0)
+                        break;
+                    for(i = 0; i < n; i++){
+                        if(rbuf[i] != '\n'){
+                            if(have < 4100)
+                                lbuf[have++] = rbuf[i];
+                            continue;
+                        }
+                        lbuf[have] = 0;
+                        have = 0;
+                        /* <sha256> <mode> <relpath> */
+                        p = lbuf;
+                        q = strchr(p, ' ');
+                        if(q == nil)
+                            continue;
+                        *q = 0;
+                        snprint(want, sizeof want, "%s", p);
+                        if(strlen(want) != 64)
+                            continue;
+                        p = q + 1;
+                        q = strchr(p, ' ');
+                        if(q == nil)
+                            continue;
+                        p = q + 1;
+                        if(*p == 0)
+                            continue;
+                        checked++;
+                        snprint(path, sizeof path, "%s/%s", dst, p);
+                        fd = open(path, OREAD);
+                        if(fd < 0){
+                            print("o9backup: verify failed %s (missing)\n", p);
+                            bad++;
+                            continue;
+                        }
+                        st = sha2_256((uchar*)"", 0, nil, nil);
+                        while(st != nil){
+                            r = read(fd, fbuf, 65536);
+                            if(r < 0){
+                                st = nil;
+                                break;
+                            }
+                            if(r == 0)
+                                break;
+                            sha2_256((uchar*)fbuf, r, nil, st);
+                        }
+                        close(fd);
+                        if(st == nil){
+                            print("o9backup: verify failed %s (unreadable)\n", p);
+                            bad++;
+                            continue;
+                        }
+                        sha2_256(nil, 0, dig, st);
+                        for(k = 0; k < 32; k++)
+                            snprint(got + 2*k, 3, "%.2x", dig[k]);
+                        got[64] = 0;
+                        if(strcmp(got, want) != 0){
+                            print("o9backup: verify failed %s (changed)\n", p);
+                            bad++;
+                        }
+                    }
+                    if(n == 0)
+                        break;
+                }
+                close(mfd);
+            }
+            snprint(manifest, sizeof manifest, "%lld %lld", checked, bad);
+            o9_string_release(out);
+            out = o9_string_from_c(manifest);
+        }
+        free(dst);
+        free(lbuf);
+        free(rbuf);
+        free(fbuf);
+    }
+    return out;
+}
+
+// ---- main ----------------------------------------------------------------
+
 main {
     Task<string> a1 = spawn ProcessArgRaw(1);
     string first = a1.await();
@@ -225,9 +338,25 @@ main {
     if(cmp(first, "o9backup") == 0) {
         src = second;
         dst = third;
+        first = second;
+        second = third;
     }
-    if(src == nil || len(src) == 0 || dst == nil || len(dst) == 0) {
+    if(cmp(first, "-verify") == 0) {
+        if(dst == nil || len(dst) == 0) {
+            print("usage: o9backup -verify <destRoot>\n");
+        } else {
+            Task<string> vt = spawn BackupVerifyRaw(dst);
+            String vr = new String(vt.take());
+            string checked = vr.field(" ", 0);
+            string badn = vr.field(" ", 1);
+            print("o9backup: verify checked=", checked, " bad=", badn, "\n");
+            if(cmp(badn, "0") != 0) {
+                print("o9backup: backup does not verify\n");
+            }
+        }
+    } else if(src == nil || len(src) == 0 || dst == nil || len(dst) == 0) {
         print("usage: o9backup [o9backup] <mailRoot> <destRoot>\n");
+        print("       o9backup -verify <destRoot>\n");
     } else {
         Task<string> t = spawn BackupTreeRaw(src, dst);
         string r = t.take();

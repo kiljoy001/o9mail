@@ -777,6 +777,33 @@ client killed with a request outstanding gives the turn back to the next one.
 `test/test_p9tls_qemu.py` exercises this path end to end, including a
 certificate mismatch and a plaintext client.
 
+#### Back up and restore
+
+`o9backup` copies the ciphertext tree without opening a message and writes a
+SHA-256 manifest:
+
+```rc
+o9backup o9backup /usr/scott/mail/o9mail /backup/o9mail-2026-12-01
+o9backup o9backup -verify /backup/o9mail-2026-12-01
+```
+
+`-verify` re-hashes every file the manifest lists and names each one that is
+missing or changed, then reports `verify checked=<n> bad=<m>`. The copied tree
+is a store, so a restore is a copy back:
+
+```rc
+mkdir /var/mail/o9mail-restored; chmod 700 /var/mail/o9mail-restored
+dircp /backup/o9mail-2026-12-01 /var/mail/o9mail-restored
+mailfs mailfs /var/mail/o9mail-restored /mail/o9mail/trusted_keys.tab &
+```
+
+The restored root must be mode 0700 and owned by the mailbox user, or
+`mailfs` refuses it as a private root. A copy of the same generation needs no
+reconcile; restoring an older backup over a newer store does, and that is not
+solved here. `test/test_backup_qemu.py` takes a backup, verifies it, changes
+one byte and requires verify to name that file, then restores a clean copy and
+compares the index, the folder counts and a message body with the source.
+
 ### 7. Launch the Native Graphical Email Client
 Run the dedicated desktop mail client with three-pane browsing and direct DKIM composing:
 ```rc

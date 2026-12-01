@@ -204,8 +204,8 @@ and the assertion that proves the slice.
 **P0.5 Backups: tested restore and a verify command**
 - Why: restore is untested (section 2.7).
 - Work: `o9backup` gains `-verify <dest>` (re-hash every file against the manifest) and the documentation gains a restore recipe; add `o9restore` only if the recipe needs it. Restore must produce a store `mailfs` accepts: counts reconciled, dedup rebuilt (`dedup/ready` removed), flags and sidecars present.
-- Test: in `test/test_mailbox_cap_qemu.py`, after the existing backup stage: corrupt one byte in the copy, run `-verify` and expect a named failure; restore a clean copy into a second root, point `mailfs` at it, unlock, and assert index count, folder counts and one message body match the source.
-- Done when: verify fails on the corrupted copy and the restored store lists and reads the same messages.
+- Test: `test/test_backup_qemu.py` (one boot, targeted) seeds three messages and moves one to Archive, backs the store up, requires `-verify` to report `checked=15 bad=0`, changes one byte of one ciphertext file and requires `-verify` to name that file and report `bad=1`, then restores a clean backup with `dircp` into a 0700 root, starts `mailfs` there, unlocks, and compares the index count and the folder counts with the source and reads a message body.
+- Done when: verify fails on the corrupted copy and the restored store lists and reads the same messages. Met 2026-12-01 by `test/test_backup_qemu.py`. Still open: restoring an older backup over a newer store (the counts/dedup reconcile that needs `dedup/ready` removed) is not solved — a same-generation copy needs no reconcile, and that is the case tested.
 
 **P0.6 Queue administration and DSN bounces**
 - Why: no queue tooling and text-only bounces (section 2.4).
