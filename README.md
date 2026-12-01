@@ -729,6 +729,42 @@ echo send > /mail/$sid/view/outbox/send
 cat /mail/$sid/view/outbox/status
 ```
 
+#### Remote mount over TLS
+
+`mailfs` exports a single 9P connection, and nothing on the wire encrypts it,
+so a remote mount goes through `9pmux`. On the server, generate the proxy's
+TLS key and certificate and start the proxy; the certificate is what clients
+pin:
+
+```rc
+auth/rsagen -t 'service=tls role=client owner=*' >/tmp/9pmux.key
+auth/rsa2x509 'C=US CN=mail.mydomain.org' /tmp/9pmux.key |
+	auth/pemencode CERTIFICATE >/lib/tls/9pmux.pem
+cat /tmp/9pmux.key >/mnt/factotum/ctl
+9pmux proxy mailfs tcp!*!564 /lib/tls/9pmux.pem &
+```
+
+9front's `tlsServer` asks factotum for a `proto=rsa service=tls role=client`
+key, so the key is generated with that role even though the proxy is the
+server side.
+
+On the client, copy `/lib/tls/9pmux.pem` over an authenticated channel and
+open the tunnel. `forward` checks the peer certificate against that file and
+refuses anything else, so a wrong file fails the mount instead of quietly
+downgrading:
+
+```rc
+9pmux forward tcp!mail.mydomain.org!564 /lib/tls/9pmux.pem tcp!127.0.0.1!5649 &
+srv tcp!127.0.0.1!5649 mailtls
+mount /srv/mailtls /mail
+```
+
+From there the session protocol above is unchanged. Both halves serve each
+client in its own process, and clients take turns on the one 9P session: a
+client killed with a request outstanding gives the turn back to the next one.
+`test/test_p9tls_qemu.py` exercises this path end to end, including a
+certificate mismatch and a plaintext client.
+
 ### 7. Launch the Native Graphical Email Client
 Run the dedicated desktop mail client with three-pane browsing and direct DKIM composing:
 ```rc
