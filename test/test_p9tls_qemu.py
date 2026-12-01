@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -91,8 +92,16 @@ def main():
                 nonlocal serial
                 marker = f"P9TLS{serial:04d}"
                 serial += 1
-                proc.stdin.write((command + "; echo " + marker + "\n").encode())
-                proc.stdin.flush()
+                # The emulated 16550 drops characters when a long line is
+                # written at once.
+                data = (command + "; echo " + marker + "\n").encode()
+                for line in data.splitlines(keepends=True):
+                    for off in range(0, len(line), 8):
+                        proc.stdin.write(line[off:off + 8])
+                        proc.stdin.flush()
+                        time.sleep(0.005)
+                    if line.endswith(b"\n"):
+                        time.sleep(0.05)
                 if console.expect([marker + "\r\nterm% ", marker + "\nterm% "],
                                   timeout) is None:
                     raise RuntimeError(f"guest command timed out: {command}")
@@ -242,9 +251,72 @@ def main():
                 guest("x=`{cat /tmp/mplain/clone >[2]/dev/null}; "
                       "echo P9-PLAINCLONE $x")
 
+                # More concurrent mounts than the old 60-slot table had: every
+                # connection needs its own fid space, or two mounts collide.
+                guest("for(i in `{awk 'BEGIN{for(i=1;i<=62;i++)print i}'}) { "
+                      "mkdir /tmp/mm$i; srv tcp!10.0.2.15!2569 pm$i; "
+                      "mount /srv/pm$i /tmp/mm$i; "
+                      "echo $i `{cat /tmp/mm$i/clone} >>/tmp/many }; "
+                      "echo P9-MANY `{wc -l < /tmp/many}")
+                guest("echo P9-MANYIDS `{awk '{print $2}' /tmp/many | "
+                      "sort -u | wc -l}")
+                guest("for(i in `{awk 'BEGIN{for(i=1;i<=62;i++)print i}'}) { "
+                      "echo $i `{cat /tmp/mm$i/clone >[2=1]} >>/tmp/many2 }; "
+                      "echo P9-MANY2 `{wc -l < /tmp/many2}")
+                guest("echo P9-MANY2IDS `{awk '{print $2}' /tmp/many2 | "
+                      "sort -u | wc -l}")
+
+                # A client killed with a request in flight must give the turn
+                # back.  Unlock runs Argon2id (64 MiB, 3 passes), so the proxy
+                # connection sits waiting on the server for hundreds of
+                # milliseconds: kill it there, then the next mount must work
+                # and must skip the reply that finally arrives for the dead
+                # request.
+                guest("mkdir /tmp/mkill")
+                guest("srv tcp!10.0.2.15!2569 pkill")
+                guest("mount /srv/pkill /tmp/mkill >/tmp/mkill.log >[2=1] & "
+                      "echo $apid >/tmp/mkill.pid")
+                guest("sleep 2")
+                guest("kc=0; kc=`{cat /tmp/mkill/clone}; echo P9-KILLCID $kc")
+                guest("echo auth alice >/tmp/mkill/$kc/ctl")
+                guest("/tmp/mail-respond respond alice $n $e "
+                      "/tmp/mkill/$kc/challenge.tab /tmp/resp-kill.tab")
+                guest("cat /tmp/resp-kill.tab >/tmp/mkill/$kc/response.tab")
+                guest("cat /tmp/proxy.log")
+                guest("kpid=`{awk '/client/ {p=$NF} END{print p}' "
+                      "/tmp/proxy.log}; echo P9-KILLPID $kpid")
+                guest("echo correct-passphrase-123 >/tmp/mkill/$kc/view/unlock "
+                      ">[2=1] & echo P9-UNLOCKING")
+                guest("sleep 0.1")
+                guest("echo kill >/proc/$kpid/ctl; echo P9-KILLED")
+                guest("sleep 2")
+                guest("mkdir /tmp/mafter")
+                guest("srv tcp!10.0.2.15!2569 pafter")
+                guest("mount /srv/pafter /tmp/mafter >/tmp/mafter.log >[2=1] & "
+                      "echo $apid >/tmp/mafter.pid")
+                guest("sleep 3")
+                guest("cat /tmp/mafter/clone >/tmp/after.clone >[2=1] & "
+                      "echo P9-CLONING")
+                guest("sleep 3")
+                guest("echo P9-AFTERCLONE `{cat /tmp/after.clone >[2=1]}")
+                guest("ac=0; ac=`{cat /tmp/after.clone >[2=1]}; "
+                      "echo P9-AC $ac")
+                guest("echo auth alice >/tmp/mafter/$ac/ctl; "
+                      "echo P9-AUTHDONE", timeout=30)
+                guest("/tmp/mail-respond respond alice $n $e "
+                      "/tmp/mafter/$ac/challenge.tab /tmp/resp-after.tab; "
+                      "echo P9-RESPDONE", timeout=30)
+                guest("cat /tmp/resp-after.tab "
+                      ">/tmp/mafter/$ac/response.tab", timeout=30)
+                guest("echo P9-AFTERSTATUS `{cat /tmp/mafter/$ac/view/status}",
+                      timeout=30)
+
                 for command in (
+                    "for(i in `{awk 'BEGIN{for(i=1;i<=62;i++)print i}'}) { "
+                    "unmount /tmp/mm$i >[2=1]; rm -f /srv/pm$i }",
                     "unmount /tmp/m1 >[2=1]", "unmount /tmp/m2 >[2=1]",
                     "unmount /tmp/mbad >[2=1]", "unmount /tmp/mplain >[2=1]",
+                    "unmount /tmp/mkill >[2=1]", "unmount /tmp/mafter >[2=1]",
                     "kill `{cat /tmp/bad.pid} >[2=1]",
                     "kill `{cat /tmp/fwd.pid} >[2=1]",
                     "kill `{cat /tmp/proxy.pid} >[2=1]",
@@ -276,6 +348,33 @@ def main():
                 if re.search(r"(?m)^P9-PLAINCLONE \d+\r?$", transcript):
                     failures.append(
                         "a plaintext client still got a 9P session")
+                if not has_line("P9-MANY 62"):
+                    failures.append(
+                        "not every one of 62 concurrent mounts got a session")
+                if not has_line("P9-MANYIDS 62"):
+                    failures.append(
+                        "concurrent mounts shared a 9P session")
+                if not has_line("P9-MANY2 62"):
+                    failures.append(
+                        "a second pass over 62 live mounts lost sessions")
+                if not has_line("P9-MANY2IDS 62"):
+                    failures.append(
+                        "62 live mounts shared a 9P session")
+                if re.search(r"(?m)^P9-KILLCID (\d+)\r?$",
+                             transcript) is None:
+                    failures.append("the kill case got no 9P session")
+                if not has_line("P9-KILLED"):
+                    failures.append("the kill case never killed its client")
+                if re.search(r"(?m)^P9-AFTERCLONE (\d+)\r?$",
+                             transcript) is None:
+                    failures.append(
+                        "a killed client kept the turn: the next mount "
+                        "got no session")
+                if re.search(r"(?m)^P9-AFTERSTATUS \S+\r?$",
+                             transcript) is None:
+                    failures.append(
+                        "the mount after a killed client could not use the "
+                        "session")
                 if failures:
                     raise AssertionError("; ".join(failures))
                 for line in transcript.splitlines():

@@ -7,9 +7,13 @@
 // service behind /srv has one connection to give (every open of a srv file
 // shares it), so clients take turns rather than multiplexing: a one-byte pipe
 // is the turnstile, and a client holds it from its request until its reply.
-// With one request in flight at a time, client tags cannot collide.  Fids do
-// collide, so each connection gets a slot and its fids are offset into
-// (slot << 20), which needs no shared table.
+// Each connection has a keeper process that owns the turn for it.  The keeper
+// hands out a fresh tag per request from a shared counter, so a reply left
+// behind by a dead client carries a tag nobody else asks for and is dropped by
+// the next client; and because the keeper sees end of file when its client
+// dies, a client killed with a request in flight gives the turn back instead
+// of stalling everyone.  Fids collide, so each connection gets an epoch and
+// its fids are offset into (epoch << 16).
 //
 // forward is the other half: it dials a proxy over TLS, checks the peer
 // certificate against the pinned one, and republishes the connection as a
@@ -99,16 +103,17 @@ function MuxProxyRaw(int64 sfd, string listenAddr, string certPath, int64 msize)
 #define MUXP_READ(fd, p, n) do { rgot = 0; rok = 1; while(rgot < (n) && rok){ rn = read((fd), (p) + rgot, (n) - rgot); if(rn <= 0) rok = 0; else rgot += rn; } } while(0)
 #define MUXP_WRITE(fd, p, n) do { wgot = 0; wok = 1; while(wgot < (n) && wok){ wn = write((fd), (p) + wgot, (n) - wgot); if(wn <= 0) wok = 0; else wgot += wn; } wok = (wgot == (n)); } while(0)
         char *addr, *cert;
-        char dir[128], ldir[128];
-        uchar *ib, *ob, one;
+        char dir[128], ldir[128], tagdir[128], tagpath[160], num[32];
+        uchar *ib, *ob, one, two[2];
         uchar dig[32];
         char hex[65];
         Fcall f, r;
         TLSconn tc;
-        int ctl, lfd, cfd, tfd, pid, slot, n, len, ok, i;
+        int ctl, lfd, cfd, tfd, pid, pk, epoch, n, len, ok, i, tf;
+        int up[2], down[2];
         long rgot, rn, wgot, wn;
         int rok, wok;
-        ulong cfid, sfid;
+        ulong ctag, sfid, stag;
         int tok[2];
 
         out = 0;
@@ -116,6 +121,8 @@ function MuxProxyRaw(int64 sfd, string listenAddr, string certPath, int64 msize)
         cert = o9_string_cstr(certPath);
         ib = malloc(131072);
         ob = malloc(131072);
+        snprint(tagdir, sizeof tagdir, "/tmp/9pmux-%d", getpid());
+        snprint(tagpath, sizeof tagpath, "%s/tag", tagdir);
         if(addr == nil || cert == nil || ib == nil || ob == nil){
             out = -1;
         } else if(pipe(tok) < 0){
@@ -126,8 +133,19 @@ function MuxProxyRaw(int64 sfd, string listenAddr, string certPath, int64 msize)
             fprint(2, "9pmux: announce %s: %r\n", addr);
             out = -1;
         } else {
+            /* Every request on the shared session gets a fresh tag from this
+             * file, so a reply left behind by a dead client has a tag nobody
+             * asks for again soon. */
+            i = create(tagdir, OREAD, DMDIR|0700);
+            if(i >= 0)
+                close(i);
+            tf = create(tagpath, OWRITE, 0600);
+            if(tf >= 0){
+                write(tf, "1", 1);
+                close(tf);
+            }
             fprint(1, "9pmux: proxy on %s\n", addr);
-            slot = 0;
+            epoch = 0;
             for(;;){
                 lfd = listen(dir, ldir);
                 if(lfd < 0)
@@ -136,9 +154,11 @@ function MuxProxyRaw(int64 sfd, string listenAddr, string certPath, int64 msize)
                 close(lfd);
                 if(cfd < 0)
                     continue;
-                slot++;
-                if(slot > 60)
-                    slot = 1;
+                /* Each connection gets its own fid range.  The epoch only
+                 * has to outlast the fids a dead client leaves behind. */
+                epoch++;
+                if(epoch == 0)
+                    epoch = 1;
                 pid = rfork(RFPROC|RFFDG|RFNOTEG|RFNOWAIT);
                 if(pid < 0){
                     fprint(2, "9pmux: rfork: %r\n");
@@ -160,7 +180,58 @@ function MuxProxyRaw(int64 sfd, string listenAddr, string certPath, int64 msize)
                         close(cfd);
                         exits(nil);
                     }
-                    fprint(2, "9pmux: client %d up\n", slot);
+                    fprint(2, "9pmux: client %d up pid %d\n", epoch, getpid());
+                    /* The keeper owns the turn for this connection.  If the
+                     * client dies while its request is out, the keeper sees
+                     * end of file on `up` and gives the turn back. */
+                    if(pipe(up) < 0 || pipe(down) < 0){
+                        close(tfd);
+                        close(cfd);
+                        exits(nil);
+                    }
+                    pk = rfork(RFPROC|RFFDG|RFNOTEG|RFNOWAIT);
+                    if(pk == 0){
+                        close(up[1]);
+                        close(down[0]);
+                        for(;;){
+                            if(read(up[0], &one, 1) != 1)
+                                break;
+                            if(read(tok[0], &one, 1) != 1)
+                                break;
+                            n = 0;
+                            tf = open(tagpath, OREAD);
+                            if(tf >= 0){
+                                i = read(tf, num, sizeof num - 1);
+                                close(tf);
+                                if(i > 0){
+                                    num[i] = 0;
+                                    n = atoi(num);
+                                }
+                            }
+                            n++;
+                            if(n <= 0 || n >= 0xfffe)
+                                n = 1;
+                            tf = create(tagpath, OWRITE, 0600);
+                            if(tf >= 0){
+                                i = snprint(num, sizeof num, "%d", n);
+                                write(tf, num, i);
+                                close(tf);
+                            }
+                            two[0] = n & 0xff;
+                            two[1] = (n >> 8) & 0xff;
+                            if(write(down[1], two, 2) != 2){
+                                write(tok[1], "x", 1);
+                                break;
+                            }
+                            i = read(up[0], &one, 1);
+                            write(tok[1], "x", 1);
+                            if(i != 1)
+                                break;
+                        }
+                        exits(nil);
+                    }
+                    close(up[0]);
+                    close(down[1]);
                     for(;;){
                         MUXP_READ(tfd, ib, 4);
                         if(!rok)
@@ -203,17 +274,18 @@ function MuxProxyRaw(int64 sfd, string listenAddr, string certPath, int64 msize)
                                 break;
                             continue;
                         }
+                        ctag = f.tag;
                         /* Give this client's fids their own range. */
                         switch(f.type){
                         case Tauth:
                         case Tattach:
-                            f.fid = ((ulong)slot << 20) | (f.fid & 0xfffffL);
+                            f.fid = ((ulong)(epoch & 0xffff) << 16) | (f.fid & 0xffffL);
                             if(f.afid != NOFID)
-                                f.afid = ((ulong)slot << 20) | (f.afid & 0xfffffL);
+                                f.afid = ((ulong)(epoch & 0xffff) << 16) | (f.afid & 0xffffL);
                             break;
                         case Twalk:
-                            f.fid = ((ulong)slot << 20) | (f.fid & 0xfffffL);
-                            f.newfid = ((ulong)slot << 20) | (f.newfid & 0xfffffL);
+                            f.fid = ((ulong)(epoch & 0xffff) << 16) | (f.fid & 0xffffL);
+                            f.newfid = ((ulong)(epoch & 0xffff) << 16) | (f.newfid & 0xffffL);
                             break;
                         case Topen:
                         case Tcreate:
@@ -223,36 +295,48 @@ function MuxProxyRaw(int64 sfd, string listenAddr, string certPath, int64 msize)
                         case Tremove:
                         case Tstat:
                         case Twstat:
-                            f.fid = ((ulong)slot << 20) | (f.fid & 0xfffffL);
+                            f.fid = ((ulong)(epoch & 0xffff) << 16) | (f.fid & 0xffffL);
                             break;
                         }
+                        /* Ask the keeper for the turn and a tag, then send
+                         * the request under that tag. */
+                        MUXP_WRITE(up[1], "x", 1);
+                        if(!wok)
+                            break;
+                        MUXP_READ(down[0], two, 2);
+                        if(!rok)
+                            break;
+                        stag = (ulong)two[0] | ((ulong)two[1] << 8);
+                        f.tag = (ushort)stag;
                         n = convS2M(&f, ob, 131072);
                         if(n <= 0)
                             break;
-                        /* Take the turnstile, ask, take the one reply, and
-                         * give the turnstile back before answering the TLS
-                         * client so a slow write cannot stall the others. */
-                        if(read(tok[0], &one, 1) != 1)
-                            break;
                         MUXP_WRITE(sfd, ob, n);
-                        if(!wok){
-                            write(tok[1], "x", 1);
+                        if(!wok)
                             break;
+                        /* Take the reply that carries our tag; a reply left
+                         * behind by a client that died is not ours. */
+                        for(;;){
+                            MUXP_READ(sfd, ib, 4);
+                            if(!rok)
+                                break;
+                            len = (int)GBIT32(ib);
+                            if(len < 7 || len > 131072)
+                                break;
+                            MUXP_READ(sfd, ib + 4, len - 4);
+                            if(!rok)
+                                break;
+                            if((ulong)GBIT16(ib + 5) == stag)
+                                break;
                         }
-                        MUXP_READ(sfd, ib, 4);
-                        if(!rok){
-                            write(tok[1], "x", 1);
+                        if(!rok || len < 7)
                             break;
-                        }
-                        len = (int)GBIT32(ib);
-                        if(len < 7 || len > 131072){
-                            write(tok[1], "x", 1);
+                        /* Give the turn back before writing to the client, so
+                         * a slow client cannot stall the others. */
+                        MUXP_WRITE(up[1], "x", 1);
+                        if(!wok)
                             break;
-                        }
-                        MUXP_READ(sfd, ib + 4, len - 4);
-                        write(tok[1], "x", 1);
-                        if(!rok)
-                            break;
+                        PBIT16(ib + 5, (ushort)ctag);
                         MUXP_WRITE(tfd, ib, len);
                         if(!wok)
                             break;
