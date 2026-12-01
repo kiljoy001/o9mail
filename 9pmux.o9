@@ -40,16 +40,6 @@ function MuxOpenRaw(string path) int64 {
     return out;
 }
 
-function MuxCloseRaw(int64 fd) int64 {
-    int64 out;
-    c {
-        out = -1;
-        if(fd >= 0)
-            out = close((int)fd);
-    }
-    return out;
-}
-
 // Send a Tversion and take the message size the server answers with.
 function MuxNegotiateRaw(int64 fd, int64 want) int64 {
     use { sec mp }
