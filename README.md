@@ -678,6 +678,25 @@ Add `-1` for a single pass, `-n <attempts>` to change the retry limit, and
 `-i <seconds>` to change the poll interval. `/tmp` does not survive a reboot,
 so point `-o` (and `smtpout -q`) at persistent storage for a real mail host.
 
+A running queue can be inspected and changed without stopping it:
+
+```rc
+mailq mailq -o /tmp/o9queue -l             # id, attempts, next attempt, size, last error
+mailq mailq -o /tmp/o9queue -f <id>        # try this entry now
+mailq mailq -o /tmp/o9queue -drop <id>     # delete this entry
+```
+
+`-d` is already the local domain option, so deleting an entry is `-drop <id>`
+rather than the `-d <id>` the roadmap first sketched.
+
+A permanent failure (a 5xx answer, or the retry limit) queues a delivery
+status notification to the envelope sender. It is an RFC 3464
+`multipart/report; report-type=delivery-status`: a human-readable part, a
+`message/delivery-status` part with `Reporting-MTA`, `Final-Recipient`,
+`Action: failed`, `Status: 5.x.x` and `Diagnostic-Code`, and the original
+message as `message/rfc822`. The null-sender loop guard is unchanged: a bounce
+that cannot be delivered is dropped rather than bounced again.
+
 Both `smtpout` and `mailq` accept `-pin <file>` to require a pinned peer
 certificate. The file uses the standard TLS pin format:
 

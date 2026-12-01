@@ -230,8 +230,8 @@ The test that would show it (not written yet): seed three messages, back up (B1)
 **P0.6 Queue administration and DSN bounces**
 - Why: no queue tooling and text-only bounces (section 2.4).
 - Work: `mailq -l` (list id, attempts, next attempt, last error, size), `mailq -f <id>` (flush now), `mailq -d <id>` (delete), and `MailqBounceText` becomes `multipart/report; report-type=delivery-status` with a `message/delivery-status` part (RFC 3464) plus the original as `message/rfc822`, preserving the null sender and the loop guard.
-- Test: extend `test_queuecrypt.o9` for the MIME structure (parse the parts, assert `report-type`, `Final-Recipient`, `Action: failed`, `Status: 5.x.x`) and the QEMU queue stage for `-l`/`-f`/`-d` against a sealed entry.
-- Done when: the bounce parses as a DSN and the three queue verbs change the spool as described.
+- Test: `test/test_queue_qemu.py` (one boot, targeted) queues a message, makes its delivery fail permanently (a stub that answers `554` at the greeting), and requires the queued bounce to carry `multipart/report`, `report-type=delivery-status`, a `message/delivery-status` part with `Final-Recipient`, `Action: failed` and `Status: 5.x.x`, the original as `message/rfc822`, and the original subject; it then requires `-l` to list the entry, `-drop <id>` to remove it, and `-f <id>` to deliver one entry now (the stub receives it and the spool empties).
+- Done when: the bounce parses as a DSN and the three queue verbs change the spool as described. Met 2026-12-01 by `test/test_queue_qemu.py`. Deviation: deleting is `-drop <id>`, because `-d` has meant the local domain since the first version and the tests use it. Still open: the DSN is checked by its headers and parts, not by a MIME parser; a split delivery's per-recipient bounces (`<id>-b<n>-bounce.eml`) are written by the same function but not exercised by the test; and a bounce for a *sealed* queue entry is itself sealed, so this test runs with no queue key.
 
 ### P1 — required for a credible production service
 

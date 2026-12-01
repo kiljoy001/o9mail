@@ -169,6 +169,124 @@ function MailqRemoveRaw(string path) int64 {
     return ok;
 }
 
+// The error text a state line carries after "<attempts> <next>", without the
+// line terminator.
+function MailqStateTailRaw(string stext) string {
+    string out;
+    c {
+        char *p, *q, *e;
+        int n;
+
+        out = o9_string_from_c("");
+        p = o9_string_cstr(stext);
+        if(p != nil){
+            q = p;
+            for(n = 0; n < 2; n++){
+                while(q[0] != 0 && q[0] != ' ')
+                    q++;
+                while(q[0] == ' ')
+                    q++;
+            }
+            e = q + strlen(q);
+            while(e > q && (e[-1] == '\n' || e[-1] == '\r'))
+                e--;
+            if(e > q){
+                char save = *e;
+                *e = 0;
+                o9_string_release(out);
+                out = o9_string_from_c(q);
+                *e = save;
+            }
+            free(p);
+        }
+    }
+    return out;
+}
+
+function MailqSizeRaw(string path) int64 {
+    int64 out;
+    c {
+        char *p;
+        Dir *d;
+
+        out = -1;
+        p = o9_string_cstr(path);
+        if(p != nil){
+            d = dirstat(p);
+            if(d != nil){
+                out = (vlong)d->length;
+                free(d);
+            }
+            free(p);
+        }
+    }
+    return out;
+}
+
+// One line per queued message, for `mailq -l`:
+//   <id> attempts=<a> next=<unix> size=<bytes> last=<error>
+function MailqListLines(string spool) string {
+    string out;
+    out = "";
+    Task<string> scan = spawn MailqScanRaw(spool);
+    string ids = scan.take();
+    if(ids != nil && len(ids) > 0) {
+        String qlist = new String(ids);
+        int64 n = qlist.count("\n") + 1;
+        int64 i = 0;
+        while(i < n) {
+            string id = qlist.line(i);
+            if(len(id) > 0) {
+                string eml = cat(cat(spool, "/"), cat(id, ".eml"));
+                Task<int64> sz = spawn MailqSizeRaw(eml);
+                int64 size = sz.take();
+                string statePath = cat(cat(spool, "/"), cat(id, ".state"));
+                string stxt;
+                stxt = "";
+                Task<int64> se = spawn MailqExistsRaw(statePath);
+                if(se.take() == 1) {
+                    Task<string> sr = spawn MailqReadRaw(statePath, 4096);
+                    stxt = sr.take();
+                }
+                string att;
+                string nxt;
+                string lasterr;
+                att = "0";
+                nxt = "0";
+                lasterr = "";
+                if(stxt != nil && len(stxt) > 0) {
+                    String st = new String(stxt);
+                    string a = st.field(" ", 0);
+                    string nx = st.field(" ", 1);
+                    if(len(a) > 0) {
+                        att = a;
+                    }
+                    if(len(nx) > 0) {
+                        nxt = nx;
+                    }
+                    Task<string> tl = spawn MailqStateTailRaw(stxt);
+                    lasterr = tl.take();
+                }
+                string line;
+                line = cat(id, " attempts=");
+                line = cat(line, att);
+                line = cat(line, " next=");
+                line = cat(line, nxt);
+                line = cat(line, " size=");
+                line = cat(line, intstr(size));
+                if(lasterr != nil && len(lasterr) > 0) {
+                    line = cat(line, " last=");
+                    line = cat(line, lasterr);
+                }
+                line = cat(line, "\n");
+                out = cat(out, line);
+            }
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
 function MailqRenameRaw(string path, string newname) int64 {
     int64 ok;
     c {
@@ -364,7 +482,54 @@ function MailqBackoffRaw(int64 attempts) int64 {
     return delay;
 }
 
+// The delivery status for a DSN: the first d.d.d token in the peer's reply,
+// or 5.0.0 when the reply carries none.
+function MailqDsnStatusRaw(string err) string {
+    string out;
+    c {
+        char *p, *q;
+        char buf[16];
+        char ch;
+        int n, dot;
+
+        out = o9_string_from_c("5.0.0");
+        p = o9_string_cstr(err);
+        if(p != nil){
+            for(q = p; q[0] != 0; q++){
+                /* A delivery status token starts a word, is only digits and
+                 * dots, and carries at least one dot: 5.1.1, 4.7.0. */
+                if(q[0] != '2' && q[0] != '4' && q[0] != '5')
+                    continue;
+                if(q != p && q[-1] != ' ' && q[-1] != '.' && q[-1] != ';')
+                    continue;
+                n = 0;
+                dot = 0;
+                while(n < 9){
+                    ch = q[n];
+                    if(!((ch >= '0' && ch <= '9') || ch == '.'))
+                        break;
+                    if(ch == '.')
+                        dot = 1;
+                    buf[n] = ch;
+                    n++;
+                }
+                if(n >= 5 && n < 9 && dot == 1 &&
+                   (q[n] == 0 || q[n] == ' ' || q[n] == ';' || q[n] == ',')){
+                    buf[n] = 0;
+                    o9_string_release(out);
+                    out = o9_string_from_c(buf);
+                    break;
+                }
+            }
+            free(p);
+        }
+    }
+    return out;
+}
+
 function MailqBounceText(string domain, string sender, string rcpt, string err, string payload, string date) string {
+    Task<string> st = spawn MailqDsnStatusRaw(err);
+    string status = st.take();
     string text;
     text = cat("Return-Path: <>\r\n", "X-Envelope-To: <");
     text = cat(text, sender);
@@ -374,15 +539,36 @@ function MailqBounceText(string domain, string sender, string rcpt, string err, 
     text = cat(text, sender);
     text = cat(text, ">\r\nSubject: Undelivered Mail Returned to Sender\r\nDate: ");
     text = cat(text, date);
-    text = cat(text, "\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n");
+    /* RFC 3464: a report with a human part, a machine-readable
+     * delivery-status part, and the original message. */
+    text = cat(text, "\r\nMIME-Version: 1.0\r\n");
+    text = cat(text, "Content-Type: multipart/report; ");
+    text = cat(text, "report-type=delivery-status; ");
+    text = cat(text, "boundary=o9mail-dsn-boundary\r\n\r\n");
+    text = cat(text, "--o9mail-dsn-boundary\r\n");
+    text = cat(text, "Content-Type: text/plain; charset=utf-8\r\n\r\n");
     text = cat(text, "This is the mail system at host ");
     text = cat(text, domain);
     text = cat(text, ".\r\n\r\nYour message could not be delivered to:\r\n\r\n    <");
     text = cat(text, rcpt);
     text = cat(text, ">\r\n\r\nThe remote server said:\r\n\r\n    ");
     text = cat(text, err);
-    text = cat(text, "\r\n\r\n----- Original message follows -----\r\n\r\n");
+    text = cat(text, "\r\n\r\n--o9mail-dsn-boundary\r\n");
+    text = cat(text, "Content-Type: message/delivery-status\r\n\r\n");
+    text = cat(text, "Reporting-MTA: dns; ");
+    text = cat(text, domain);
+    text = cat(text, "\r\nArrival-Date: ");
+    text = cat(text, date);
+    text = cat(text, "\r\n\r\nFinal-Recipient: rfc822; ");
+    text = cat(text, rcpt);
+    text = cat(text, "\r\nAction: failed\r\nStatus: ");
+    text = cat(text, status);
+    text = cat(text, "\r\nDiagnostic-Code: smtp; ");
+    text = cat(text, err);
+    text = cat(text, "\r\n\r\n--o9mail-dsn-boundary\r\n");
+    text = cat(text, "Content-Type: message/rfc822\r\n\r\n");
     text = cat(text, payload);
+    text = cat(text, "\r\n--o9mail-dsn-boundary--\r\n");
     return text;
 }
 
@@ -802,7 +988,7 @@ function MailqOneRaw(string spool, string id, string smarthost, int64 port, stri
     return rc;
 }
 
-function MailqRunRaw(string spool, string smarthost, int64 port, string domain, int64 maxAttempts, string pinFile) int64 {
+function MailqRunRaw(string spool, string smarthost, int64 port, string domain, int64 maxAttempts, string pinFile, string only) int64 {
     int64 delivered = 0;
     Task<string> scan = spawn MailqScanRaw(spool);
     string ids = scan.take();
@@ -814,7 +1000,7 @@ function MailqRunRaw(string spool, string smarthost, int64 port, string domain, 
     int64 i = 0;
     while(i < n) {
         string id = qlist.line(i);
-        if(len(id) > 0) {
+        if(len(id) > 0 && (len(only) == 0 || cmp(id, only) == 0)) {
             Task<int64> one = spawn MailqOneRaw(spool, id, smarthost, port, domain, maxAttempts, pinFile);
             int64 r = one.take();
             if(r == 1) {
@@ -846,6 +1032,11 @@ main {
         int64 interval = 60;
         int64 maxAttempts = 8;
         int64 once = 0;
+        int64 listOnly = 0;
+        string flushId;
+        string dropId;
+        flushId = "";
+        dropId = "";
 
         int64 idx = 1;
         while(idx < nargs) {
@@ -893,6 +1084,16 @@ main {
                 }
             } else if(cmp(arg, "-1") == 0) {
                 once = 1;
+            } else if(cmp(arg, "-l") == 0) {
+                listOnly = 1;
+            } else if(cmp(arg, "-f") == 0 && idx + 1 < nargs) {
+                idx = idx + 1;
+                Task<string> v = spawn ProcessArgRaw(idx);
+                flushId = v.take();
+            } else if(cmp(arg, "-drop") == 0 && idx + 1 < nargs) {
+                idx = idx + 1;
+                Task<string> v = spawn ProcessArgRaw(idx);
+                dropId = v.take();
             }
             idx = idx + 1;
         }
@@ -915,14 +1116,40 @@ main {
         }
         print("\n");
 
-        if(once == 1) {
-            Task<int64> run = spawn MailqRunRaw(spool, smarthost, port, domain, maxAttempts, pinFile);
+        if(listOnly == 1) {
+            Task<string> ll = spawn MailqListLines(spool);
+            string lines = ll.take();
+            if(lines != nil && len(lines) > 0) {
+                print(lines);
+            } else {
+                print("mailq: no queued messages\n");
+            }
+        } else if(len(dropId) > 0) {
+            string eml = cat(cat(spool, "/"), cat(dropId, ".eml"));
+            string stpath = cat(cat(spool, "/"), cat(dropId, ".state"));
+            Task<int64> r1 = spawn MailqRemoveRaw(eml);
+            int64 ok = r1.take();
+            Task<int64> r2 = spawn MailqRemoveRaw(stpath);
+            r2.take();
+            if(ok == 0) {
+                print("mailq: dropped ", dropId, "\n");
+            } else {
+                print("mailq: no such message ", dropId, "\n");
+            }
+        } else if(len(flushId) > 0) {
+            Task<int64> run = spawn MailqRunRaw(spool, smarthost, port, domain,
+                maxAttempts, pinFile, flushId);
+            int64 delivered = run.take();
+            print("mailq: flushed ", flushId, " delivered ", delivered,
+                " message(s)\n");
+        } else if(once == 1) {
+            Task<int64> run = spawn MailqRunRaw(spool, smarthost, port, domain, maxAttempts, pinFile, "");
             int64 delivered = run.take();
             print("mailq: delivered ", delivered, " message(s)\n");
         } else {
             bool running = true;
             while(running) {
-                Task<int64> run = spawn MailqRunRaw(spool, smarthost, port, domain, maxAttempts, pinFile);
+                Task<int64> run = spawn MailqRunRaw(spool, smarthost, port, domain, maxAttempts, pinFile, "");
                 int64 delivered = run.take();
                 if(delivered > 0) {
                     print("mailq: delivered ", delivered, " message(s)\n");
