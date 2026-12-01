@@ -95,6 +95,10 @@ struct Dir {
 	char *uid;
 };
 
+typedef struct DigestState DigestState;
+int print(char*, ...);
+int dirreadall(int, Dir**);
+
 #define RFPROC 1
 #define RFFDG 2
 #define RFNOTEG 0x800

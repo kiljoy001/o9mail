@@ -1,0 +1,108 @@
+// test_p9tap: a byte relay that dumps the client-to-server stream.
+//
+//   test_p9tap <listenAddr> <dialAddr> <dumpPath>
+//
+// The P0.4 test puts this between 9pmux forward and 9pmux proxy, so the dump
+// is exactly what crosses the TLS leg.  The dump holds the first 64 KiB of the
+// client-to-server direction; the relay otherwise copies both ways untouched.
+// It exists to check that the wire carries TLS records and no 9P plaintext.
+import "stdlib/process.o9";
+import "stdlib/string.o9";
+
+function TapRunRaw(string listenAddr, string dialAddr, string dumpPath) int64 {
+    int64 out;
+    c {
+        char *la, *da, *dp;
+        char dir[128], ldir[128];
+        char buf[8192];
+        int ctl, lfd, cfd, sfd, pid, p2, n, dfd, dumped, take;
+
+        out = 0;
+        la = o9_string_cstr(listenAddr);
+        da = o9_string_cstr(dialAddr);
+        dp = o9_string_cstr(dumpPath);
+        if(la == nil || da == nil || dp == nil || la[0] == '\0' ||
+           da[0] == '\0' || dp[0] == '\0'){
+            fprint(2, "usage: test_p9tap <listenAddr> <dialAddr> <dumpPath>\n");
+            out = -1;
+        } else if((ctl = announce(la, dir)) < 0){
+            fprint(2, "test_p9tap: announce %s: %r\n", la);
+            out = -1;
+        } else {
+            fprint(1, "test_p9tap: %s to %s, dump %s\n", la, da, dp);
+            for(;;){
+                lfd = listen(dir, ldir);
+                if(lfd < 0)
+                    break;
+                cfd = accept(lfd, ldir);
+                close(lfd);
+                if(cfd < 0)
+                    continue;
+                pid = rfork(RFPROC|RFFDG|RFNOTEG|RFNOWAIT);
+                if(pid == 0){
+                    sfd = dial(da, nil, nil, nil);
+                    if(sfd < 0){
+                        close(cfd);
+                        exits(nil);
+                    }
+                    p2 = rfork(RFPROC|RFFDG|RFNOTEG|RFNOWAIT);
+                    if(p2 == 0){
+                        /* server to client, untouched */
+                        for(;;){
+                            n = read(sfd, buf, sizeof buf);
+                            if(n <= 0)
+                                break;
+                            if(write(cfd, buf, n) != n)
+                                break;
+                        }
+                        postnote(PNPROC, getppid(), "kill");
+                        exits(nil);
+                    }
+                    dfd = create(dp, OWRITE, 0600);
+                    dumped = 0;
+                    for(;;){
+                        n = read(cfd, buf, sizeof buf);
+                        if(n <= 0)
+                            break;
+                        if(dfd >= 0 && dumped < 65536){
+                            take = 65536 - dumped;
+                            if(n < take)
+                                take = n;
+                            if(write(dfd, buf, take) != take)
+                                take = 0;
+                            dumped += take;
+                        }
+                        if(write(sfd, buf, n) != n)
+                            break;
+                    }
+                    if(dfd >= 0)
+                        close(dfd);
+                    postnote(PNPROC, p2, "kill");
+                    close(cfd);
+                    close(sfd);
+                    exits(nil);
+                }
+                close(cfd);
+            }
+        }
+        free(la);
+        free(da);
+        free(dp);
+    }
+    return out;
+}
+
+main {
+    Task<string> a0 = spawn ProcessArgRaw(0);
+    Task<string> a1 = spawn ProcessArgRaw(1);
+    Task<string> a2 = spawn ProcessArgRaw(2);
+    string listen = a0.await();
+    string dial = a1.await();
+    string dump = a2.await();
+    if(len(listen) == 0 || len(dial) == 0 || len(dump) == 0) {
+        print("usage: test_p9tap <listenAddr> <dialAddr> <dumpPath>\n");
+    } else {
+        Task<int64> t = spawn TapRunRaw(listen, dial, dump);
+        t.await();
+    }
+}

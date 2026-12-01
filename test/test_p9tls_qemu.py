@@ -28,7 +28,7 @@ O9 = Path(os.environ.get("O9_ROOT", PROJECT.parent / "o9c-build-latest")).resolv
 HALATHA = Path(os.environ.get("HALATHA_ROOT", PROJECT.parent / "halatha")).resolve()
 BUILDER = HALATHA / "extras/9front/kernel/build-kernel.py"
 
-PROGRAMS = ("mailfs", "enroll", "respond", "9pmux")
+PROGRAMS = ("mailfs", "enroll", "respond", "9pmux", "test_p9tap")
 
 LIBS = ("/tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a "
         "/amd64/lib/libmp.a /amd64/lib/libsec.a")
@@ -133,6 +133,7 @@ def main():
                     f"6l -o /tmp/mail-enroll /tmp/o9mail/enroll.6 {LIBS}",
                     f"6l -o /tmp/mail-respond /tmp/o9mail/respond.6 {LIBS}",
                     f"6l -o /tmp/9pmux /tmp/o9mail/9pmux.6 {LIBS}",
+                    f"6l -o /tmp/p9tap /tmp/o9mail/test_p9tap.6 {LIBS}",
                 ):
                     guest(command, timeout=240)
                 guest("ls /tmp/9pmux /tmp/mailfs")
@@ -417,10 +418,55 @@ def main():
                 guest("echo P9-HELPERSTATUS `{cat /tmp/mhelper/$hc/view/status}",
                       timeout=30)
 
+                # The wire: put a byte relay on each leg of one mount and dump
+                # what crosses it.  The TLS leg must start with a handshake
+                # record and carry no 9P names; the plaintext leg in front of
+                # the forward must carry them, which proves the grep works.
+                guest("/tmp/p9tap tcp!10.0.2.15!2571 tcp!10.0.2.15!2568 "
+                      "/tmp/tap-tls.bin >/tmp/tap-tls.log >[2=1] & "
+                      "echo $apid >/tmp/tap-tls.pid")
+                guest("sleep 1")
+                guest("/tmp/9pmux forward tcp!10.0.2.15!2571 /tmp/9p.cert "
+                      "tcp!10.0.2.15!2572 >/tmp/tapfwd.log >[2=1] & "
+                      "echo $apid >/tmp/tapfwd.pid")
+                guest("sleep 1")
+                guest("/tmp/p9tap tcp!10.0.2.15!2573 tcp!10.0.2.15!2572 "
+                      "/tmp/tap-plain.bin >/tmp/tap-plain.log >[2=1] & "
+                      "echo $apid >/tmp/tap-plain.pid")
+                guest("sleep 1")
+                guest("mkdir /tmp/mtap")
+                guest("srv tcp!10.0.2.15!2573 ptap")
+                guest("mount /srv/ptap /tmp/mtap; echo P9-TAPMOUNT $status",
+                      timeout=45)
+                guest("tc=0; tc=`{cat /tmp/mtap/clone}; "
+                      "echo P9-TAPCLONE $tc", timeout=30)
+                guest("echo auth alice >/tmp/mtap/$tc/ctl", timeout=30)
+                guest("/tmp/mail-respond respond alice $n $e "
+                      "/tmp/mtap/$tc/challenge.tab /tmp/resp-tap.tab",
+                      timeout=30)
+                guest("cat /tmp/resp-tap.tab >/tmp/mtap/$tc/response.tab",
+                      timeout=30)
+                guest("echo P9-TAPSTATUS `{cat /tmp/mtap/$tc/view/status}",
+                      timeout=30)
+                guest("echo P9-TLSHEAD `{xd -1x /tmp/tap-tls.bin | "
+                      "sed -n '1p'}")
+                guest("echo P9-TLSSIZE `{wc -c < /tmp/tap-tls.bin}")
+                guest("echo P9-TLSCLONE `{grep -c clone /tmp/tap-tls.bin}")
+                guest("echo P9-TLSAUTH `{grep -c challenge "
+                      "/tmp/tap-tls.bin}")
+                guest("echo P9-TAPPCLONE `{grep -c clone "
+                      "/tmp/tap-plain.bin}")
+                guest("cat /tmp/tap-tls.log")
+                guest("cat /tmp/tap-plain.log")
+
                 for command in (
                     "unmount /tmp/m1 >[2=1]", "unmount /tmp/m2 >[2=1]",
                     "unmount /tmp/mbad >[2=1]", "unmount /tmp/mplain >[2=1]",
                     "unmount /tmp/mkill >[2=1]", "unmount /tmp/mafter >[2=1]",
+                    "unmount /tmp/mhelper >[2=1]", "unmount /tmp/mtap >[2=1]",
+                    "kill `{cat /tmp/tapfwd.pid} >[2=1]",
+                    "kill `{cat /tmp/tap-tls.pid} >[2=1]",
+                    "kill `{cat /tmp/tap-plain.pid} >[2=1]",
                     "kill `{cat /tmp/bad.pid} >[2=1]",
                     "kill `{cat /tmp/fwd.pid} >[2=1]",
                     "kill `{cat /tmp/proxy.pid} >[2=1]",
@@ -500,6 +546,25 @@ def main():
                     failures.append("9pmux mount opened no session")
                 if not has_line("P9-HELPERSTATUS locked"):
                     failures.append("9pmux mount did not carry the session")
+                if re.search(r"(?m)^P9-TAPSTATUS \S+\r?$", transcript) is None:
+                    failures.append("the tapped mount carried no session")
+                head = re.search(r"(?m)^P9-TLSHEAD 0000000 16\b", transcript)
+                if head is None:
+                    failures.append(
+                        "the TLS leg did not start with a handshake record")
+                size = re.search(r"(?m)^P9-TLSSIZE (\d+)\r?$", transcript)
+                if size is None or int(size.group(1)) < 1000:
+                    failures.append("the TLS leg was not captured")
+                if not has_line("P9-TLSCLONE 0"):
+                    failures.append("a 9P name appeared in clear on the TLS leg")
+                if not has_line("P9-TLSAUTH 0"):
+                    failures.append(
+                        "an auth name appeared in clear on the TLS leg")
+                plain = re.search(r"(?m)^P9-TAPPCLONE (\d+)\r?$", transcript)
+                if plain is None or int(plain.group(1)) < 1:
+                    failures.append(
+                        "the plaintext leg did not show the 9P name, so the "
+                        "clear-text check proves nothing")
                 if not has_line("P9-HELD 1"):
                     failures.append(
                         "the kill case never caught a request in flight")
