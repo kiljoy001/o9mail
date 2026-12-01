@@ -415,6 +415,7 @@ def main():
         f"!c2={pn.iqmp:x}\n"
     )
 
+    (out / "plain.eml").write_bytes(MESSAGE)
     arc_selftest(out, key)
 
     for canon in ("simple/simple", "relaxed/relaxed", "simple/relaxed", "relaxed/simple"):

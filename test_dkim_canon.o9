@@ -28,8 +28,35 @@ function verdictFile(string p, string kd) string {
     return s.line(0);
 }
 
+function arcVerdict(string p, string kd) string {
+    Task<string> rf = spawn readFile(p);
+    string message = rf.await();
+    if(message == nil) {
+        return "READFAIL";
+    }
+    Task<string> t = spawn ArcVerify(message, kd);
+    string r = t.await();
+    if(r == nil) {
+        return "NIL";
+    }
+    return r;
+}
+
 main {
     string kd = "/n/repo/o9mail-build/oracle";
+    Task<string> ad = spawn ProcessArgRaw(1);
+    string given = ad.await();
+    if(given != nil && len(given) > 0) {
+        kd = given;
+    }
+    Task<string> a1 = spawn arcVerdict(cat(kd, "/arc_1.eml"), kd);
+    print("arc_1=", a1.await(), "\n");
+    Task<string> a2 = spawn arcVerdict(cat(kd, "/arc_2.eml"), kd);
+    print("arc_2=", a2.await(), "\n");
+    Task<string> a3 = spawn arcVerdict(cat(kd, "/arc_badcv.eml"), kd);
+    print("arc_badcv=", a3.await(), "\n");
+    Task<string> a4 = spawn arcVerdict(cat(kd, "/arc_tampered.eml"), kd);
+    print("arc_tampered=", a4.await(), "\n");
 
     Task<string> v1 = spawn verdictFile(cat(kd, "/simple_simple.eml"), kd);
     print("oracle simple_simple=", v1.await(), "\n");

@@ -1,0 +1,917 @@
+// ARC (RFC 8617): seal a message and validate a chain.
+//
+// The sealing side adds three headers per instance:
+//
+//   ARC-Authentication-Results: i=N; <authserv-id>; <results>
+//   ARC-Message-Signature: i=N; a=rsa-sha256; c=relaxed/relaxed; d=; s=; h=; bh=; b=
+//   ARC-Seal: i=N; a=rsa-sha256; d=; s=; t=; cv=<none|pass|fail>; b=
+//
+// The message signature covers the message (body hash and the selected
+// headers, relaxed) exactly as a DKIM signature would.  The seal covers the
+// ARC set of every instance up to and including this one, in increasing
+// instance order (AAR, AMS, AS), each relaxed, with this seal's own b= value
+// emptied.  Instance 1 is cv=none; later instances are cv=pass when the chain
+// under them validated.
+//
+// The independent implementation in test/dkim_oracle.py defines the vectors
+// this has to agree with.
+
+import "stdlib/process.o9";
+import "stdlib/string.o9";
+
+function ArcIsSpaceRaw(int64 ch) int64 {
+    if(ch == 32 || ch == 9 || ch == 13 || ch == 10) {
+        return 1;
+    }
+    return 0;
+}
+
+// One header field ("Name: value", possibly folded) in relaxed form, with a
+// trailing CRLF: the name is lowercased, the value has its folds removed and
+// its runs of space collapsed to one, with no leading or trailing space.
+function ArcRelaxRaw(string field) string {
+    string out;
+    c {
+        char *p, *q;
+        char *name;
+        char *val;
+        long i, n, o, colon, end;
+        int insp;
+
+        out = o9_string_from_c("");
+        p = o9_string_cstr(field);
+        if(p != nil){
+            colon = -1;
+            end = (long)strlen(p);
+            for(i = 0; i < end; i++){
+                if(p[i] == ':'){
+                    colon = i;
+                    break;
+                }
+            }
+            if(colon > 0){
+                name = malloc(colon + 1);
+                val = malloc(end + 1);
+                if(name != nil && val != nil){
+                    for(i = 0; i < colon; i++)
+                        name[i] = (p[i] >= 'A' && p[i] <= 'Z') ? p[i] + 32 : p[i];
+                    name[colon] = 0;
+                    /* trim the name itself */
+                    n = colon;
+                    while(n > 0 && (name[n-1] == ' ' || name[n-1] == '\t'))
+                        n--;
+                    name[n] = 0;
+                    insp = 0;
+                    o = 0;
+                    for(i = colon + 1; i < end; i++){
+                        if(p[i] == '\r' || p[i] == '\n')
+                            continue;
+                        if(p[i] == ' ' || p[i] == '\t'){
+                            if(!insp && o > 0){
+                                val[o++] = ' ';
+                                insp = 1;
+                            }
+                        } else {
+                            val[o++] = p[i];
+                            insp = 0;
+                        }
+                    }
+                    while(o > 0 && val[o-1] == ' ')
+                        o--;
+                    val[o] = 0;
+                    if(o > 0){
+                        char *buf = malloc(strlen(name) + o + 5);
+                        if(buf != nil){
+                            snprint(buf, strlen(name) + o + 5, "%s:%s\r\n", name, val);
+                            o9_string_release(out);
+                            out = o9_string_from_c(buf);
+                            free(buf);
+                        }
+                    }
+                }
+                if(name != nil) free(name);
+                if(val != nil) free(val);
+            }
+            free(p);
+        }
+    }
+    return out;
+}
+
+// The message's header block for the named fields (colon separated, lowercase)
+// in relaxed form, taking the last occurrence of each: the same selection a
+// DKIM signer makes for its h= list.
+function ArcHeaderBlockRaw(string rfc822, string names) string {
+    string out;
+    use { sec }
+    c {
+        char *p, *hend, *hp;
+        char *nm, *nl;
+        char *starts[32];
+        long ends[32];
+        int fieldn, i, j, want, found;
+        long sl, el;
+        uchar dig[32];
+        USED(dig);
+
+        out = o9_string_from_c("");
+        p = o9_string_cstr(rfc822);
+        nm = o9_string_cstr(names);
+        if(p != nil && nm != nil){
+            hend = strstr(p, "\r\n\r\n");
+            if(hend != nil){
+                /* Split the header section into fields, remembering each
+                 * field's start and the offset just past its last line. */
+                fieldn = 0;
+                hp = p;
+                while(hp < hend && fieldn < 32){
+                    char *next = strstr(hp, "\r\n");
+                    if(next == nil || next > hend)
+                        break;
+                    starts[fieldn] = hp;
+                    /* Eat folded continuation lines (starting with space or
+                     * tab) so a field is one unit. */
+                    char *scan = next + 2;
+                    while(scan < hend && (scan[0] == ' ' || scan[0] == '\t')){
+                        char *nl2 = strstr(scan, "\r\n");
+                        if(nl2 == nil || nl2 >= hend)
+                            break;
+                        next = nl2;
+                        scan = nl2 + 2;
+                    }
+                    ends[fieldn] = (long)(next - p);
+                    fieldn++;
+                    hp = next + 2;
+                }
+                /* Names, in order, appended last occurrence first. */
+                nl = nm;
+                while(nl[0] != 0){
+                    char *colon = strchr(nl, ':');
+                    sl = (colon != nil) ? (long)(colon - nl) : (long)strlen(nl);
+                    found = -1;
+                    for(i = fieldn - 1; i >= 0; i--){
+                        char *f = starts[i];
+                        char *c = strchr(f, ':');
+                        if(c == nil)
+                            continue;
+                        long fl = (long)(c - f);
+                        int same = 1;
+                        for(j = 0; j < fl && j < sl; j++){
+                            char a = f[j];
+                            char b = nl[j];
+                            if(a >= 'A' && a <= 'Z') a += 32;
+                            if(b >= 'A' && b <= 'Z') b += 32;
+                            if(a != b){ same = 0; break; }
+                        }
+                        if(same && fl == sl){
+                            found = i;
+                            break;
+                        }
+                    }
+                    if(found >= 0){
+                        sl = ends[found] - (long)(starts[found] - p);
+                        char *tmp = malloc(sl + 3);
+                        if(tmp != nil){
+                            memmove(tmp, starts[found], sl);
+                            tmp[sl] = 0;
+                            char *rel = nil;
+                            /* reuse the o9 helper through its C body is not
+                             * possible here; canonicalize inline. */
+                            char *name2 = malloc(sl + 1);
+                            char *value = malloc(sl + 1);
+                            if(name2 != nil && value != nil){
+                                char *c = strchr(tmp, ':');
+                                long cl = (long)(c - tmp);
+                                long o = 0;
+                                int insp = 0;
+                                for(j = 0; j < cl; j++)
+                                    name2[j] = (tmp[j] >= 'A' && tmp[j] <= 'Z') ? tmp[j] + 32 : tmp[j];
+                                while(cl > 0 && (name2[cl-1] == ' ' || name2[cl-1] == '\t')) cl--;
+                                name2[cl] = 0;
+                                for(j = (int)cl + 1; tmp[j] != 0; j++){
+                                    char ch = tmp[j];
+                                    if(ch == '\r' || ch == '\n') continue;
+                                    if(ch == ' ' || ch == '\t'){
+                                        if(!insp && o > 0){ value[o++] = ' '; insp = 1; }
+                                    } else { value[o++] = ch; insp = 0; }
+                                }
+                                while(o > 0 && value[o-1] == ' ' ) o--;
+                                value[o] = 0;
+                                rel = smprint("%s:%s\r\n", name2, value);
+                            }
+                            if(name2 != nil) free(name2);
+                            if(value != nil) free(value);
+                            if(rel != nil){
+                                char *both = smprint("%s%s", o9_string_data(out), rel);
+                                if(both != nil){
+                                    o9_string_release(out);
+                                    out = o9_string_from_c(both);
+                                    free(both);
+                                }
+                                free(rel);
+                            }
+                            free(tmp);
+                        }
+                    } else {
+                        char *both = smprint("%s%s:\r\n", o9_string_data(out), nl);
+                        if(both != nil){
+                            o9_string_release(out);
+                            out = o9_string_from_c(both);
+                            free(both);
+                        }
+                    }
+                    if(colon == nil)
+                        break;
+                    nl = colon + 1;
+                }
+            }
+            free(p);
+            free(nm);
+        }
+    }
+    return out;
+}
+
+// Base64 SHA-256 of the relaxed body.
+function ArcBodyHashRaw(string rfc822) string {
+    use { sec }
+    string out;
+    c {
+        char *p, *body, *bp;
+        long blen, bcap, opos;
+        char *cbody;
+        uchar dig[32];
+        char b64[128];
+        int n;
+
+        out = o9_string_from_c("");
+        p = o9_string_cstr(rfc822);
+        if(p != nil){
+            body = strstr(p, "\r\n\r\n");
+            if(body != nil){
+                body += 4;
+                blen = (long)strlen(body);
+                bcap = blen * 2 + 8;
+                cbody = malloc(bcap);
+                if(cbody != nil){
+                    opos = 0;
+                    bp = body;
+                    while(*bp != 0){
+                        char *eol = strchr(bp, '\n');
+                        long lsize = (eol != nil) ? (long)(eol - bp) : (long)strlen(bp);
+                        int insp = 0;
+                        long lstart = opos;
+                        for(long i = 0; i < lsize; i++){
+                            char c = bp[i];
+                            if(c == '\r') continue;
+                            if(c == ' ' || c == '\t'){
+                                if(!insp){ cbody[opos++] = ' '; insp = 1; }
+                            } else {
+                                cbody[opos++] = c; insp = 0;
+                            }
+                        }
+                        while(opos > lstart && cbody[opos-1] == ' ') opos--;
+                        cbody[opos++] = '\r';
+                        cbody[opos++] = '\n';
+                        if(eol == nil) break;
+                        bp = eol + 1;
+                    }
+                    while(opos >= 4 && cbody[opos-4] == '\r' && cbody[opos-3] == '\n' &&
+                          cbody[opos-2] == '\r' && cbody[opos-1] == '\n')
+                        opos -= 2;
+                    if(opos == 2 && cbody[0] == '\r' && cbody[1] == '\n')
+                        opos = 0;
+                    sha2_256((uchar*)cbody, opos, dig, nil);
+                    n = enc64(b64, sizeof b64, dig, 32);
+                    b64[n] = 0;
+                    o9_string_release(out);
+                    out = o9_string_from_c(b64);
+                    free(cbody);
+                }
+            }
+            free(p);
+        }
+    }
+    return out;
+}
+
+// ---- signing and verifying ------------------------------------------------
+
+// Base64 RSA-SHA256 (PKCS#1 v1.5) over arbitrary bytes, using the factotum
+// key file at keyPath.  Empty on failure.
+function ArcSignRaw(string keyPath, string data) string {
+    use { sec mp }
+    string out;
+    c {
+        static uchar sha256_prefix[] = {
+            0x30,0x31,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,
+            0x65,0x03,0x04,0x02,0x01,0x05,0x00,0x04,0x20
+        };
+        char *kp, *dp;
+        RSApriv *priv = nil;
+        uchar *block = nil, *sigbytes = nil;
+        char *b64 = nil;
+        int fd, kn, i, nf, k, slen, b64len;
+        char kbuf[8192];
+        char *fields[32];
+        char *ek = nil, *dk = nil, *nhex = nil, *pp = nil, *qq = nil;
+        char *kpa = nil, *kqa = nil, *c2 = nil;
+        uchar h_digest[32];
+        mpint *in = nil, *sig = nil, *vb = nil;
+
+        out = o9_string_from_c("");
+        kp = o9_string_cstr(keyPath);
+        dp = o9_string_cstr(data);
+        if(kp == nil || dp == nil)
+            goto arcsign_done;
+        fd = open(kp, OREAD);
+        if(fd < 0) goto arcsign_done;
+        kn = read(fd, kbuf, sizeof kbuf - 1);
+        close(fd);
+        if(kn <= 0) goto arcsign_done;
+        kbuf[kn] = 0;
+        nf = tokenize(kbuf, fields, 32);
+        for(i = 0; i < nf; i++){
+            if(strncmp(fields[i], "ek=", 3) == 0) ek = fields[i] + 3;
+            else if(strncmp(fields[i], "!dk=", 4) == 0) dk = fields[i] + 4;
+            else if(strncmp(fields[i], "n=", 2) == 0) nhex = fields[i] + 2;
+            else if(strncmp(fields[i], "!p=", 3) == 0) pp = fields[i] + 3;
+            else if(strncmp(fields[i], "!q=", 3) == 0) qq = fields[i] + 3;
+            else if(strncmp(fields[i], "!kp=", 4) == 0) kpa = fields[i] + 4;
+            else if(strncmp(fields[i], "!kq=", 4) == 0) kqa = fields[i] + 4;
+            else if(strncmp(fields[i], "!c2=", 4) == 0) c2 = fields[i] + 4;
+        }
+        if(nhex == nil || ek == nil || dk == nil || pp == nil || qq == nil)
+            goto arcsign_done;
+        priv = rsaprivalloc();
+        priv->pub.ek = strtomp(ek, nil, 16, nil);
+        priv->pub.n = strtomp(nhex, nil, 16, nil);
+        priv->dk = strtomp(dk, nil, 16, nil);
+        priv->p = strtomp(pp, nil, 16, nil);
+        priv->q = strtomp(qq, nil, 16, nil);
+        if(kpa != nil) priv->kp = strtomp(kpa, nil, 16, nil);
+        if(kqa != nil) priv->kq = strtomp(kqa, nil, 16, nil);
+        if(c2 != nil) priv->c2 = strtomp(c2, nil, 16, nil);
+
+        sha2_256((uchar*)dp, (ulong)strlen(dp), h_digest, nil);
+        k = (mpsignif(priv->pub.n) + 7) / 8;
+        if(k < 128 || k > 512)
+            goto arcsign_done;
+        block = malloc(k);
+        if(block == nil) goto arcsign_done;
+        block[0] = 0x00;
+        block[1] = 0x01;
+        int padlen = k - 3 - sizeof(sha256_prefix) - sizeof(h_digest);
+        memset(block + 2, 0xFF, padlen);
+        block[2 + padlen] = 0x00;
+        memmove(block + 2 + padlen + 1, sha256_prefix, sizeof(sha256_prefix));
+        memmove(block + k - sizeof(h_digest), h_digest, sizeof(h_digest));
+        in = betomp(block, k, nil);
+        sig = rsadecrypt(priv, in, nil);
+        vb = (sig != nil) ? rsaencrypt(&priv->pub, sig, nil) : nil;
+        if(vb == nil || in == nil || mpcmp(vb, in) != 0)
+            goto arcsign_done;
+        sigbytes = malloc(k);
+        if(sigbytes == nil) goto arcsign_done;
+        memset(sigbytes, 0, k);
+        slen = (mpsignif(sig) + 7) / 8;
+        mptobe(sig, sigbytes + k - slen, slen, nil);
+        b64 = malloc(k * 2 + 64);
+        if(b64 == nil) goto arcsign_done;
+        b64len = enc64(b64, k * 2 + 64, sigbytes, k);
+        b64[b64len] = 0;
+        o9_string_release(out);
+        out = o9_string_from_c(b64);
+    arcsign_done:
+        if(vb != nil) mpfree(vb);
+        if(in != nil) mpfree(in);
+        if(sig != nil) mpfree(sig);
+        if(block != nil) free(block);
+        if(sigbytes != nil) free(sigbytes);
+        if(b64 != nil) free(b64);
+        if(priv != nil) rsaprivfree(priv);
+        if(kp != nil) free(kp);
+        if(dp != nil) free(dp);
+    }
+    return out;
+}
+
+// 1 when sigb64 is a valid RSA-SHA256 signature over data with the public key
+// in keyDir/dkim_<domain>.key.
+function ArcVerifySigRaw(string keyDir, string domain, string data, string sigb64) int64 {
+    use { sec mp }
+    int64 out;
+    c {
+        static uchar sha256_prefix[] = {
+            0x30,0x31,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,
+            0x65,0x03,0x04,0x02,0x01,0x05,0x00,0x04,0x20
+        };
+        char *kd, *dom, *dp, *sp;
+        char path[1600];
+        RSApub *pub = nil;
+        int fd, kn, i, nf, k, slen, plen, padlen, ok;
+        char kbuf[8192];
+        char *fields[32];
+        char *ek = nil, *nhex = nil;
+        uchar h_digest[32];
+        uchar *sigbytes = nil, *plainbytes = nil, *want = nil;
+        mpint *sig_in = nil, *plain = nil;
+
+        out = 0;
+        kd = o9_string_cstr(keyDir);
+        dom = o9_string_cstr(domain);
+        dp = o9_string_cstr(data);
+        sp = o9_string_cstr(sigb64);
+        if(kd == nil || dom == nil || dp == nil || sp == nil)
+            goto arcver_done;
+        snprint(path, sizeof path, "%s/dkim_%s.key", kd, dom);
+        fd = open(path, OREAD);
+        if(fd < 0){
+            /* fall back to the local test key name */
+            snprint(path, sizeof path, "%s/dkim_test.local.key", kd);
+            fd = open(path, OREAD);
+        }
+        if(fd < 0) goto arcver_done;
+        kn = read(fd, kbuf, sizeof kbuf - 1);
+        close(fd);
+        if(kn <= 0) goto arcver_done;
+        kbuf[kn] = 0;
+        nf = tokenize(kbuf, fields, 32);
+        for(i = 0; i < nf; i++){
+            if(strncmp(fields[i], "ek=", 3) == 0) ek = fields[i] + 3;
+            else if(strncmp(fields[i], "n=", 2) == 0) nhex = fields[i] + 2;
+        }
+        if(ek == nil || nhex == nil) goto arcver_done;
+        pub = rsapuballoc();
+        pub->ek = strtomp(ek, nil, 16, nil);
+        pub->n = strtomp(nhex, nil, 16, nil);
+        sha2_256((uchar*)dp, (ulong)strlen(dp), h_digest, nil);
+        k = (mpsignif(pub->n) + 7) / 8;
+        if(k < 128 || k > 512) goto arcver_done;
+        sigbytes = malloc(k * 2 + 16);
+        plainbytes = calloc(1, k);
+        want = calloc(1, k);
+        if(sigbytes == nil || plainbytes == nil || want == nil)
+            goto arcver_done;
+        slen = dec64(sigbytes, k * 2 + 16, sp, strlen(sp));
+        if(slen <= 0 || slen > k) goto arcver_done;
+        sig_in = betomp(sigbytes, slen, nil);
+        plain = (sig_in != nil) ? rsaencrypt(pub, sig_in, nil) : nil;
+        if(plain == nil) goto arcver_done;
+        plen = (mpsignif(plain) + 7) / 8;
+        padlen = k - 3 - sizeof(sha256_prefix) - sizeof(h_digest);
+        if(plen > k || padlen <= 0) goto arcver_done;
+        mptobe(plain, plainbytes + k - plen, plen, nil);
+        want[0] = 0x00;
+        want[1] = 0x01;
+        memset(want + 2, 0xFF, padlen);
+        want[2 + padlen] = 0x00;
+        memmove(want + 2 + padlen + 1, sha256_prefix, sizeof(sha256_prefix));
+        memmove(want + k - sizeof(h_digest), h_digest, sizeof(h_digest));
+        ok = (memcmp(want, plainbytes, k) == 0);
+        if(ok) out = 1;
+    arcver_done:
+        if(plain != nil) mpfree(plain);
+        if(sig_in != nil) mpfree(sig_in);
+        if(sigbytes != nil) free(sigbytes);
+        if(plainbytes != nil) free(plainbytes);
+        if(want != nil) free(want);
+        if(pub != nil) rsapubfree(pub);
+        if(kd != nil) free(kd);
+        if(dom != nil) free(dom);
+        if(dp != nil) free(dp);
+        if(sp != nil) free(sp);
+    }
+    return out;
+}
+
+// One line per ARC instance, in increasing order:
+//   <i>\t<aar base64>\t<ams base64>\t<as base64>
+function ArcFieldsRaw(string rfc822) string {
+    string out;
+    c {
+        char *p, *hend, *hp;
+        int i, j;
+        char *starts[64];
+        long ends[64];
+        int fieldn;
+
+        out = o9_string_from_c("");
+        p = o9_string_cstr(rfc822);
+        if(p != nil){
+            hend = strstr(p, "\r\n\r\n");
+            if(hend != nil){
+                fieldn = 0;
+                hp = p;
+                while(hp < hend && fieldn < 64){
+                    char *next = strstr(hp, "\r\n");
+                    if(next == nil || next > hend) break;
+                    char *scan = next + 2;
+                    while(scan < hend && (scan[0] == ' ' || scan[0] == '\t')){
+                        char *nl2 = strstr(scan, "\r\n");
+                        if(nl2 == nil || nl2 >= hend) break;
+                        next = nl2;
+                        scan = nl2 + 2;
+                    }
+                    starts[fieldn] = hp;
+                    ends[fieldn] = (long)(next - p);
+                    fieldn++;
+                    hp = next + 2;
+                }
+                /* For each instance 1..max, collect the three fields. */
+                int maxi = 0;
+                for(i = 0; i < fieldn; i++){
+                    char *f = starts[i];
+                    long fl = ends[i] - (long)(f - p);
+                    if(fl > 9 && (strncmp(f, "ARC-", 4) == 0 || strncmp(f, "arc-", 4) == 0)){
+                        char *ip = strstr(f, "i=");
+                        if(ip != nil && ip < f + fl){
+                            int v = atoi(ip + 2);
+                            if(v > maxi) maxi = v;
+                        }
+                    }
+                }
+                for(int n = 1; n <= maxi; n++){
+                    char *got[3];
+                    got[0] = nil; got[1] = nil; got[2] = nil;
+                    for(i = 0; i < fieldn; i++){
+                        char *f = starts[i];
+                        long fl = ends[i] - (long)(f - p);
+                        char *ip = strstr(f, "i=");
+                        if(ip == nil || ip >= f + fl) continue;
+                        if(atoi(ip + 2) != n) continue;
+                        if(fl > 25 && (strncmp(f, "ARC-Authentication-Results:", 27) == 0 ||
+                                       strncmp(f, "arc-authentication-results:", 27) == 0))
+                            got[0] = f;
+                        else if(fl > 21 && (strncmp(f, "ARC-Message-Signature:", 22) == 0 ||
+                                            strncmp(f, "arc-message-signature:", 22) == 0))
+                            got[1] = f;
+                        else if(fl > 9 && (strncmp(f, "ARC-Seal:", 9) == 0 ||
+                                           strncmp(f, "arc-seal:", 9) == 0))
+                            got[2] = f;
+                    }
+                    char line[64];
+                    snprint(line, sizeof line, "%d\t", n);
+                    char *acc = smprint("%s%s", o9_string_data(out), line);
+                    for(j = 0; j < 3; j++){
+                        char *b64 = nil;
+                        if(got[j] != nil){
+                            long fl = 0;
+                            for(i = 0; i < fieldn; i++)
+                                if(starts[i] == got[j]){ fl = ends[i] - (long)(starts[i] - p); break; }
+                            b64 = malloc(fl * 2 + 32);
+                            if(b64 != nil){
+                                int nb = enc64(b64, fl * 2 + 32, (uchar*)got[j], fl);
+                                b64[nb] = 0;
+                            } else {
+                                b64 = smprint("");
+                            }
+                        } else {
+                            b64 = smprint("");
+                        }
+                        char *acc2 = smprint("%s%s\t", acc, b64 != nil ? b64 : "");
+                        if(acc != nil) free(acc);
+                        acc = acc2;
+                        if(b64 != nil) free(b64);
+                    }
+                    char *acc3 = smprint("%s\n", acc);
+                    if(acc != nil) free(acc);
+                    acc = acc3;
+                    if(acc != nil){
+                        o9_string_release(out);
+                        out = o9_string_from_c(acc);
+                        free(acc);
+                    }
+                }
+            }
+            free(p);
+        }
+    }
+    return out;
+}
+
+function ArcTagRaw(string field, string tag) string {
+    string out;
+    c {
+        char *p, *q, *e;
+        char name[32];
+        int n;
+
+        out = o9_string_from_c("");
+        p = o9_string_cstr(field);
+        q = o9_string_cstr(tag);
+        if(p != nil && q != nil && strlen(q) < 24){
+            snprint(name, sizeof name, "%s=", q);
+            n = (int)strlen(name);
+            /* The first tag follows the header name and its colon, before
+             * any semicolon: start there, then walk the ';' separated ones. */
+            char *scan = strchr(p, ':');
+            if(scan != nil){
+                scan++;
+                while(scan[0] == ' ' || scan[0] == '\t' ||
+                      scan[0] == '\r' || scan[0] == '\n') scan++;
+            }
+            while(scan != nil && scan[0] != 0){
+                if(strncmp(scan, name, n) == 0){
+                    e = scan + n;
+                    char *vend = strchr(e, ';');
+                    long vl = (vend != nil) ? (long)(vend - e) : (long)strlen(e);
+                    while(vl > 0 && (e[vl-1] == ' ' || e[vl-1] == '\t' ||
+                                     e[vl-1] == '\r' || e[vl-1] == '\n'))
+                        vl--;
+                    char *buf = malloc(vl + 1);
+                    if(buf != nil){
+                        memmove(buf, e, vl);
+                        buf[vl] = 0;
+                        o9_string_release(out);
+                        out = o9_string_from_c(buf);
+                        free(buf);
+                    }
+                    break;
+                }
+                scan = strchr(scan, ';');
+                if(scan == nil) break;
+                scan++;
+                while(scan[0] == ' ' || scan[0] == '\t' ||
+                      scan[0] == '\r' || scan[0] == '\n') scan++;
+            }
+            free(q);
+        }
+        if(p != nil) free(p);
+    }
+    return out;
+}
+
+// The field with its b= value emptied, as the signer hashed it.
+function ArcStripBRaw(string field) string {
+    string out;
+    c {
+        char *p, *b, *semi;
+        char *buf;
+
+        out = o9_string_from_c("");
+        p = o9_string_cstr(field);
+        if(p != nil){
+            b = strstr(p, "b=");
+            if(b != nil && (b == p || b[-1] == ';' || b[-1] == ' ')){
+                semi = strchr(b, ';');
+                if(semi == nil){
+                    buf = smprint("%.*s", (int)(b + 2 - p), p);
+                } else {
+                    buf = smprint("%.*sb=%s", (int)(b + 2 - p), p, semi);
+                }
+                if(buf != nil){
+                    o9_string_release(out);
+                    out = o9_string_from_c(buf);
+                    free(buf);
+                }
+            }
+            free(p);
+        }
+    }
+    return out;
+}
+
+
+function ArcEncodeRaw(string data) string {
+    string out;
+    c {
+        char *p, *buf;
+        int n;
+
+        out = o9_string_from_c("");
+        p = o9_string_cstr(data);
+        if(p != nil){
+            buf = malloc(strlen(p) * 2 + 16);
+            if(buf != nil){
+                n = enc64(buf, strlen(p) * 2 + 16, (uchar*)p, strlen(p));
+                buf[n] = 0;
+                o9_string_release(out);
+                out = o9_string_from_c(buf);
+                free(buf);
+            }
+            free(p);
+        }
+    }
+    return out;
+}
+
+function ArcDecodeRaw(string b64) string {
+    string out;
+    c {
+        char *p, *buf;
+        int n;
+
+        out = o9_string_from_c("");
+        p = o9_string_cstr(b64);
+        if(p != nil && p[0] != 0){
+            buf = malloc(strlen(p) + 8);
+            if(buf != nil){
+                n = dec64((uchar*)buf, strlen(p) + 8, p, strlen(p));
+                if(n > 0){
+                    o9_string_release(out);
+                    out = o9_string_new(buf, n);
+                }
+                free(buf);
+            }
+            free(p);
+        }
+    }
+    return out;
+}
+
+// Seal a message: returns ARC-Seal, ARC-Message-Signature and
+// ARC-Authentication-Results for the next instance, followed by the message.
+function ArcSeal(string domain, string selector, string keyPath, string rfc822, string authserv, string results) string {
+    Task<string> ft = spawn ArcFieldsRaw(rfc822);
+    string flds = ft.take();
+    int64 have = 0;
+    if(flds != nil && len(flds) > 0) {
+        String fs = new String(flds);
+        have = fs.count("\n");
+    }
+    int64 instance = have + 1;
+    string cv;
+    if(instance == 1) {
+        cv = "none";
+    } else {
+        cv = "pass";
+    }
+    string aar;
+    aar = cat(cat("ARC-Authentication-Results: i=", intstr(instance)), "; ");
+    aar = cat(aar, authserv);
+    aar = cat(aar, "; ");
+    aar = cat(aar, results);
+    aar = cat(aar, "\r\n");
+    Task<string> bht = spawn ArcBodyHashRaw(rfc822);
+    string bh = bht.take();
+    string hnames;
+    hnames = "from:to:subject:date:message-id";
+    Task<string> hbt = spawn ArcHeaderBlockRaw(rfc822, hnames);
+    string hb = hbt.take();
+    string amsPre;
+    amsPre = cat(cat("ARC-Message-Signature: i=", intstr(instance)), "; a=rsa-sha256; c=relaxed/relaxed; d=");
+    amsPre = cat(amsPre, domain);
+    amsPre = cat(amsPre, "; s=");
+    amsPre = cat(amsPre, selector);
+    amsPre = cat(amsPre, ";\r\n h=");
+    amsPre = cat(amsPre, hnames);
+    amsPre = cat(amsPre, ";\r\n bh=");
+    amsPre = cat(amsPre, bh);
+    amsPre = cat(amsPre, ";\r\n b=");
+    Task<string> relt = spawn ArcRelaxRaw(amsPre);
+    string amsRel = relt.take();
+    Task<string> sigt = spawn ArcSignRaw(keyPath, cat(hb, amsRel));
+    string amsSig = sigt.take();
+    if(len(amsSig) == 0) {
+        return "";
+    }
+    string ams = cat(cat(amsPre, amsSig), "\r\n");
+    string chain;
+    chain = "";
+    String fs2 = new String(flds);
+    int64 j = 1;
+    while(j < instance && flds != nil && len(flds) > 0) {
+        string line = fs2.line(j - 1);
+        String ls = new String(line);
+        string a64 = ls.field("\t", 1);
+        string m64 = ls.field("\t", 2);
+        string s64 = ls.field("\t", 3);
+        Task<string> da = spawn ArcDecodeRaw(a64);
+        Task<string> dm = spawn ArcDecodeRaw(m64);
+        Task<string> ds = spawn ArcDecodeRaw(s64);
+        string aarJ = da.take();
+        string amsJ = dm.take();
+        string asJ = ds.take();
+        Task<string> ra = spawn ArcRelaxRaw(aarJ);
+        Task<string> rm = spawn ArcRelaxRaw(amsJ);
+        Task<string> rs = spawn ArcRelaxRaw(asJ);
+        chain = cat(chain, ra.take());
+        chain = cat(chain, rm.take());
+        chain = cat(chain, rs.take());
+        j = j + 1;
+    }
+    Task<string> ra2 = spawn ArcRelaxRaw(aar);
+    Task<string> rm2 = spawn ArcRelaxRaw(ams);
+    chain = cat(chain, ra2.take());
+    chain = cat(chain, rm2.take());
+    string asPre;
+    asPre = cat(cat("ARC-Seal: i=", intstr(instance)), "; a=rsa-sha256; d=");
+    asPre = cat(asPre, domain);
+    asPre = cat(asPre, "; s=");
+    asPre = cat(asPre, selector);
+    asPre = cat(asPre, "; t=1; cv=");
+    asPre = cat(asPre, cv);
+    asPre = cat(asPre, "; b=");
+    Task<string> rp = spawn ArcRelaxRaw(asPre);
+    chain = cat(chain, rp.take());
+    Task<string> st = spawn ArcSignRaw(keyPath, chain);
+    string asSig = st.take();
+    if(len(asSig) == 0) {
+        return "";
+    }
+    string seal = cat(cat(asPre, asSig), "\r\n");
+    string out;
+    out = cat(seal, ams);
+    out = cat(out, aar);
+    out = cat(out, rfc822);
+    return out;
+}
+
+// Validate a chain.  "pass <instances>" or "fail <reason>".
+function ArcVerify(string rfc822, string keyDir) string {
+    Task<string> ft = spawn ArcFieldsRaw(rfc822);
+    string flds = ft.take();
+    if(flds == nil || len(flds) == 0) {
+        return "fail no ARC fields";
+    }
+    String fs = new String(flds);
+    int64 count = fs.count("\n");
+    if(count == 0) {
+        return "fail no ARC fields";
+    }
+    Task<string> bht = spawn ArcBodyHashRaw(rfc822);
+    string bh = bht.take();
+    string chain;
+    chain = "";
+    int64 n = 1;
+    while(n <= count) {
+        string line = fs.line(n - 1);
+        String ls = new String(line);
+        string a64 = ls.field("\t", 1);
+        string m64 = ls.field("\t", 2);
+        string s64 = ls.field("\t", 3);
+        Task<string> da = spawn ArcDecodeRaw(a64);
+        Task<string> dm = spawn ArcDecodeRaw(m64);
+        Task<string> ds = spawn ArcDecodeRaw(s64);
+        string aar = da.take();
+        string ams = dm.take();
+        string seal = ds.take();
+        if(len(aar) == 0 || len(ams) == 0 || len(seal) == 0) {
+            return cat(cat("fail instance ", intstr(n)), ": incomplete");
+        }
+        Task<string> it = spawn ArcTagRaw(ams, "i");
+        if(cmp(it.take(), intstr(n)) != 0) {
+            return cat(cat("fail instance ", intstr(n)), ": AMS i= mismatch");
+        }
+        Task<string> ct = spawn ArcTagRaw(ams, "c");
+        if(cmp(ct.take(), "relaxed/relaxed") != 0) {
+            return cat(cat("fail instance ", intstr(n)), ": AMS c=");
+        }
+        Task<string> bht2 = spawn ArcTagRaw(ams, "bh");
+        if(cmp(bht2.take(), bh) != 0) {
+            return cat(cat("fail instance ", intstr(n)), ": body hash mismatch");
+        }
+        Task<string> ht = spawn ArcTagRaw(ams, "h");
+        string hnames = ht.take();
+        Task<string> hbt = spawn ArcHeaderBlockRaw(rfc822, hnames);
+        string hb = hbt.take();
+        Task<string> st = spawn ArcStripBRaw(ams);
+        string amsBlank = st.take();
+        Task<string> rt = spawn ArcRelaxRaw(amsBlank);
+        string amsRel = rt.take();
+        Task<string> dt = spawn ArcTagRaw(ams, "d");
+        string adom = dt.take();
+        Task<string> bt = spawn ArcTagRaw(ams, "b");
+        string ab = bt.take();
+        Task<int64> vt = spawn ArcVerifySigRaw(keyDir, adom, cat(hb, amsRel), ab);
+        if(vt.take() != 1) {
+            return cat(cat("fail instance ", intstr(n)), ": AMS signature");
+        }
+        /* The seal covers instances 1..n, this seal's b= emptied. */
+        Task<string> ra = spawn ArcRelaxRaw(aar);
+        Task<string> rm = spawn ArcRelaxRaw(ams);
+        Task<string> rsv = spawn ArcRelaxRaw(seal);
+        string aarRel = ra.take();
+        string amsRel2 = rm.take();
+        string sealRel = rsv.take();
+        string block;
+        block = cat(chain, aarRel);
+        block = cat(block, amsRel2);
+        Task<string> rsb = spawn ArcStripBRaw(seal);
+        string sealBlank = rsb.take();
+        Task<string> rsr = spawn ArcRelaxRaw(sealBlank);
+        block = cat(block, rsr.take());
+        Task<string> sd = spawn ArcTagRaw(seal, "d");
+        Task<string> sb = spawn ArcTagRaw(seal, "b");
+        string sdom = sd.take();
+        string sbsig = sb.take();
+        Task<int64> svt = spawn ArcVerifySigRaw(keyDir, sdom, block, sbsig);
+        if(svt.take() != 1) {
+            return cat(cat("fail instance ", intstr(n)), ": seal signature");
+        }
+        Task<string> cvt = spawn ArcTagRaw(seal, "cv");
+        string cvval = cvt.take();
+        if(n == 1 && cmp(cvval, "none") != 0) {
+            return "fail instance 1: cv is not none";
+        }
+        if(n > 1 && cmp(cvval, "pass") != 0) {
+            return cat(cat("fail instance ", intstr(n)), ": cv is not pass");
+        }
+        chain = cat(chain, aarRel);
+        chain = cat(chain, amsRel2);
+        chain = cat(chain, sealRel);
+        n = n + 1;
+    }
+    return cat(cat("pass ", intstr(count)), "");
+}

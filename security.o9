@@ -1,5 +1,6 @@
 import "stdlib/process.o9";
 import "stdlib/string.o9";
+import "arc.o9";
 
 // ====================================================================
 // o9mail Security Suite: DKIM (RFC 6376), SPF (RFC 7208), DMARC (RFC 7489)
