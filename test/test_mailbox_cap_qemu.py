@@ -193,10 +193,12 @@ def tls_stage(guest, cert_a, key_a, cert_b, key_b, eml):
               "/tmp/o9tls-%s -s 10.0.2.15 -p 9999 -d cirno sender@cirno "
               "alice@cirno %s" % (KEY, name, eml))
 
-    def deliver(name, port, pin="", policy=""):
+    def deliver(name, port, pin="", policy="", trust=""):
         prefix = ""
         if policy:
             prefix = "O9MAIL_TLS_POLICY=%s " % policy
+        if trust:
+            prefix = prefix + "O9MAIL_TLS_TRUST=%s " % trust
         pinarg = ""
         if pin:
             pinarg = "-pin %s " % pin
@@ -224,7 +226,8 @@ def tls_stage(guest, cert_a, key_a, cert_b, key_b, eml):
     stub.stop()
     if stub.messages:
         fail("b: a mismatched certificate still delivered the message")
-    guest("echo cap-tls-b-pin `{grep -c 'pinned certificate' /tmp/o9tls-b.log}")
+    guest("echo cap-tls-b-trust `{grep -c 'no trusted certificate' "
+          "/tmp/o9tls-b.log}")
 
     # c: no STARTTLS under a require policy, refused and queued
     stub = smtp_stub.SmtpStub(0, offer_starttls=False).start()
@@ -244,6 +247,28 @@ def tls_stage(guest, cert_a, key_a, cert_b, key_b, eml):
         fail("d: stub received %d messages, want 1" % len(stub.messages))
     if stub.messages[0]["tls"]:
         fail("d: opportunistic delivery used TLS unexpectedly")
+
+    # e: a trust store verifies the peer without a per-run pin
+    guest("mkdir /tmp/trust.d")
+    guest("cp /tmp/o9mail/trust-a.pin /tmp/trust.d/a.pin")
+    stub = smtp_stub.SmtpStub(0, cert_a, key_a, offer_starttls=True).start()
+    queue("e")
+    deliver("e", stub.port, trust="/tmp/trust.d")
+    stub.stop()
+    if len(stub.messages) != 1:
+        fail("e: the trust store delivered %d messages, want 1"
+             % len(stub.messages))
+    guest("echo cap-tls-e-verified `{grep -c 'tls verified' /tmp/o9tls-e.log}")
+
+    # f: a certificate outside the trust store is refused
+    stub = smtp_stub.SmtpStub(0, cert_b, key_b, offer_starttls=True).start()
+    queue("f")
+    deliver("f", stub.port, trust="/tmp/trust.d")
+    stub.stop()
+    if stub.messages:
+        fail("f: a certificate outside the trust store still delivered")
+    guest("echo cap-tls-f-log `{grep -c 'no trusted certificate' "
+          "/tmp/o9tls-f.log}")
 
     print("TLS STAGE PASS")
 
@@ -1131,11 +1156,19 @@ def main():
                 for line, why in (
                         ("cap-tls-a-left 0",
                          "a pinned TLS delivery left the entry queued"),
+                        ("cap-tls-e-left 0",
+                         "a trust-store delivery left the entry queued"),
+                        ("cap-tls-e-verified 1",
+                         "a trust-store delivery was not reported as verified"),
+                        ("cap-tls-f-left 1",
+                         "an untrusted certificate dropped the entry"),
+                        ("cap-tls-f-log 1",
+                         "an untrusted certificate was not reported"),
                         ("cap-tls-a-verified 1",
                          "a verified TLS delivery was not reported"),
                         ("cap-tls-b-left 1",
                          "a mismatched certificate dropped the entry"),
-                        ("cap-tls-b-pin 1",
+                        ("cap-tls-b-trust 1",
                          "a mismatched certificate was not reported"),
                         ("cap-tls-c-left 1",
                          "a peer without STARTTLS dropped the entry under a "

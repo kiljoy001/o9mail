@@ -178,7 +178,7 @@ and the assertion that proves the slice.
 - Work: in `smtpclient.o9`, verify the peer chain against a trust store (or a DANE answer), add `-requiretls`/`O9MAIL_TLS_POLICY=require|opportunistic`, refuse to send in clear text when the policy is `require`, record the TLS result in the queue state and in a `Received` comment.
 - Test: extend `test/test_mailbox_cap_qemu.py` with a host-side stub SMTP server on `10.0.2.2` (the same host-probe pattern as `auth_wire`): one run presents a wrong certificate and must produce `451` with the message still queued, one presents no STARTTLS and must be refused under `require`, one presents the right certificate and must deliver.
 - Done when: both refusal cases leave the entry queued and the delivery case passes, on a run where the stub's certificate is self-signed.
-- Status 2026-11-30: the policy, the pin check and the TLS result reporting are in (`b652230`). **Still missing: trust-store and DANE/TLSA verification of an unpinned peer**, so `require` without a pin refuses a downgrade but does not authenticate the peer; that work stays open here.
+- Status 2026-11-30: the policy, the pin check and the TLS result reporting (`b652230`) plus a trust store (`O9MAIL_TLS_TRUST`: one thumbprint file or a directory of them, checked without a per-run pin, with a peer outside the store refused) are in. **Still missing: DANE/TLSA**, which would let the recipient domain's DNS name the certificate instead of a hand-maintained store.
 
 **P0.2 MX failover, NULL MX, implicit MX, IPv6 transport**
 - Why: `smtpclient.o9:250-300` uses only the lowest-preference host, and both sides are IPv4-only (section 2.1).

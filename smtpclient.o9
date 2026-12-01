@@ -377,6 +377,7 @@ function SmtpDeliverHostRaw(string host, int64 port, string localDomain, string 
     c {
         char *c_host, *c_from, *c_to, *c_body, *c_path, *c_dom, *c_pin;
         char *c_policy;
+        char *c_trust;
         int tls_require;
         int tls_active;
         char target_host[256];
@@ -401,6 +402,7 @@ function SmtpDeliverHostRaw(string host, int64 port, string localDomain, string 
         /* Outbound policy: "require" refuses a peer that offers no STARTTLS.
          * A pin file already implies that, so the two are independent. */
         tls_require = 0;
+        c_trust = getenv("O9MAIL_TLS_TRUST");
         c_policy = getenv("O9MAIL_TLS_POLICY");
         if(c_policy != nil &&
            (strcmp(c_policy, "require") == 0 || strcmp(c_policy, "REQUIRE") == 0))
@@ -643,16 +645,57 @@ function SmtpDeliverHostRaw(string host, int64 port, string localDomain, string 
                         }
                         fd = tfd;
                         tls_active = 1;
-                        if(c_pin != nil && c_pin[0] != 0){
-                            Thumbprint *thumb;
-                            int pinned;
+                        /* Verify the peer against a trust store: the -pin
+                         * file and/or O9MAIL_TLS_TRUST, which may name one
+                         * thumbprint file or a directory of them.  When a
+                         * store is configured, an unknown peer is refused. */
+                        if((c_pin != nil && c_pin[0] != 0) ||
+                           (c_trust != nil && c_trust[0] != 0)){
+                            int trusted = 0;
 
-                            thumb = initThumbprints(c_pin, nil, "x509");
-                            pinned = thumb != nil && okCertificate(conn.cert, conn.certlen, thumb);
-                            if(thumb != nil)
-                                freeThumbprints(thumb);
-                            if(!pinned){
-                                err_msg = smprint("451 4.7.0 no pinned certificate for %s (%r)", target_host);
+                            if(c_pin != nil && c_pin[0] != 0){
+                                Thumbprint *thumb;
+                                thumb = initThumbprints(c_pin, nil, "x509");
+                                if(thumb != nil && okCertificate(conn.cert, conn.certlen, thumb))
+                                    trusted = 1;
+                                if(thumb != nil)
+                                    freeThumbprints(thumb);
+                            }
+                            if(!trusted && c_trust != nil && c_trust[0] != 0){
+                                Dir *ds = dirstat(c_trust);
+                                int isdir = ds != nil && (ds->mode & DMDIR);
+                                if(ds != nil)
+                                    free(ds);
+                                if(isdir){
+                                    int dfd = open(c_trust, OREAD);
+                                    Dir *ents = nil;
+                                    int dn = dfd >= 0 ? dirreadall(dfd, &ents) : -1;
+                                    int k;
+                                    if(dfd >= 0) close(dfd);
+                                    for(k = 0; k < dn && !trusted; k++){
+                                        char ep[1400];
+                                        Thumbprint *thumb;
+                                        if(ents[k].mode & DMDIR)
+                                            continue;
+                                        snprint(ep, sizeof ep, "%s/%s", c_trust, ents[k].name);
+                                        thumb = initThumbprints(ep, nil, "x509");
+                                        if(thumb != nil && okCertificate(conn.cert, conn.certlen, thumb))
+                                            trusted = 1;
+                                        if(thumb != nil)
+                                            freeThumbprints(thumb);
+                                    }
+                                    if(ents != nil) free(ents);
+                                } else {
+                                    Thumbprint *thumb;
+                                    thumb = initThumbprints(c_trust, nil, "x509");
+                                    if(thumb != nil && okCertificate(conn.cert, conn.certlen, thumb))
+                                        trusted = 1;
+                                    if(thumb != nil)
+                                        freeThumbprints(thumb);
+                                }
+                            }
+                            if(!trusted){
+                                err_msg = smprint("451 4.7.0 no trusted certificate for %s (%r)", target_host);
                                 close(tfd);
                                 fd = -1;
                                 if(conn.cert != nil) free(conn.cert);
@@ -660,7 +703,8 @@ function SmtpDeliverHostRaw(string host, int64 port, string localDomain, string 
                                 goto deliver_finish;
                             }
                         }
-                        if(c_pin != nil && c_pin[0] != 0)
+                        if((c_pin != nil && c_pin[0] != 0) ||
+                           (c_trust != nil && c_trust[0] != 0))
                             print("smtpout: tls verified %s\n", target_host);
                         else
                             print("smtpout: tls unverified %s\n", target_host);
