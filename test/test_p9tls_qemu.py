@@ -99,7 +99,7 @@ def main():
                     for off in range(0, len(line), 8):
                         proc.stdin.write(line[off:off + 8])
                         proc.stdin.flush()
-                        time.sleep(0.005)
+                        time.sleep(0.008)
                     if line.endswith(b"\n"):
                         time.sleep(0.05)
                 if console.expect([marker + "\r\nterm% ", marker + "\nterm% "],
@@ -253,25 +253,65 @@ def main():
 
                 # More concurrent mounts than the old 60-slot table had: every
                 # connection needs its own fid space, or two mounts collide.
-                guest("for(i in `{awk 'BEGIN{for(i=1;i<=62;i++)print i}'}) { "
-                      "mkdir /tmp/mm$i; srv tcp!10.0.2.15!2569 pm$i; "
-                      "mount /srv/pm$i /tmp/mm$i; "
-                      "echo $i `{cat /tmp/mm$i/clone} >>/tmp/many }; "
-                      "echo P9-MANY `{wc -l < /tmp/many}")
+                # Each clone allocates a mailfs session and the appuser pool
+                # caps at 128, so a pass keeps its sessions only long enough to
+                # show they are distinct, then closes them.  The body lives in
+                # an rc script: a 300-character command line loses characters
+                # on this console while 30 mounts are starting.
+                guest("rm -f /tmp/many.rc")
+                for line in (
+                        "mode=$1",
+                        "shift",
+                        "for(i in $*){",
+                        "switch($mode){",
+                        "case mk",
+                        "mkdir /tmp/mm$i",
+                        "srv tcp!10.0.2.15!2569 pm$i >/dev/null >[2=1]",
+                        "mount /srv/pm$i /tmp/mm$i >/dev/null >[2=1]",
+                        "id=`{cat /tmp/mm$i/clone}",
+                        "echo $i $id >>/tmp/many",
+                        "echo $id >/tmp/mm$i.id",
+                        "case again",
+                        "id=`{cat /tmp/mm$i/clone}",
+                        "echo $i $id >>/tmp/many2",
+                        "echo $id >/tmp/mm$i.id2",
+                        "case close",
+                        "id=`{cat /tmp/mm$i.id}",
+                        "echo close >/tmp/mm$i/$id/ctl",
+                        "case close2",
+                        "id=`{cat /tmp/mm$i.id2}",
+                        "echo close >/tmp/mm$i/$id/ctl",
+                        "}",
+                        "}"):
+                    guest("echo '%s' >>/tmp/many.rc" % line)
+                guest("cat /tmp/many.rc")
+                guest("rc /tmp/many.rc mk `{seq 1 31}; echo P9-MANYA "
+                      "`{wc -l < /tmp/many}", timeout=180)
+                guest("rc /tmp/many.rc mk `{seq 32 62}; echo P9-MANY 62 "
+                      "`{wc -l < /tmp/many}", timeout=180)
                 guest("echo P9-MANYIDS `{awk '{print $2}' /tmp/many | "
                       "sort -u | wc -l}")
-                guest("for(i in `{awk 'BEGIN{for(i=1;i<=62;i++)print i}'}) { "
-                      "echo $i `{cat /tmp/mm$i/clone >[2=1]} >>/tmp/many2 }; "
-                      "echo P9-MANY2 `{wc -l < /tmp/many2}")
+                guest("rc /tmp/many.rc close `{seq 1 62}; echo P9-CLOSED",
+                      timeout=180)
+                # A second pass over the same live mounts: each must still
+                # reach its own session after every mount has attached.
+                guest("rc /tmp/many.rc again `{seq 1 31}; echo P9-MANY2A "
+                      "`{wc -l < /tmp/many2}", timeout=180)
+                guest("rc /tmp/many.rc again `{seq 32 62}; echo P9-MANY2 62 "
+                      "`{wc -l < /tmp/many2}", timeout=180)
                 guest("echo P9-MANY2IDS `{awk '{print $2}' /tmp/many2 | "
                       "sort -u | wc -l}")
+                guest("rc /tmp/many.rc close2 `{seq 1 62}; echo P9-CLOSED2",
+                      timeout=180)
 
                 # A client killed with a request in flight must give the turn
                 # back.  Unlock runs Argon2id (64 MiB, 3 passes), so the proxy
                 # connection sits waiting on the server for hundreds of
-                # milliseconds: kill it there, then the next mount must work
-                # and must skip the reply that finally arrives for the dead
-                # request.
+                # milliseconds.  A second mount's request is started behind it:
+                # while that probe is still blocked the turn is provably held,
+                # so the kill lands mid-request; after the kill the probe must
+                # finish, which also means the dead request's reply was
+                # skipped.
                 guest("mkdir /tmp/mkill")
                 guest("srv tcp!10.0.2.15!2569 pkill")
                 guest("mount /srv/pkill /tmp/mkill >/tmp/mkill.log >[2=1] & "
@@ -282,14 +322,50 @@ def main():
                 guest("/tmp/mail-respond respond alice $n $e "
                       "/tmp/mkill/$kc/challenge.tab /tmp/resp-kill.tab")
                 guest("cat /tmp/resp-kill.tab >/tmp/mkill/$kc/response.tab")
+                guest("mkdir /tmp/mprobe")
+                guest("srv tcp!10.0.2.15!2569 pprobe")
+                guest("mount /srv/pprobe /tmp/mprobe >/tmp/mprobe.log >[2=1] & "
+                      "echo $apid >/tmp/mprobe.pid")
+                guest("sleep 2")
+                # Time one unlock (Argon2id, 64 MiB, 3 passes) so the probe
+                # window is a fraction of the real cost rather than a guess.
+                t0 = time.time()
+                guest("echo correct-passphrase-123 "
+                      ">/tmp/mkill/$kc/view/unlock", timeout=60)
+                unlock_s = time.time() - t0
+                guest("echo lock >/tmp/mkill/$kc/view/lock", timeout=60)
+                delay = max(0.05, min(0.2, unlock_s / 4.0))
+                print("P9-UNLOCK-SECONDS %.2f probe-delay %.2f"
+                      % (unlock_s, delay))
                 guest("cat /tmp/proxy.log")
                 guest("kpid=`{awk '/client/ {p=$NF} END{print p}' "
                       "/tmp/proxy.log}; echo P9-KILLPID $kpid")
-                guest("echo correct-passphrase-123 >/tmp/mkill/$kc/view/unlock "
-                      ">[2=1] & echo P9-UNLOCKING")
-                guest("sleep 0.1")
-                guest("echo kill >/proc/$kpid/ctl; echo P9-KILLED")
+                # The script holds the turn with the unlock, checks that the
+                # probe is still waiting behind it (so the kill lands while the
+                # request is out), then kills the connection.
+                guest("rm -f /tmp/probe.rc")
+                guest("echo 'held=0' >>/tmp/probe.rc")
+                guest("echo 'for(a in 1 2 3){' >>/tmp/probe.rc")
+                guest("echo 'if(~ $held 0){' >>/tmp/probe.rc")
+                guest("echo 'rm -f /tmp/probe.out' >>/tmp/probe.rc")
+                guest("echo 'echo correct-passphrase-123 >/tmp/mkill/$1/view/"
+                      "unlock >[2=1] &' >>/tmp/probe.rc")
+                guest("echo 'sleep $3' >>/tmp/probe.rc")
+                guest("echo 'cat /tmp/mprobe/clone >>/tmp/probe.out >[2=1] &' "
+                      ">>/tmp/probe.rc")
+                guest("echo 'sleep $3' >>/tmp/probe.rc")
+                guest("echo 'if(! test -s /tmp/probe.out){ held=1 }' "
+                      ">>/tmp/probe.rc")
+                guest("echo 'sleep 1' >>/tmp/probe.rc")
+                guest("echo '}' >>/tmp/probe.rc")
+                guest("echo '}' >>/tmp/probe.rc")
+                guest("echo 'echo P9-HELD $held' >>/tmp/probe.rc")
+                guest("echo 'if(~ $held 1){ echo kill >/proc/$2/ctl; "
+                      "echo P9-KILLED }' >>/tmp/probe.rc")
+                guest("cat /tmp/probe.rc")
+                guest("rc /tmp/probe.rc $kc $kpid $delay")
                 guest("sleep 2")
+                guest("echo P9-PROBE-AFTER `{cat /tmp/probe.out >[2=1]}")
                 guest("mkdir /tmp/mafter")
                 guest("srv tcp!10.0.2.15!2569 pafter")
                 guest("mount /srv/pafter /tmp/mafter >/tmp/mafter.log >[2=1] & "
@@ -348,23 +424,39 @@ def main():
                 if re.search(r"(?m)^P9-PLAINCLONE \d+\r?$", transcript):
                     failures.append(
                         "a plaintext client still got a 9P session")
-                if not has_line("P9-MANY 62"):
+                if not has_line("P9-MANYA 31"):
+                    failures.append(
+                        "the first batch of concurrent mounts lost sessions")
+                if not has_line("P9-MANY 62 62"):
                     failures.append(
                         "not every one of 62 concurrent mounts got a session")
                 if not has_line("P9-MANYIDS 62"):
                     failures.append(
                         "concurrent mounts shared a 9P session")
-                if not has_line("P9-MANY2 62"):
+                if not has_line("P9-MANY2A 31"):
+                    failures.append(
+                        "the second pass lost sessions in its first batch")
+                if not has_line("P9-MANY2 62 62"):
                     failures.append(
                         "a second pass over 62 live mounts lost sessions")
                 if not has_line("P9-MANY2IDS 62"):
                     failures.append(
                         "62 live mounts shared a 9P session")
+                if not has_line("P9-CLOSED2"):
+                    failures.append("closing the sessions failed")
                 if re.search(r"(?m)^P9-KILLCID (\d+)\r?$",
                              transcript) is None:
                     failures.append("the kill case got no 9P session")
+                if not has_line("P9-HELD 1"):
+                    failures.append(
+                        "the kill case never caught a request in flight")
                 if not has_line("P9-KILLED"):
                     failures.append("the kill case never killed its client")
+                if re.search(r"(?m)^P9-PROBE-AFTER \d+\r?$",
+                             transcript) is None:
+                    failures.append(
+                        "a client waiting behind the killed one never got "
+                        "the turn")
                 if re.search(r"(?m)^P9-AFTERCLONE (\d+)\r?$",
                              transcript) is None:
                     failures.append(

@@ -517,6 +517,91 @@ def p9tls_stage(guest):
     auth_and_read("/tmp/pxmnt", "a")
     auth_and_read("/tmp/pxmnt2", "b")
 
+    # More concurrent mounts than the old 60-slot fid table: every connection
+    # needs its own fid space.  Each clone allocates a mailfs session and the
+    # appuser pool caps at 128, so the sessions are closed again afterwards.
+    # The loop body is an rc script: a 300-character command line loses
+    # characters on this console while 30 mounts are starting.
+    guest("rm -f /tmp/p9many.rc")
+    for line in (
+            "mode=$1",
+            "shift",
+            "for(i in $*){",
+            "switch($mode){",
+            "case mk",
+            "mkdir /tmp/pm$i",
+            "srv tcp!10.0.2.15!2569 q$i >/dev/null >[2=1]",
+            "mount /srv/q$i /tmp/pm$i >/dev/null >[2=1]",
+            "id=`{cat /tmp/pm$i/clone}",
+            "echo $i $id >>/tmp/p9many",
+            "echo $id >/tmp/pm$i.id",
+            "case close",
+            "id=`{cat /tmp/pm$i.id}",
+            "echo close >/tmp/pm$i/$id/ctl",
+            "}",
+            "}"):
+        guest("echo '%s' >>/tmp/p9many.rc" % line)
+    guest("rc /tmp/p9many.rc mk `{seq 1 31}; echo cap-p9-manya "
+          "`{wc -l < /tmp/p9many}", timeout=240)
+    guest("rc /tmp/p9many.rc mk `{seq 32 62}; echo cap-p9-many 62 "
+          "`{wc -l < /tmp/p9many}", timeout=240)
+    guest("echo cap-p9-manyids `{awk '{print $2}' /tmp/p9many | "
+          "sort -u | wc -l}")
+    guest("rc /tmp/p9many.rc close `{seq 1 62}; echo cap-p9-manyclosed",
+          timeout=240)
+
+    # A client killed with its request outstanding must give the turn back.
+    # A probe mount's clone is started behind the unlock; while that probe is
+    # blocked the turn is provably held, so the kill lands mid-request, and
+    # after the kill the probe must finish (which also proves the dead
+    # request's reply was skipped).
+    guest("mkdir /tmp/pxkill")
+    guest("srv tcp!10.0.2.15!2569 qkill")
+    guest("mount /srv/qkill /tmp/pxkill >/tmp/pxkill.log >[2=1] & "
+          "echo $apid >/tmp/pxkill.pid")
+    guest("sleep 2")
+    guest("kc=0; kc=`{cat /tmp/pxkill/clone}; echo cap-p9-killcid $kc")
+    guest("echo auth alice >/tmp/pxkill/$kc/ctl")
+    guest("/tmp/mail-respond respond alice $n $e "
+          "/tmp/pxkill/$kc/challenge.tab /tmp/cap-p9-resp-kill.tab")
+    guest("cat /tmp/cap-p9-resp-kill.tab >/tmp/pxkill/$kc/response.tab")
+    guest("mkdir /tmp/pxprobe")
+    guest("srv tcp!10.0.2.15!2569 qprobe")
+    guest("mount /srv/qprobe /tmp/pxprobe >/tmp/pxprobe.log >[2=1] & "
+          "echo $apid >/tmp/pxprobe.pid")
+    guest("sleep 2")
+    t0 = time.time()
+    guest("echo correct-passphrase-123 >/tmp/pxkill/$kc/view/unlock", timeout=90)
+    unlock_s = time.time() - t0
+    guest("echo lock >/tmp/pxkill/$kc/view/lock", timeout=90)
+    delay = max(0.05, min(0.2, unlock_s / 4.0))
+    print("cap-p9-unlock-seconds %.2f probe-delay %.2f" % (unlock_s, delay))
+    guest("cat /tmp/cap-9pmux.log")
+    guest("kpid=`{awk '/client/ {p=$NF} END{print p}' "
+          "/tmp/cap-9pmux.log}; echo cap-p9-killpid $kpid")
+    guest("rm -f /tmp/p9probe.rc")
+    for line in (
+            "held=0",
+            "for(a in 1 2 3){",
+            "if(~ $held 0){",
+            "rm -f /tmp/p9probe.out",
+            "echo correct-passphrase-123 >/tmp/pxkill/$1/view/unlock "
+            ">[2=1] &",
+            "sleep $3",
+            "cat /tmp/pxprobe/clone >>/tmp/p9probe.out >[2=1] &",
+            "sleep $3",
+            "if(! test -s /tmp/p9probe.out){ held=1 }",
+            "sleep 1",
+            "}",
+            "}",
+            "echo cap-p9-held $held",
+            "if(~ $held 1){ echo kill >/proc/$2/ctl; echo cap-p9-killed }"):
+        guest("echo '%s' >>/tmp/p9probe.rc" % line)
+    guest("cat /tmp/p9probe.rc")
+    guest("rc /tmp/p9probe.rc $kc $kpid $delay")
+    guest("sleep 2")
+    guest("echo cap-p9-probe-after `{cat /tmp/p9probe.out >[2=1]}")
+
     # a proxy pinned to another certificate must not get a session through
     guest("/tmp/9pmux forward tcp!10.0.2.15!2568 /tmp/9p-other.cert "
           "tcp!10.0.2.15!2570 >/tmp/cap-9pmux-bad.log >[2=1] & "
@@ -535,6 +620,9 @@ def p9tls_stage(guest):
 
     guest("unmount /tmp/pxmnt >[2=1]; unmount /tmp/pxmnt2 >[2=1]")
     guest("unmount /tmp/pxbad >[2=1]; unmount /tmp/pxplain >[2=1]")
+    guest("unmount /tmp/pxkill >[2=1]; unmount /tmp/pxprobe >[2=1]")
+    guest("for(i in `{seq 1 62}) { unmount /tmp/pm$i >[2=1]; "
+          "rm -f /srv/q$i }")
     guest("rm -f /srv/pxmnt /srv/pxmnt2 /srv/pxbad /srv/pxplain")
     guest("kill `{cat /tmp/cap-9pmux-bad.pid} `{cat /tmp/cap-9pmux-fwd.pid} "
           "`{cat /tmp/cap-9pmux.pid} `{cat /tmp/cap-p9fs.pid} >[2=1]")
@@ -1327,6 +1415,27 @@ def main():
                          "the second TLS client was not authenticated")):
                     if not has_line(line):
                         failures.append(why)
+                if not has_line("cap-p9-manya 31"):
+                    failures.append(
+                        "the first batch of 62 concurrent mounts lost "
+                        "sessions")
+                if not has_line("cap-p9-many 62 62"):
+                    failures.append(
+                        "not every one of 62 concurrent mounts got a session")
+                if not has_line("cap-p9-manyids 62"):
+                    failures.append("concurrent mounts shared a 9P session")
+                if not has_line("cap-p9-manyclosed"):
+                    failures.append("closing the session of 62 mounts failed")
+                if not has_line("cap-p9-held 1"):
+                    failures.append(
+                        "the kill case never caught a request in flight")
+                if not has_line("cap-p9-killed"):
+                    failures.append("the kill case never killed its client")
+                if re.search(r"(?m)^cap-p9-probe-after \d+\r?$",
+                             transcript) is None:
+                    failures.append(
+                        "a client waiting behind the killed one never got "
+                        "the turn")
                 if re.search(r"(?m)^cap-p9-badclone \d+\r?$",
                              transcript) is not None:
                     failures.append(
