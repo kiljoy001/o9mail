@@ -207,6 +207,26 @@ and the assertion that proves the slice.
 - Test: `test/test_backup_qemu.py` (one boot, targeted) seeds three messages and moves one to Archive, backs the store up, requires `-verify` to report `checked=15 bad=0`, changes one byte of one ciphertext file and requires `-verify` to name that file and report `bad=1`, then restores a clean backup with `dircp` into a 0700 root, starts `mailfs` there, unlocks, and compares the index count and the folder counts with the source and reads a message body.
 - Done when: verify fails on the corrupted copy and the restored store lists and reads the same messages. Met 2026-12-01 by `test/test_backup_qemu.py`. Still open: restoring an older backup over a newer store (the counts/dedup reconcile that needs `dedup/ready` removed) is not solved — a same-generation copy needs no reconcile, and that is the case tested.
 
+**P0.5a Restore over a newer store (design; not implemented)**
+
+A backup is a ciphertext tree copy plus its MANIFEST. Restoring it into a root that has seen newer mail, or restoring an older backup over a live store, is the case `test/test_backup_qemu.py` does not cover: that test copies a same-generation tree, which needs no reconcile.
+
+What must happen, in this order, with the store stopped:
+
+1. **The root must lose the files the backup does not contain.** `dircp` copies and never deletes, so a restore into a dirty root keeps the newer messages and the newer flags/sidecars for messages the backup does not have. Either the recipe requires an empty root, or a new `o9backup -restore <dest>` removes every file under `<dest>` that the MANIFEST does not list before copying. The manifest is the only list of truth; `MANIFEST` itself and the dedup state under `dedup/` have to be accounted for explicitly (they are not in the manifest's message set but must survive as the backup's own state).
+2. **`counts.tab` must not survive.** mailfs trusts it (otherwise it prints "counts.tab missing; a reconcile is due"), so a restored tree with the newer counts reports the wrong folder totals and can serve an index whose entries have no ciphertext behind them. The recipe removes `counts.tab` for every user so mailfs rebuilds it.
+3. **`dedup/ready` must be removed, and with it the index tables it certifies.** The dedup index is keyed by a secret sealed in the vault, so a rebuild can only run after the vault is unlocked; removing `ready` makes the next unlock do a full walk (`mailfs: dedup rebuild ...`). Without that, the stale index is trusted: it can advertise messages the backup does not contain, and a message that came back with different bytes under the same id is deduplicated against the wrong entry.
+
+Failure modes a restore without those steps shows:
+
+- index entries whose ciphertext is missing, so `message` reads fail with "no such message" for an id the index advertises;
+- folder counts that disagree with the index (counts 5, index 3) because the counts cache came from the newer store;
+- duplicate suppression that drops a restored message because the stale dedup index already claims its digest;
+- a restored message that cannot be read after a key rotation: the vault key is sealed per store, so a backup made before the rotation cannot be opened by the current key and needs the old unlock material;
+- a partial restore that leaves `ready` in place, which makes every later unlock skip the rebuild and keep the inconsistency.
+
+The test that would show it (not written yet): seed three messages, back up (B1), add two more, restore B1 over the live root with the three steps above, and require mailfs to unlock and report exactly three messages, with the two newer ones gone, one message from B1 readable, and the folder counts equal to the index. The negative control is the same restore without removing `counts.tab` and `dedup/ready`, which must show a count/index disagreement.
+
 **P0.6 Queue administration and DSN bounces**
 - Why: no queue tooling and text-only bounces (section 2.4).
 - Work: `mailq -l` (list id, attempts, next attempt, last error, size), `mailq -f <id>` (flush now), `mailq -d <id>` (delete), and `MailqBounceText` becomes `multipart/report; report-type=delivery-status` with a `message/delivery-status` part (RFC 3464) plus the original as `message/rfc822`, preserving the null sender and the loop guard.
