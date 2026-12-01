@@ -722,10 +722,7 @@ function SmtpDeliverHostRaw(string host, int64 port, string localDomain, string 
                         if(ai == nil){
                             print("smtpout: no smtp key for %s; AUTH skipped\n",
                                 target_host);
-                        } else if(strstr(reply, "PLAIN") == nil){
-                            print("smtpout: %s offers no AUTH PLAIN; AUTH skipped\n",
-                                target_host);
-                        } else {
+                        } else if(strstr(reply, "PLAIN") != nil) {
                             ulen = strlen(ai->user);
                             plen = strlen(ai->passwd);
                             blen = ulen + plen + 2;
@@ -775,6 +772,101 @@ function SmtpDeliverHostRaw(string host, int64 port, string localDomain, string 
                             free(ai);
                             if(err_msg != nil)
                                 goto deliver_finish;
+                        } else if(strstr(reply, "LOGIN") != nil) {
+                            /* AUTH LOGIN: the server asks for the user name
+                             * and then the password, each base64 encoded. */
+                            ulen = strlen(ai->user);
+                            plen = strlen(ai->passwd);
+                            blen = ulen > plen ? ulen : plen;
+                            b64 = malloc(((blen + 2) / 3) * 4 + 8);
+                            if(b64 == nil){
+                                err_msg = smprint("451 4.3.0 out of memory during AUTH to %s", target_host);
+                            } else {
+                                write(fd, "AUTH LOGIN\r\n", 12);
+                                total = 0; lpos = 0; code = 0;
+                                for(;;){
+                                    char c;
+                                    n = read(fd, &c, 1);
+                                    if(n <= 0) break;
+                                    if(total < sizeof(reply) - 1) reply[total++] = c;
+                                    if(lpos < sizeof(line) - 1) line[lpos++] = c;
+                                    if(c == '\n'){
+                                        line[lpos] = 0;
+                                        if(lpos >= 4 && line[3] != '-'){
+                                            reply[total] = 0;
+                                            code = atoi(line);
+                                            break;
+                                        }
+                                        lpos = 0;
+                                    }
+                                }
+                                if(code == 334){
+                                    r = enc64(b64, ((ulen + 2) / 3) * 4 + 8,
+                                              (uchar*)ai->user, ulen);
+                                    if(r > 0){
+                                        b64[r] = 0;
+                                        snprint(cmd, sizeof cmd, "%s\r\n", b64);
+                                        write(fd, cmd, strlen(cmd));
+                                        total = 0; lpos = 0; code = 0;
+                                        for(;;){
+                                            char c;
+                                            n = read(fd, &c, 1);
+                                            if(n <= 0) break;
+                                            if(total < sizeof(reply) - 1) reply[total++] = c;
+                                            if(lpos < sizeof(line) - 1) line[lpos++] = c;
+                                            if(c == '\n'){
+                                                line[lpos] = 0;
+                                                if(lpos >= 4 && line[3] != '-'){
+                                                    reply[total] = 0;
+                                                    code = atoi(line);
+                                                    break;
+                                                }
+                                                lpos = 0;
+                                            }
+                                        }
+                                    } else
+                                        code = 0;
+                                }
+                                if(code == 334){
+                                    r = enc64(b64, ((plen + 2) / 3) * 4 + 8,
+                                              (uchar*)ai->passwd, plen);
+                                    if(r > 0){
+                                        b64[r] = 0;
+                                        snprint(cmd, sizeof cmd, "%s\r\n", b64);
+                                        write(fd, cmd, strlen(cmd));
+                                        total = 0; lpos = 0; code = 0;
+                                        for(;;){
+                                            char c;
+                                            n = read(fd, &c, 1);
+                                            if(n <= 0) break;
+                                            if(total < sizeof(reply) - 1) reply[total++] = c;
+                                            if(lpos < sizeof(line) - 1) line[lpos++] = c;
+                                            if(c == '\n'){
+                                                line[lpos] = 0;
+                                                if(lpos >= 4 && line[3] != '-'){
+                                                    reply[total] = 0;
+                                                    code = atoi(line);
+                                                    break;
+                                                }
+                                                lpos = 0;
+                                            }
+                                        }
+                                    } else
+                                        code = 0;
+                                }
+                                if(code != 235){
+                                    print("smtpout: %s refused the relay credential (%d)\n",
+                                        target_host, code);
+                                    err_msg = smprint("451 4.7.0 %s refused the relay credential", target_host);
+                                }
+                                free(b64);
+                                free(ai);
+                                if(err_msg != nil)
+                                    goto deliver_finish;
+                            }
+                        } else {
+                            print("smtpout: %s offers no AUTH PLAIN or LOGIN; AUTH skipped\n",
+                                target_host);
                         }
                     }
 

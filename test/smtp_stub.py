@@ -42,6 +42,13 @@ def thumbprint_file(path, digests):
     return path
 
 
+def _b64(token):
+    try:
+        return base64.b64decode(token).decode()
+    except Exception:
+        return ""
+
+
 class _TlsWrapped:
     def __init__(self, sock):
         self.sock = sock
@@ -68,13 +75,15 @@ class SmtpStub:
     """Serve one connection (or a few) and record what arrived."""
 
     def __init__(self, port, cert=None, key=None, offer_starttls=True,
-                 host="127.0.0.1", greeting="220 stub ESMTP", require_auth=None):
+                 host="127.0.0.1", greeting="220 stub ESMTP", require_auth=None,
+                 auth_mechs=None):
         self.port = port
         self.cert = cert
         self.key = key
         self.offer_starttls = offer_starttls
         self.greeting = greeting
         self.require_auth = require_auth
+        self.auth_mechs = list(auth_mechs or ("PLAIN", "LOGIN"))
         self.authenticated = False
         self.auth_seen = []
         self.host = host
@@ -123,6 +132,8 @@ class SmtpStub:
     def _session(self, conn):
         conn.settimeout(30)
         tls = None
+        login_step = 0
+        login_user = ""
         self.log.append("connect")
         conn.sendall(self.greeting.encode() + b"\r\n")
         if not self.greeting.startswith("220"):
@@ -135,13 +146,28 @@ class SmtpStub:
                 return
             line = raw.decode("utf-8", "replace").rstrip("\r\n")
             self.log.append(line)
+            if login_step == 1:
+                login_user = _b64(line)
+                login_step = 2
+                conn.sendall(b"334 UGFzc3dvcmQ6\r\n")
+                continue
+            if login_step == 2:
+                password = _b64(line)
+                login_step = 0
+                if self.require_auth and (login_user, password) == tuple(self.require_auth):
+                    self.authenticated = True
+                    conn.sendall(b"235 2.7.0 ok\r\n")
+                else:
+                    conn.sendall(b"535 5.7.8 bad credential\r\n")
+                continue
             upper = line.upper()
             if upper.startswith("EHLO"):
                 caps = [b"250-stub"]
                 if self.offer_starttls:
                     caps.append(b"250-STARTTLS")
                 if self.require_auth:
-                    caps.append(b"250-AUTH PLAIN LOGIN")
+                    caps.append(b"250-AUTH " +
+                                " ".join(self.auth_mechs).encode())
                 conn.sendall(b"\r\n".join(caps) + b"\r\n250 8BITMIME\r\n")
             elif upper.startswith("HELO"):
                 conn.sendall(b"250 stub\r\n")
@@ -174,6 +200,9 @@ class SmtpStub:
                     conn.sendall(b"235 2.7.0 ok\r\n")
                 else:
                     conn.sendall(b"535 5.7.8 bad credential\r\n")
+            elif upper.startswith("AUTH LOGIN"):
+                login_step = 1
+                conn.sendall(b"334 VXNlcm5hbWU6\r\n")
             elif upper.startswith("MAIL FROM:"):
                 if self.require_auth and not self.authenticated:
                     conn.sendall(b"530 5.7.0 authentication required\r\n")

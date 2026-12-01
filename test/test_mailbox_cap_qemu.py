@@ -370,6 +370,21 @@ def relay_auth_stage(guest, cert, key, eml):
           "credential' /tmp/o9ra-b.log}")
     drop_key("10.0.2.2")
 
+    # e: a relay that offers only AUTH LOGIN
+    add_key("10.0.2.2", "alice", "relaypass")
+    stub = smtp_stub.SmtpStub(0, cert, key, offer_starttls=True,
+                              require_auth=("alice", "relaypass"),
+                              auth_mechs=("LOGIN",)).start()
+    queue("e")
+    deliver("e", "10.0.2.2:%d" % stub.port)
+    stub.stop()
+    if not stub.authenticated:
+        fail("e: a relay offering only AUTH LOGIN was never authenticated")
+    if len(stub.messages) != 1:
+        fail("e: the LOGIN relay received %d messages, want 1"
+             % len(stub.messages))
+    drop_key("10.0.2.2")
+
     # c: a submission listener that requires AUTH refuses an anonymous session
     guest("O9MAIL_AUTH=1 O9MAIL_AUTH_REQUIRED=1 /tmp/mail-smtpd smtpd "
           "tcp!*!2563 cirno /tmp/keys-alice.tab /tmp/capstore "
@@ -1140,6 +1155,8 @@ def main():
                          "a rejected relay credential bounced the message"),
                         ("cap-ra-b-log 1",
                          "a rejected relay credential was not reported"),
+                        ("cap-ra-e-left 0",
+                         "an AUTH LOGIN relay delivery left the entry queued"),
                         ("cap-ra-c-left 1",
                          "a required-AUTH listener delivered an anonymous "
                          "submission"),
