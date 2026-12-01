@@ -40,6 +40,7 @@ typedef unsigned long long uvlong;
 #define nil NULL
 #define GBIT16(p) 0
 #define GBIT32(p) 0
+#define PBIT16(p, v) do { (p)[0] = (v) & 0xff; (p)[1] = ((v) >> 8) & 0xff; } while(0)
 #define GBIT64(p) 0
 
 typedef struct O9String O9String;
@@ -106,6 +107,11 @@ int dial(char*, char*, char*, int*);
 int fprint(int, char*, ...);
 int rfork(int);
 int pipe(int*);
+int mount(int, int, char*, int, char*);
+int postnote(int, int, char*);
+#define PNPROC 1
+#define MREPL 0
+#define MCREATE 4
 void exits(char*);
 char *smprint(char*, ...);
 int open(char*, int);

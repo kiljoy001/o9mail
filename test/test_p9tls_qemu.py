@@ -281,6 +281,9 @@ def main():
                         "case close2",
                         "id=`{cat /tmp/mm$i.id2}",
                         "echo close >/tmp/mm$i/$id/ctl",
+                        "case down",
+                        "unmount /tmp/mm$i >[2=1]",
+                        "rm -f /srv/pm$i",
                         "}",
                         "}"):
                     guest("echo '%s' >>/tmp/many.rc" % line)
@@ -303,6 +306,11 @@ def main():
                       "sort -u | wc -l}")
                 guest("rc /tmp/many.rc close2 `{seq 1 62}; echo P9-CLOSED2",
                       timeout=180)
+                # Unmount them so their connection slots come back: the next
+                # connection must get a recycled slot, not a fresh number.
+                guest("rc /tmp/many.rc down `{seq 1 62}; echo P9-DOWN",
+                      timeout=240)
+                guest("sleep 2")
 
                 # A client killed with a request in flight must give the turn
                 # back.  Unlock runs Argon2id (64 MiB, 3 passes), so the proxy
@@ -340,6 +348,8 @@ def main():
                 guest("cat /tmp/proxy.log")
                 guest("kpid=`{awk '/client/ {p=$NF} END{print p}' "
                       "/tmp/proxy.log}; echo P9-KILLPID $kpid")
+                guest("kid=`{awk '/client/ {p=$3} END{print p}' "
+                      "/tmp/proxy.log}; echo P9-KILLID $kid")
                 # The script holds the turn with the unlock, checks that the
                 # probe is still waiting behind it (so the kill lands while the
                 # request is out), then kills the connection.
@@ -384,12 +394,30 @@ def main():
                       "echo P9-RESPDONE", timeout=30)
                 guest("cat /tmp/resp-after.tab "
                       ">/tmp/mafter/$ac/response.tab", timeout=30)
+                guest("cat /tmp/proxy.log")
+                guest("echo P9-RECLAIMED `{awk '/reclaimed/ {if($3>m)m=$3} "
+                      "END{print m+0}' /tmp/proxy.log}")
                 guest("echo P9-AFTERSTATUS `{cat /tmp/mafter/$ac/view/status}",
+                      timeout=30)
+                # 9pmux srv: one command to pin the tunnel and post it for a
+                # local mount.
+                guest("mkdir /tmp/mhelper")
+                guest("/tmp/9pmux srv tcp!10.0.2.15!2568 /tmp/9p.cert "
+                      "helpertls; echo P9-HELPER $status", timeout=45)
+                guest("mount /srv/helpertls /tmp/mhelper; echo P9-HELPERMOUNT "
+                      "$status", timeout=45)
+                guest("hc=0; hc=`{cat /tmp/mhelper/clone}; "
+                      "echo P9-HELPERCLONE $hc")
+                guest("echo auth alice >/tmp/mhelper/$hc/ctl", timeout=30)
+                guest("/tmp/mail-respond respond alice $n $e "
+                      "/tmp/mhelper/$hc/challenge.tab /tmp/resp-helper.tab; "
+                      "echo P9-HELPERRESP", timeout=30)
+                guest("cat /tmp/resp-helper.tab "
+                      ">/tmp/mhelper/$hc/response.tab", timeout=30)
+                guest("echo P9-HELPERSTATUS `{cat /tmp/mhelper/$hc/view/status}",
                       timeout=30)
 
                 for command in (
-                    "for(i in `{awk 'BEGIN{for(i=1;i<=62;i++)print i}'}) { "
-                    "unmount /tmp/mm$i >[2=1]; rm -f /srv/pm$i }",
                     "unmount /tmp/m1 >[2=1]", "unmount /tmp/m2 >[2=1]",
                     "unmount /tmp/mbad >[2=1]", "unmount /tmp/mplain >[2=1]",
                     "unmount /tmp/mkill >[2=1]", "unmount /tmp/mafter >[2=1]",
@@ -447,6 +475,31 @@ def main():
                 if re.search(r"(?m)^P9-KILLCID (\d+)\r?$",
                              transcript) is None:
                     failures.append("the kill case got no 9P session")
+                if re.search(r"(?m)^P9-KILLID (\d+)\r?$",
+                             transcript) is None:
+                    failures.append("the kill case logged no client slot")
+                else:
+                    kidslot = int(re.search(
+                        r"(?m)^P9-KILLID (\d+)\r?$", transcript).group(1))
+                    if kidslot > 64:
+                        failures.append(
+                            "the connection slot was not recycled: killed "
+                            "client got slot %d after 62 mounts closed"
+                            % kidslot)
+                if not re.search(r"(?m)^P9-RECLAIMED (\d+)\r?$",
+                                 transcript):
+                    failures.append(
+                        "the proxy did not report reclaiming the dead "
+                        "client's fids")
+                elif int(re.search(r"(?m)^P9-RECLAIMED (\d+)\r?$",
+                                   transcript).group(1)) < 1:
+                    failures.append(
+                        "the proxy reclaimed no fids from the dead client")
+                if re.search(r"(?m)^P9-HELPERCLONE (\d+)\r?$",
+                             transcript) is None:
+                    failures.append("9pmux mount opened no session")
+                if not has_line("P9-HELPERSTATUS locked"):
+                    failures.append("9pmux mount did not carry the session")
                 if not has_line("P9-HELD 1"):
                     failures.append(
                         "the kill case never caught a request in flight")
