@@ -314,6 +314,88 @@ def mx_stage(guest, eml):
     print("MX STAGE PASS")
 
 
+def relay_auth_stage(guest, cert, key, eml):
+    """P0.3: authenticate to a relay, and require it on a submission listener."""
+
+    def fail(message):
+        print("RELAY AUTH STAGE FAIL", message)
+        raise AssertionError("relay authentication checks failed: " + message)
+
+    def drop_key(server):
+        guest("echo 'delkey proto=pass service=smtp server=%s' "
+              ">/mnt/factotum/ctl" % server)
+
+    def add_key(server, user, password):
+        guest("echo 'key proto=pass service=smtp server=%s user=%s "
+              "!password=%s' >/mnt/factotum/ctl" % (server, user, password))
+
+    def queue(name, sender="sender@cirno"):
+        guest("rm -rf /tmp/o9ra-%s; mkdir /tmp/o9ra-%s" % (name, name))
+        guest("O9MAIL_QUEUE_KEY=%s /tmp/mail-smtpout smtpout -q /tmp/o9ra-%s "
+              "-s 10.0.2.15 -p 9999 -d cirno %s alice@cirno %s"
+              % (KEY, name, sender, eml))
+
+    def deliver(name, target):
+        guest("O9MAIL_QUEUE_KEY=%s /tmp/mailq mailq -o /tmp/o9ra-%s -s '%s' "
+              "-p 25 -d cirno -1 >>/tmp/o9ra-%s.log >[2=1]"
+              % (KEY, name, target, name))
+        guest("echo cap-ra-%s-left `{ls /tmp/o9ra-%s/*.eml >[2]/dev/null "
+              "| wc -l}" % (name, name))
+        guest("echo cap-ra-%s-failed `{ls /tmp/o9ra-%s/*.failed >[2]/dev/null "
+              "| wc -l}" % (name, name))
+
+    # a: the relay wants AUTH and the factotum key matches
+    add_key("10.0.2.2", "alice", "relaypass")
+    stub = smtp_stub.SmtpStub(0, cert, key, offer_starttls=True,
+                              require_auth=("alice", "relaypass")).start()
+    queue("a")
+    deliver("a", "10.0.2.2:%d" % stub.port)
+    stub.stop()
+    if not stub.authenticated:
+        fail("a: the relay was never authenticated")
+    if len(stub.messages) != 1:
+        fail("a: the relay received %d messages, want 1" % len(stub.messages))
+
+    # b: the relay rejects the password; the message stays queued, no bounce
+    drop_key("10.0.2.2")
+    add_key("10.0.2.2", "alice", "wrongpass")
+    stub = smtp_stub.SmtpStub(0, cert, key, offer_starttls=True,
+                              require_auth=("alice", "relaypass")).start()
+    queue("b")
+    deliver("b", "10.0.2.2:%d" % stub.port)
+    stub.stop()
+    if stub.messages:
+        fail("b: a rejected credential still delivered the message")
+    guest("echo cap-ra-b-log `{grep -c 'smtpout:.*refused the relay "
+          "credential' /tmp/o9ra-b.log}")
+    drop_key("10.0.2.2")
+
+    # c: a submission listener that requires AUTH refuses an anonymous session
+    guest("O9MAIL_AUTH=1 O9MAIL_AUTH_REQUIRED=1 /tmp/mail-smtpd smtpd "
+          "tcp!*!2563 cirno /tmp/keys-alice.tab /tmp/capstore "
+          "/tmp/capstore/spool /tmp/tls.cert >/tmp/cap-smtpd-ra.log >[2=1] & "
+          "echo $apid >/tmp/cap-smtpd-ra.pid")
+    guest("sleep 2")
+    queue("c")
+    deliver("c", "10.0.2.15:2563")
+    guest("echo cap-ra-c-refused `{grep -c 'smtpout:.*requires "
+          "authentication' /tmp/o9ra-c.log}")
+
+    # d: with a credential for that listener the submission is accepted.
+    # The earlier AUTH wire stage deliberately tripped alice's failure
+    # backoff, so clear the counter before a legitimate login.
+    guest("rm -f /tmp/capstore/.authfail/alice")
+    add_key("10.0.2.15", "alice", "secret")
+    queue("d", "alice@cirno")
+    deliver("d", "10.0.2.15:2563")
+    guest("kill `{cat /tmp/cap-smtpd-ra.pid}")
+    guest("echo cap-ra-d-delivered `{grep -c 'delivered 1 message' "
+          "/tmp/o9ra-d.log}")
+    drop_key("10.0.2.15")
+
+    print("RELAY AUTH STAGE PASS")
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: test_mailbox_cap_qemu.py /path/to/9front.img")
@@ -847,6 +929,7 @@ def main():
                 tls_stage(guest, cert_a, key_a, cert_b, key_b,
                           "/tmp/cap-queue.eml")
                 mx_stage(guest, "/tmp/cap-queue.eml")
+                relay_auth_stage(guest, cert_a, key_a, "/tmp/cap-queue.eml")
                 guest("echo cap-authfail-ghosts "
                       "`{ls /tmp/capstore/.authfail/ghost* >[2]/dev/null | wc -l}")
                 guest("/tmp/o9passwd-bin o9passwd >/tmp/cap-usage.txt >[2=1]")
@@ -1046,6 +1129,26 @@ def main():
                          "a require policy did not name STARTTLS as the reason"),
                         ("cap-tls-d-left 0",
                          "opportunistic delivery left the entry queued")):
+                    if not has_line(line):
+                        failures.append(why)
+                for line, why in (
+                        ("cap-ra-a-left 0",
+                         "an authenticated relay delivery left the entry queued"),
+                        ("cap-ra-b-left 1",
+                         "a rejected relay credential dropped the entry"),
+                        ("cap-ra-b-failed 0",
+                         "a rejected relay credential bounced the message"),
+                        ("cap-ra-b-log 1",
+                         "a rejected relay credential was not reported"),
+                        ("cap-ra-c-left 1",
+                         "a required-AUTH listener delivered an anonymous "
+                         "submission"),
+                        ("cap-ra-c-refused 1",
+                         "a required-AUTH listener did not name authentication"),
+                        ("cap-ra-d-left 0",
+                         "an authenticated submission left the entry queued"),
+                        ("cap-ra-d-delivered 1",
+                         "an authenticated submission was not delivered")):
                     if not has_line(line):
                         failures.append(why)
                 if not has_line("MX PASS"):

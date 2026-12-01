@@ -372,12 +372,13 @@ function SmtpTargetsRaw(string to, string localDomain, int64 port) string {
 // command was accepted is returned with a leading "R" so the caller can try
 // the next target; everything else is the delivery result itself.
 function SmtpDeliverHostRaw(string host, int64 port, string localDomain, string sender, string to, string rfc822, string bodyPath, int64 bodyOffset, string pinFile) string {
-    use { sec mp }
+    use { auth sec mp }
     string out;
     c {
         char *c_host, *c_from, *c_to, *c_body, *c_path, *c_dom, *c_pin;
         char *c_policy;
         int tls_require;
+        int tls_active;
         char target_host[256];
         char addr[320];
         char reply[1024];
@@ -389,6 +390,7 @@ function SmtpDeliverHostRaw(string host, int64 port, string localDomain, string 
 
         out = nil;
         fd = -1;
+        tls_active = 0;
         c_host = o9_string_cstr(host);
         c_from = o9_string_cstr(sender);
         c_to = o9_string_cstr(to);
@@ -640,6 +642,7 @@ function SmtpDeliverHostRaw(string host, int64 port, string localDomain, string 
                             goto deliver_finish;
                         }
                         fd = tfd;
+                        tls_active = 1;
                         if(c_pin != nil && c_pin[0] != 0){
                             Thumbprint *thumb;
                             int pinned;
@@ -702,6 +705,79 @@ function SmtpDeliverHostRaw(string host, int64 port, string localDomain, string 
                         goto deliver_finish;
                     }
 
+                    /* 2c. Authenticate to a relay that offers AUTH, but only
+                     * over TLS: the credential comes from factotum
+                     * (service=smtp server=<host>) and never travels in the
+                     * clear. */
+                    if(tls_active &&
+                       (strstr(reply, "AUTH") != nil || strstr(reply, "auth") != nil)){
+                        UserPasswd *ai;
+                        char *blob, *b64;
+                        int blen, ulen, plen, r;
+
+                        blob = nil;
+                        b64 = nil;
+                        ai = auth_getuserpasswd(nil,
+                            "proto=pass service=smtp server=%q", target_host);
+                        if(ai == nil){
+                            print("smtpout: no smtp key for %s; AUTH skipped\n",
+                                target_host);
+                        } else if(strstr(reply, "PLAIN") == nil){
+                            print("smtpout: %s offers no AUTH PLAIN; AUTH skipped\n",
+                                target_host);
+                        } else {
+                            ulen = strlen(ai->user);
+                            plen = strlen(ai->passwd);
+                            blen = ulen + plen + 2;
+                            blob = malloc(blen);
+                            b64 = malloc(((blen + 2) / 3) * 4 + 8);
+                            if(blob == nil || b64 == nil){
+                                err_msg = smprint("451 4.3.0 out of memory during AUTH to %s", target_host);
+                            } else {
+                                blob[0] = 0;
+                                memmove(blob + 1, ai->user, ulen);
+                                blob[1 + ulen] = 0;
+                                memmove(blob + 2 + ulen, ai->passwd, plen);
+                                r = enc64(b64, ((blen + 2) / 3) * 4 + 8,
+                                          (uchar*)blob, blen);
+                                if(r <= 0){
+                                    err_msg = smprint("451 4.3.0 cannot encode the AUTH to %s", target_host);
+                                } else {
+                                    b64[r] = 0;
+                                    snprint(cmd, sizeof cmd, "AUTH PLAIN %s\r\n", b64);
+                                    write(fd, cmd, strlen(cmd));
+                                    total = 0; lpos = 0; code = 0;
+                                    for(;;){
+                                        char c;
+                                        n = read(fd, &c, 1);
+                                        if(n <= 0) break;
+                                        if(total < sizeof(reply) - 1) reply[total++] = c;
+                                        if(lpos < sizeof(line) - 1) line[lpos++] = c;
+                                        if(c == '\n'){
+                                            line[lpos] = 0;
+                                            if(lpos >= 4 && line[3] != '-'){
+                                                reply[total] = 0;
+                                                code = atoi(line);
+                                                break;
+                                            }
+                                            lpos = 0;
+                                        }
+                                    }
+                                    if(code != 235){
+                                        print("smtpout: %s refused the relay credential (%d)\n",
+                                            target_host, code);
+                                        err_msg = smprint("451 4.7.0 %s refused the relay credential", target_host);
+                                    }
+                                }
+                            }
+                            if(blob != nil) free(blob);
+                            if(b64 != nil) free(b64);
+                            free(ai);
+                            if(err_msg != nil)
+                                goto deliver_finish;
+                        }
+                    }
+
                     /* 3. Send MAIL FROM */
                     snprint(cmd, sizeof cmd, "MAIL FROM:<%s>\r\n", c_from != nil ? c_from : "");
                     write(fd, cmd, strlen(cmd));
@@ -724,7 +800,12 @@ function SmtpDeliverHostRaw(string host, int64 port, string localDomain, string 
                     }
 
                     if(code != 250){
-                        err_msg = smprint("%d mail sender rejected by %s", code >= 400 ? code : 451, target_host);
+                        if(code == 530 || code == 534 || code == 535 || code == 538){
+                            print("smtpout: %s requires authentication (%d)\n",
+                                target_host, code);
+                            err_msg = smprint("451 4.7.0 %s requires authentication", target_host);
+                        } else
+                            err_msg = smprint("%d mail sender rejected by %s", code >= 400 ? code : 451, target_host);
                     } else {
                         /* 4. Send one RCPT TO per envelope recipient */
                         rcpt_ok = 1;

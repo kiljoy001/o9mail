@@ -8,6 +8,7 @@ DATA, RSET, NOOP, QUIT.  Every accepted message is kept in `messages`; every
 command and every TLS decision is kept in `log`.
 """
 
+import base64
 import hashlib
 import socket
 import ssl
@@ -67,12 +68,15 @@ class SmtpStub:
     """Serve one connection (or a few) and record what arrived."""
 
     def __init__(self, port, cert=None, key=None, offer_starttls=True,
-                 host="127.0.0.1", greeting="220 stub ESMTP"):
+                 host="127.0.0.1", greeting="220 stub ESMTP", require_auth=None):
         self.port = port
         self.cert = cert
         self.key = key
         self.offer_starttls = offer_starttls
         self.greeting = greeting
+        self.require_auth = require_auth
+        self.authenticated = False
+        self.auth_seen = []
         self.host = host
         self.messages = []
         self.log = []
@@ -133,10 +137,12 @@ class SmtpStub:
             self.log.append(line)
             upper = line.upper()
             if upper.startswith("EHLO"):
+                caps = [b"250-stub"]
                 if self.offer_starttls:
-                    conn.sendall(b"250-stub\r\n250-STARTTLS\r\n250 8BITMIME\r\n")
-                else:
-                    conn.sendall(b"250-stub\r\n250 8BITMIME\r\n")
+                    caps.append(b"250-STARTTLS")
+                if self.require_auth:
+                    caps.append(b"250-AUTH PLAIN LOGIN")
+                conn.sendall(b"\r\n".join(caps) + b"\r\n250 8BITMIME\r\n")
             elif upper.startswith("HELO"):
                 conn.sendall(b"250 stub\r\n")
             elif upper.startswith("STARTTLS"):
@@ -151,7 +157,27 @@ class SmtpStub:
                 tls = _TlsWrapped(wrapped)
                 conn = wrapped
                 f = tls.f
+            elif upper.startswith("AUTH PLAIN"):
+                token = line.split(" ", 2)[2] if len(line.split(" ")) > 2 else ""
+                self.auth_seen.append(token)
+                user = password = ""
+                try:
+                    raw = base64.b64decode(token)
+                    parts = raw.split(b"\0")
+                    if len(parts) == 3:
+                        user = parts[1].decode()
+                        password = parts[2].decode()
+                except Exception:
+                    pass
+                if self.require_auth and (user, password) == tuple(self.require_auth):
+                    self.authenticated = True
+                    conn.sendall(b"235 2.7.0 ok\r\n")
+                else:
+                    conn.sendall(b"535 5.7.8 bad credential\r\n")
             elif upper.startswith("MAIL FROM:"):
+                if self.require_auth and not self.authenticated:
+                    conn.sendall(b"530 5.7.0 authentication required\r\n")
+                    continue
                 self._from = line.split(":", 1)[1].strip()
                 conn.sendall(b"250 2.1.0 ok\r\n")
             elif upper.startswith("RCPT TO:"):

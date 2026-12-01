@@ -1466,6 +1466,7 @@ class SmtpSession {
     private int64 rateBurst;
     private string rateDir;
     private bool authEnabled;
+    private bool authRequired;
     private string authUser;
     private int64 authState;
     private string authName;
@@ -1516,6 +1517,11 @@ class SmtpSession {
         rateDir = rateDirTask.await();
         Task<int64> authTask = spawn SmtpEnvIntRaw("O9MAIL_AUTH", 0);
         authEnabled = authTask.await() != 0;
+        Task<int64> authReqTask = spawn SmtpEnvIntRaw("O9MAIL_AUTH_REQUIRED", 0);
+        authRequired = authReqTask.await() != 0;
+        if(authRequired) {
+            authEnabled = true;
+        }
         authUser = "";
         authState = 0;
         authName = "";
@@ -2348,6 +2354,10 @@ class SmtpSession {
         if(low.startsWith("mail from:")) {
             if(sessionState < 1) {
                 write("503 5.5.1 Send HELO/EHLO first");
+                return true;
+            }
+            if(authRequired && len(authUser) == 0) {
+                write("530 5.7.0 Authentication required");
                 return true;
             }
             int64 sizePos = low.indexOf(" size=");

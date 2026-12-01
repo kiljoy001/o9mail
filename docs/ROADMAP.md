@@ -192,6 +192,7 @@ and the assertion that proves the slice.
 - Work: `AUTH PLAIN`/`LOGIN` with credentials from factotum (`proto=pass service=smtp`), used when `-s` is given and the smarthost advertises AUTH; a second `smtpd` instance model documented (port 587, `O9MAIL_AUTH=1`, AUTH required) with `O9MAIL_AUTH_REQUIRED=1` so unauthenticated `MAIL FROM` gets `530`.
 - Test: host-side stub that requires AUTH before `MAIL FROM`; assert the guest authenticates and delivers; a second case where the stub rejects the password and the message stays queued with the `535` recorded. Also a QEMU case where `smtpd` is started with `O9MAIL_AUTH_REQUIRED=1` and a clean session is refused with `530`.
 - Done when: both stub cases pass and the required-AUTH listener refuses a session without AUTH.
+- Status 2026-11-30: the client authenticates with `AUTH PLAIN` over TLS from a factotum key (`service=smtp server=<host>`), a refused credential or an AUTH demand becomes a retryable `451` instead of a bounce, and `smtpd` gains `O9MAIL_AUTH_REQUIRED=1` (implies `O9MAIL_AUTH`) so an anonymous `MAIL FROM` gets `530`. **Open: client `AUTH LOGIN`** (PLAIN only, which mainstream submission servers offer) and relay certificate verification (P0.1's open item).
 
 **P0.4 9P transport confidentiality for remote mounts**
 - Why: README states the 9P wire is unencrypted (section 2.2).
