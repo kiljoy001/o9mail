@@ -78,6 +78,169 @@ def canon_header_relaxed(field):
     return name + b":" + value + b"\r\n"
 
 
+# ---- ARC (RFC 8617) ------------------------------------------------------
+#
+# The o9mail side is expected to match this: ARC-Message-Signature is a
+# relaxed/relaxed signature over the message with i=<instance>; ARC-Seal signs
+# the ARC set of every instance up to and including this one, in increasing
+# instance order (AAR, AMS, AS), each relaxed, with this seal's own b= value
+# emptied; instance 1 carries cv=none and later instances cv=pass when the
+# chain below them validated.
+
+ARC_AUTH = "mx.example"
+ARC_H = "from:to:subject:date:message-id"
+ARC_NAMES = (b"arc-authentication-results:", b"arc-message-signature:",
+             b"arc-seal:")
+
+
+def arc_tags(field):
+    text = field.decode().replace("\r\n", " ")
+    tags = {}
+    for part in text.split(":", 1)[1].split(";"):
+        part = part.strip()
+        if "=" in part:
+            k, v = part.split("=", 1)
+            tags[k.strip().lower()] = v.strip()
+    return tags
+
+
+def arc_fields(msg):
+    """[{aar, ams, as}] in increasing instance order."""
+    head, _ = split_message(msg)
+    by = {}
+    for raw in fields(head):
+        low = raw.lower()
+        for kind, tag in zip(ARC_NAMES, ("aar", "ams", "as")):
+            if low.startswith(kind):
+                m = re.search(rb"(?:^|[;\s])i=(\d+)", raw)
+                if m:
+                    by.setdefault(int(m.group(1)), {})[tag] = raw
+    return [by[i] for i in sorted(by)]
+
+
+def arc_sign(key, data):
+    return base64.b64encode(
+        key.sign(data, padding.PKCS1v15(), hashes.SHA256())).decode()
+
+
+def arc_without_b(field):
+    """The field with its b= value emptied, as bytes."""
+    i = field.index(b"b=")
+    end = field.find(b";", i)
+    if end < 0:
+        return field[:i] + b"b="
+    return field[:i] + b"b=" + field[end:]
+
+
+def arc_ams(msg, key, instance):
+    head, body = split_message(msg)
+    bh = base64.b64encode(
+        hashlib.sha256(canon_body(body, "relaxed")).digest()).decode()
+    prefix = (f"ARC-Message-Signature: i={instance}; a=rsa-sha256; "
+              f"c=relaxed/relaxed; d={DOMAIN}; s={SELECTOR}; h={ARC_H};\r\n"
+              f" bh={bh};\r\n b=")
+    hb = header_block(head, ARC_H, "relaxed")
+    sig = arc_sign(key, hb + canon_header_relaxed(prefix.encode()))
+    return (prefix + sig + "\r\n").encode()
+
+
+def arc_seal_header(chain, key, instance, cv):
+    prefix = (f"ARC-Seal: i={instance}; a=rsa-sha256; d={DOMAIN}; "
+              f"s={SELECTOR}; t=1; cv={cv}; b=")
+    block = b"".join(canon_header_relaxed(f) for f in chain)
+    block += canon_header_relaxed(prefix.encode())
+    return (prefix + arc_sign(key, block) + "\r\n").encode()
+
+
+def arc_seal(msg, key, authserv=ARC_AUTH, results="dkim=pass",
+             force_cv=None):
+    inst = arc_fields(msg)
+    instance = len(inst) + 1
+    cv = force_cv or ("none" if instance == 1 else "pass")
+    aar = (f"ARC-Authentication-Results: i={instance}; {authserv}; "
+           f"{results}\r\n").encode()
+    ams = arc_ams(msg, key, instance)
+    chain = [f for one in inst for f in (one["aar"], one["ams"], one["as"])]
+    chain += [aar, ams]
+    seal = arc_seal_header(chain, key, instance, cv)
+    return seal + ams + aar + msg
+
+
+def arc_verify(msg, pub):
+    inst = arc_fields(msg)
+    if not inst:
+        return False, "no ARC fields"
+    head, _ = split_message(msg)
+    for n, one in enumerate(inst, start=1):
+        for tag in ("aar", "ams", "as"):
+            if tag not in one:
+                return False, f"instance {n}: no {tag}"
+        ams = one["ams"]
+        tags = arc_tags(ams)
+        if not tags.get("i", "").isdigit() or int(tags["i"]) != n:
+            return False, f"instance {n}: i= mismatch"
+        if tags.get("c", "simple/simple") != "relaxed/relaxed":
+            return False, f"instance {n}: AMS c= is not relaxed/relaxed"
+        bh = base64.b64encode(hashlib.sha256(
+            canon_body(split_message(msg)[1], "relaxed")).digest()).decode()
+        if bh != tags.get("bh"):
+            return False, f"instance {n}: body hash mismatch"
+        hb = header_block(head, tags.get("h", ""), "relaxed")
+        prefix = arc_without_b(ams)
+        try:
+            pub.verify(base64.b64decode(tags["b"]),
+                       hb + canon_header_relaxed(prefix),
+                       padding.PKCS1v15(), hashes.SHA256())
+        except Exception as exc:  # noqa: BLE001
+            return False, f"instance {n}: AMS {exc}"
+        # Chain: every instance up to this one, this seal's b= emptied.
+        chain = []
+        for j, one_j in enumerate(inst[:n], start=1):
+            chain += [one_j["aar"], one_j["ams"]]
+            chain.append(arc_without_b(one_j["as"]) if j == n else one_j["as"])
+        cv = arc_tags(one["as"]).get("cv", "")
+        if (n == 1 and cv != "none") or (n > 1 and cv != "pass"):
+            return False, f"instance {n}: cv={cv}"
+        block = b"".join(canon_header_relaxed(f) for f in chain)
+        try:
+            pub.verify(base64.b64decode(arc_tags(one["as"])["b"]), block,
+                       padding.PKCS1v15(), hashes.SHA256())
+        except Exception as exc:  # noqa: BLE001
+            return False, f"instance {n}: AS {exc}"
+    return True, f"ok {len(inst)}"
+
+
+def arc_selftest(out, key):
+    """Write ARC vectors and print this implementation's own verdicts."""
+    sealed1 = arc_seal(MESSAGE, key)
+    (out / "arc_1.eml").write_bytes(sealed1)
+    ok, why = arc_verify(sealed1, key.public_key())
+    print(f"arc_1.eml: oracle-verify={'PASS' if ok else 'FAIL'} {why}")
+
+    sealed2 = arc_seal(sealed1, key)
+    (out / "arc_2.eml").write_bytes(sealed2)
+    ok, why = arc_verify(sealed2, key.public_key())
+    print(f"arc_2.eml: oracle-verify={'PASS' if ok else 'FAIL'} {why}")
+
+    # A wrong cv= (none on instance 2) must fail.
+    badcv = arc_seal(sealed1, key, force_cv="none")
+    (out / "arc_badcv.eml").write_bytes(badcv)
+    ok, why = arc_verify(badcv, key.public_key())
+    print(f"arc_badcv.eml: oracle-verify={'PASS' if ok else 'FAIL'} "
+          f"{why} (expected FAIL)")
+
+    # Tampering one byte of the instance-1 seal breaks the chain.
+    tampered = bytearray(sealed2)
+    pos = tampered.index(b"ARC-Seal: i=1")
+    bpos = tampered.index(b"b=", pos) + 2
+    tampered[bpos] = ord("A") if tampered[bpos] != ord("A") else ord("B")
+    (out / "arc_tampered.eml").write_bytes(bytes(tampered))
+    ok, why = arc_verify(bytes(tampered), key.public_key())
+    print(f"arc_tampered.eml: oracle-verify={'PASS' if ok else 'FAIL'} "
+          f"{why} (expected FAIL)")
+
+
+
 def select(head, names, reverse=True):
     fs = fields(head)
     used = [False] * len(fs)
@@ -251,6 +414,8 @@ def main():
         f"!p={pn.p:x} !q={pn.q:x} !kp={pn.dmp1:x} !kq={pn.dmq1:x} "
         f"!c2={pn.iqmp:x}\n"
     )
+
+    arc_selftest(out, key)
 
     for canon in ("simple/simple", "relaxed/relaxed", "simple/relaxed", "relaxed/simple"):
         name = canon.replace("/", "_") + ".eml"
