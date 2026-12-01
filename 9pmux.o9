@@ -1,0 +1,452 @@
+// 9pmux: put a 9P service on a TLS transport.
+//
+//   9pmux proxy <srvName> <listenAddr> <certPath>
+//   9pmux forward <dialAddr> <pinnedCertPath> <listenAddr>
+//
+// proxy takes the service behind /srv/<srvName> and offers it over TLS.  The
+// service behind /srv has one connection to give (every open of a srv file
+// shares it), so clients take turns rather than multiplexing: a one-byte pipe
+// is the turnstile, and a client holds it from its request until its reply.
+// With one request in flight at a time, client tags cannot collide.  Fids do
+// collide, so each connection gets a slot and its fids are offset into
+// (slot << 20), which needs no shared table.
+//
+// forward is the other half: it dials a proxy over TLS, checks the peer
+// certificate against the pinned one, and republishes the connection as a
+// plain TCP listener for srv(1) and mount(1).
+//
+// Both halves serve each connection in its own process.  spawn/threadcreate is
+// not usable here: every o9 task is a libthread thread in one proc, so a
+// blocking read in one task would freeze the whole server.
+import "stdlib/process.o9";
+import "stdlib/string.o9";
+
+// ---- small helpers -------------------------------------------------------
+
+function MuxOpenRaw(string path) int64 {
+    int64 out;
+    c {
+        char *p;
+        int fd;
+
+        out = -1;
+        p = o9_string_cstr(path);
+        if(p != nil){
+            fd = open(p, ORDWR);
+            out = fd;
+            free(p);
+        }
+    }
+    return out;
+}
+
+function MuxCloseRaw(int64 fd) int64 {
+    int64 out;
+    c {
+        out = -1;
+        if(fd >= 0)
+            out = close((int)fd);
+    }
+    return out;
+}
+
+// Send a Tversion and take the message size the server answers with.
+function MuxNegotiateRaw(int64 fd, int64 want) int64 {
+    use { sec mp }
+    int64 out;
+    c {
+        uchar tx[32], rx[256];
+        Fcall f;
+        int n, len;
+        long got;
+
+        out = -1;
+        memset(&f, 0, sizeof f);
+        f.type = Tversion;
+        f.tag = NOTAG;
+        f.msize = (uint)want;
+        f.version = "9P2000";
+        n = convS2M(&f, tx, sizeof tx);
+        if(n > 0 && write((int)fd, tx, n) == n){
+            got = 0;
+            len = 0;
+            while(got < 4){
+                n = read((int)fd, rx + got, 4 - got);
+                if(n <= 0){
+                    got = -1;
+                    break;
+                }
+                got += n;
+            }
+            if(got == 4){
+                len = (int)GBIT32(rx);
+                if(len >= 19 && len <= (int)sizeof rx){
+                    got = 4;
+                    while(got < len){
+                        n = read((int)fd, rx + got, len - got);
+                        if(n <= 0){
+                            got = -1;
+                            break;
+                        }
+                        got += n;
+                    }
+                    if(got == len && convM2S(rx, len, &f) == (uint)len &&
+                       f.type == Rversion)
+                        out = (vlong)f.msize;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// ---- proxy ---------------------------------------------------------------
+
+function MuxProxyRaw(int64 sfd, string listenAddr, string certPath, int64 msize) int64 {
+    use { sec mp }
+    int64 out;
+    c {
+#define MUXP_READ(fd, p, n) do { rgot = 0; rok = 1; while(rgot < (n) && rok){ rn = read((fd), (p) + rgot, (n) - rgot); if(rn <= 0) rok = 0; else rgot += rn; } } while(0)
+#define MUXP_WRITE(fd, p, n) do { wgot = 0; wok = 1; while(wgot < (n) && wok){ wn = write((fd), (p) + wgot, (n) - wgot); if(wn <= 0) wok = 0; else wgot += wn; } wok = (wgot == (n)); } while(0)
+        char *addr, *cert;
+        char dir[128], ldir[128];
+        uchar *ib, *ob, one;
+        uchar dig[32];
+        char hex[65];
+        Fcall f, r;
+        TLSconn tc;
+        int ctl, lfd, cfd, tfd, pid, slot, n, len, ok, i;
+        long rgot, rn, wgot, wn;
+        int rok, wok;
+        ulong cfid, sfid;
+        int tok[2];
+
+        out = 0;
+        addr = o9_string_cstr(listenAddr);
+        cert = o9_string_cstr(certPath);
+        ib = malloc(131072);
+        ob = malloc(131072);
+        if(addr == nil || cert == nil || ib == nil || ob == nil){
+            out = -1;
+        } else if(pipe(tok) < 0){
+            out = -1;
+        } else if(write(tok[1], "x", 1) != 1){
+            out = -1;
+        } else if((ctl = announce(addr, dir)) < 0){
+            fprint(2, "9pmux: announce %s: %r\n", addr);
+            out = -1;
+        } else {
+            fprint(1, "9pmux: proxy on %s\n", addr);
+            slot = 0;
+            for(;;){
+                lfd = listen(dir, ldir);
+                if(lfd < 0)
+                    break;
+                cfd = accept(lfd, ldir);
+                close(lfd);
+                if(cfd < 0)
+                    continue;
+                slot++;
+                if(slot > 60)
+                    slot = 1;
+                pid = rfork(RFPROC|RFFDG|RFNOTEG|RFNOWAIT);
+                if(pid < 0){
+                    fprint(2, "9pmux: rfork: %r\n");
+                    close(cfd);
+                    continue;
+                }
+                if(pid == 0){
+                    /* One TLS client, taking turns on the shared session. */
+                    memset(&tc, 0, sizeof tc);
+                    tc.cert = readcert(cert, &tc.certlen);
+                    if(tc.cert == nil){
+                        fprint(2, "9pmux: readcert %s: %r\n", cert);
+                        close(cfd);
+                        exits(nil);
+                    }
+                    tfd = tlsServer(cfd, &tc);
+                    if(tfd < 0){
+                        fprint(2, "9pmux: tlsServer: %r\n");
+                        close(cfd);
+                        exits(nil);
+                    }
+                    fprint(2, "9pmux: client %d up\n", slot);
+                    for(;;){
+                        MUXP_READ(tfd, ib, 4);
+                        if(!rok)
+                            break;
+                        len = (int)GBIT32(ib);
+                        if(len < 7 || len > 131072)
+                            break;
+                        MUXP_READ(tfd, ib + 4, len - 4);
+                        if(!rok)
+                            break;
+                        if(convM2S(ib, len, &f) != (uint)len)
+                            break;
+                        if(f.type == Tversion){
+                            memset(&r, 0, sizeof r);
+                            r.type = Rversion;
+                            r.tag = NOTAG;
+                            r.msize = (uint)msize;
+                            if(f.msize > 0 && f.msize < r.msize)
+                                r.msize = f.msize;
+                            r.version = "9P2000";
+                            n = convS2M(&r, ob, 131072);
+                            if(n <= 0)
+                                break;
+                            MUXP_WRITE(tfd, ob, n);
+                            if(!wok)
+                                break;
+                            continue;
+                        }
+                        if(f.type == Tflush){
+                            /* One request per client is in flight, so the
+                             * request this names is already answered. */
+                            memset(&r, 0, sizeof r);
+                            r.type = Rflush;
+                            r.tag = f.tag;
+                            n = convS2M(&r, ob, 131072);
+                            if(n <= 0)
+                                break;
+                            MUXP_WRITE(tfd, ob, n);
+                            if(!wok)
+                                break;
+                            continue;
+                        }
+                        /* Give this client's fids their own range. */
+                        switch(f.type){
+                        case Tauth:
+                        case Tattach:
+                            f.fid = ((ulong)slot << 20) | (f.fid & 0xfffffL);
+                            if(f.afid != NOFID)
+                                f.afid = ((ulong)slot << 20) | (f.afid & 0xfffffL);
+                            break;
+                        case Twalk:
+                            f.fid = ((ulong)slot << 20) | (f.fid & 0xfffffL);
+                            f.newfid = ((ulong)slot << 20) | (f.newfid & 0xfffffL);
+                            break;
+                        case Topen:
+                        case Tcreate:
+                        case Tread:
+                        case Twrite:
+                        case Tclunk:
+                        case Tremove:
+                        case Tstat:
+                        case Twstat:
+                            f.fid = ((ulong)slot << 20) | (f.fid & 0xfffffL);
+                            break;
+                        }
+                        n = convS2M(&f, ob, 131072);
+                        if(n <= 0)
+                            break;
+                        /* Take the turnstile, ask, take the one reply, and
+                         * give the turnstile back before answering the TLS
+                         * client so a slow write cannot stall the others. */
+                        if(read(tok[0], &one, 1) != 1)
+                            break;
+                        MUXP_WRITE(sfd, ob, n);
+                        if(!wok){
+                            write(tok[1], "x", 1);
+                            break;
+                        }
+                        MUXP_READ(sfd, ib, 4);
+                        if(!rok){
+                            write(tok[1], "x", 1);
+                            break;
+                        }
+                        len = (int)GBIT32(ib);
+                        if(len < 7 || len > 131072){
+                            write(tok[1], "x", 1);
+                            break;
+                        }
+                        MUXP_READ(sfd, ib + 4, len - 4);
+                        write(tok[1], "x", 1);
+                        if(!rok)
+                            break;
+                        MUXP_WRITE(tfd, ib, len);
+                        if(!wok)
+                            break;
+                    }
+                    close(tfd);
+                    close(cfd);
+                    exits(nil);
+                }
+                close(cfd);
+            }
+        }
+        free(addr);
+        free(cert);
+        free(ib);
+        free(ob);
+#undef MUXP_READ
+#undef MUXP_WRITE
+    }
+    return out;
+}
+
+// ---- forward -------------------------------------------------------------
+
+function MuxForwardRaw(string dialAddr, string pinnedCert, string listenAddr) int64 {
+    use { sec mp }
+    int64 out;
+    c {
+        char *addr, *dest, *pinpath;
+        char dir[128], ldir[128];
+        uchar *pcert, dig[32];
+        char hex[65];
+        char *want;
+        TLSconn tc;
+        char buf[8192];
+        int ctl, lfd, cfd, sfd, tfd, pid, p2, n, ok, i;
+
+        out = 0;
+        addr = o9_string_cstr(listenAddr);
+        dest = o9_string_cstr(dialAddr);
+        pinpath = o9_string_cstr(pinnedCert);
+        want = nil;
+        if(addr != nil && pinpath != nil){
+            pcert = readcert(pinpath, &i);
+            if(pcert != nil && i > 0){
+                sha2_256(pcert, (ulong)i, dig, nil);
+                for(i = 0; i < 32; i++)
+                    snprint(hex + 2*i, 3, "%.2x", dig[i]);
+                hex[64] = 0;
+                want = smprint("%s", hex);
+            }
+        }
+        if(addr == nil || dest == nil || want == nil){
+            fprint(2, "9pmux: cannot read the pinned certificate\n");
+            out = -1;
+        } else if((ctl = announce(addr, dir)) < 0){
+            fprint(2, "9pmux: announce %s: %r\n", addr);
+            out = -1;
+        } else {
+            fprint(1, "9pmux: forward on %s to %s\n", addr, dest);
+            for(;;){
+                lfd = listen(dir, ldir);
+                if(lfd < 0)
+                    break;
+                cfd = accept(lfd, ldir);
+                close(lfd);
+                if(cfd < 0)
+                    continue;
+                pid = rfork(RFPROC|RFFDG|RFNOTEG|RFNOWAIT);
+                if(pid < 0){
+                    fprint(2, "9pmux: rfork: %r\n");
+                    close(cfd);
+                    continue;
+                }
+                if(pid == 0){
+                    sfd = dial(dest, nil, nil, nil);
+                    if(sfd < 0){
+                        fprint(2, "9pmux: dial %s: %r\n", dest);
+                        close(cfd);
+                        exits(nil);
+                    }
+                    memset(&tc, 0, sizeof tc);
+                    tfd = tlsClient(sfd, &tc);
+                    if(tfd < 0){
+                        fprint(2, "9pmux: tlsClient: %r\n");
+                        close(sfd);
+                        close(cfd);
+                        exits(nil);
+                    }
+                    ok = 0;
+                    if(tc.cert != nil && tc.certlen > 0){
+                        sha2_256(tc.cert, (ulong)tc.certlen, dig, nil);
+                        for(i = 0; i < 32; i++)
+                            snprint(hex + 2*i, 3, "%.2x", dig[i]);
+                        hex[64] = 0;
+                        if(strcmp(hex, want) == 0)
+                            ok = 1;
+                    }
+                    if(!ok){
+                        fprint(2, "9pmux: %s is not the pinned certificate\n", dest);
+                        close(tfd);
+                        close(sfd);
+                        close(cfd);
+                        exits(nil);
+                    }
+                    fprint(2, "9pmux: tunnel to %s up\n", dest);
+                    p2 = rfork(RFPROC|RFFDG|RFNOTEG|RFNOWAIT);
+                    if(p2 == 0){
+                        for(;;){
+                            n = read(tfd, buf, sizeof buf);
+                            if(n <= 0)
+                                break;
+                            if(write(cfd, buf, n) != n)
+                                break;
+                        }
+                        exits(nil);
+                    }
+                    for(;;){
+                        n = read(cfd, buf, sizeof buf);
+                        if(n <= 0)
+                            break;
+                        if(write(tfd, buf, n) != n)
+                            break;
+                    }
+                    close(cfd);
+                    close(tfd);
+                    close(sfd);
+                    exits(nil);
+                }
+                close(cfd);
+            }
+        }
+        free(addr);
+        free(dest);
+        free(pinpath);
+    }
+    return out;
+}
+
+// ---- main ----------------------------------------------------------------
+
+main {
+    Task<string> a0 = spawn ProcessArgRaw(0);
+    string mode = a0.await();
+    if(cmp(mode, "proxy") == 0) {
+        Task<string> a1 = spawn ProcessArgRaw(1);
+        Task<string> a2 = spawn ProcessArgRaw(2);
+        Task<string> a3 = spawn ProcessArgRaw(3);
+        string name = a1.await();
+        string listen = a2.await();
+        string cert = a3.await();
+        if(len(name) == 0 || len(listen) == 0 || len(cert) == 0) {
+            print("usage: 9pmux proxy <srvName> <listenAddr> <certPath>\n");
+        } else {
+            Task<int64> ot = spawn MuxOpenRaw(cat("/srv/", name));
+            int64 sfd = ot.await();
+            if(sfd < 0) {
+                print("9pmux: cannot open /srv/", name, "\n");
+            } else {
+                Task<int64> nt = spawn MuxNegotiateRaw(sfd, 8192);
+                int64 msize = nt.await();
+                if(msize <= 0) {
+                    print("9pmux: /srv/", name, " did not answer Tversion\n");
+                } else {
+                    print("9pmux: /srv/", name, " answers ", msize, "-byte messages\n");
+                    Task<int64> px = spawn MuxProxyRaw(sfd, listen, cert, msize);
+                    px.await();
+                }
+            }
+        }
+    } else if(cmp(mode, "forward") == 0) {
+        Task<string> a1 = spawn ProcessArgRaw(1);
+        Task<string> a2 = spawn ProcessArgRaw(2);
+        Task<string> a3 = spawn ProcessArgRaw(3);
+        string dialAddr = a1.await();
+        string pinned = a2.await();
+        string listen = a3.await();
+        if(len(dialAddr) == 0 || len(pinned) == 0 || len(listen) == 0) {
+            print("usage: 9pmux forward <dialAddr> <pinnedCertPath> <listenAddr>\n");
+        } else {
+            Task<int64> fw = spawn MuxForwardRaw(dialAddr, pinned, listen);
+            fw.await();
+        }
+    } else {
+        print("usage: 9pmux proxy <srvName> <listenAddr> <certPath>\n");
+        print("       9pmux forward <dialAddr> <pinnedCertPath> <listenAddr>\n");
+    }
+}

@@ -436,6 +436,111 @@ def relay_auth_stage(guest, cert, key, eml):
     print("RELAY AUTH STAGE PASS")
 
 
+def p9tls_stage(guest):
+    """P0.4: the mailbox view over TLS, two clients on one 9P session.
+
+    The proxy offers /srv/p9cap over TLS and gives the one session behind it
+    to its clients in turn; the forward half pins the proxy certificate and
+    republishes the connection as a plain listener that srv(1) and mount(1)
+    can use.  Two concurrent mounts prove the sharing; a forward pinned to
+    another certificate, and a plaintext client, prove the transport is
+    authenticated.
+    """
+
+    def fail(message):
+        print("P9 TLS STAGE FAIL", message)
+        raise AssertionError("9P over TLS checks failed: " + message)
+
+    # The proxy must own the session, so retire the local mount and its
+    # server; the store on disk is untouched.
+    guest("unmount /tmp/mailmnt >[2=1]; kill `{cat /tmp/capfs.pid} >[2=1]")
+    guest("sleep 2")
+    guest("rm -f /srv/mailcap")
+
+    # A server key and certificate, plus a second pair for the wrong pin.
+    guest("auth/rsagen -t 'service=tls role=client owner=*' >/tmp/9p.key")
+    guest("auth/rsa2x509 'C=US CN=o9mail-p9' /tmp/9p.key | "
+          "auth/pemencode CERTIFICATE >/tmp/9p.cert")
+    guest("cat /tmp/9p.key >/mnt/factotum/ctl")
+    guest("auth/rsagen -t 'service=tls role=client owner=*' >/tmp/9p-other.key")
+    guest("auth/rsa2x509 'C=US CN=o9mail-p9-other' /tmp/9p-other.key | "
+          "auth/pemencode CERTIFICATE >/tmp/9p-other.cert")
+
+    guest("n=`{awk '{for(i=1;i<=NF;i++)if($i~/^n=/){sub(/^n=/,\"\",$i);"
+          "print $i}}' /tmp/cap-alice.key}")
+    guest("e=`{awk '{for(i=1;i<=NF;i++)if($i~/^ek=/){sub(/^ek=/,\"\",$i);"
+          "print $i}}' /tmp/cap-alice.key}")
+
+    guest("/tmp/mailfs p9cap /tmp/capstore /tmp/keys-alice.tab </dev/null "
+          ">/tmp/cap-p9fs.log >[2=1] & echo $apid >/tmp/cap-p9fs.pid")
+    guest("sleep 2; chmod 666 /srv/p9cap")
+
+    guest("/tmp/9pmux proxy p9cap tcp!*!2568 /tmp/9p.cert "
+          ">/tmp/cap-9pmux.log >[2=1] & echo $apid >/tmp/cap-9pmux.pid")
+    guest("sleep 1")
+    guest("/tmp/9pmux forward tcp!10.0.2.15!2568 /tmp/9p.cert "
+          "tcp!10.0.2.15!2569 >/tmp/cap-9pmux-fwd.log >[2=1] & "
+          "echo $apid >/tmp/cap-9pmux-fwd.pid")
+    guest("sleep 2")
+    guest("cat /tmp/cap-9pmux.log")
+    guest("cat /tmp/cap-9pmux-fwd.log")
+    guest("cat /tmp/cap-p9fs.log")
+
+    guest("mkdir /tmp/pxmnt /tmp/pxmnt2 /tmp/pxbad /tmp/pxplain")
+    guest("srv tcp!10.0.2.15!2569 pxmnt; echo cap-p9-srv $status")
+    guest("mount /srv/pxmnt /tmp/pxmnt; echo cap-p9-mount $status", timeout=45)
+    guest("srv tcp!10.0.2.15!2569 pxmnt2; echo cap-p9-srv2 $status")
+    guest("mount /srv/pxmnt2 /tmp/pxmnt2; echo cap-p9-mount2 $status",
+          timeout=45)
+
+    def auth_and_read(mnt, tag):
+        guest("cid=0; cid=`{cat %s/clone}; "
+              "echo cap-p9-clone-%s $cid" % (mnt, tag))
+        guest("echo auth alice >%s/$cid/ctl" % mnt)
+        guest("/tmp/mail-respond respond alice $n $e %s/$cid/challenge.tab "
+              "/tmp/cap-p9-resp-%s.tab" % (mnt, tag))
+        guest("cat /tmp/cap-p9-resp-%s.tab >%s/$cid/response.tab"
+              % (tag, mnt))
+        guest("cat %s/$cid/status.tab" % mnt)
+        guest("echo cap-p9-principal-%s `{cat %s/$cid/view/principal}"
+              % (tag, mnt))
+        guest("echo correct-passphrase-123 >%s/$cid/view/unlock" % mnt)
+        guest("cat %s/$cid/view/status" % mnt)
+        guest("x=`{awk '/^id=/{sub(/^id=/,\"\");print;exit}' "
+              "%s/$cid/view/inbox/index.tab}; echo $x >%s/$cid/view/inbox/select"
+              % (mnt, mnt))
+        guest("cat %s/$cid/view/inbox/message >/tmp/cap-p9-msg-%s"
+              % (mnt, tag))
+        guest("echo cap-p9-msg-%s `{grep -c 'Subject: cap-msg' "
+              "/tmp/cap-p9-msg-%s}" % (tag, tag))
+
+    auth_and_read("/tmp/pxmnt", "a")
+    auth_and_read("/tmp/pxmnt2", "b")
+
+    # a proxy pinned to another certificate must not get a session through
+    guest("/tmp/9pmux forward tcp!10.0.2.15!2568 /tmp/9p-other.cert "
+          "tcp!10.0.2.15!2570 >/tmp/cap-9pmux-bad.log >[2=1] & "
+          "echo $apid >/tmp/cap-9pmux-bad.pid")
+    guest("sleep 2")
+    guest("srv tcp!10.0.2.15!2570 pxbad")
+    guest("mount /srv/pxbad /tmp/pxbad; echo cap-p9-bad $status", timeout=45)
+    guest("x=`{cat /tmp/pxbad/clone >[2]/dev/null}; echo cap-p9-badclone $x")
+    guest("cat /tmp/cap-9pmux-bad.log")
+
+    # a plaintext client straight to the proxy must not get a session either
+    guest("srv tcp!10.0.2.15!2568 pxplain")
+    guest("mount /srv/pxplain /tmp/pxplain; echo cap-p9-plain $status",
+          timeout=45)
+    guest("x=`{cat /tmp/pxplain/clone >[2]/dev/null}; echo cap-p9-plainclone $x")
+
+    guest("unmount /tmp/pxmnt >[2=1]; unmount /tmp/pxmnt2 >[2=1]")
+    guest("unmount /tmp/pxbad >[2=1]; unmount /tmp/pxplain >[2=1]")
+    guest("rm -f /srv/pxmnt /srv/pxmnt2 /srv/pxbad /srv/pxplain")
+    guest("kill `{cat /tmp/cap-9pmux-bad.pid} `{cat /tmp/cap-9pmux-fwd.pid} "
+          "`{cat /tmp/cap-9pmux.pid} `{cat /tmp/cap-p9fs.pid} >[2=1]")
+    print("P9 TLS STAGE PASS")
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: test_mailbox_cap_qemu.py /path/to/9front.img")
@@ -449,7 +554,7 @@ def main():
         cert_b, key_b, digest_b = smtp_stub.make_cert(work, "/CN=o9mail-stub-b")
         smtp_stub.thumbprint_file(work / "trust-a.pin", [digest_a])
         smtp_stub.thumbprint_file(work / "trust-b.pin", [digest_b])
-        for name in ("mailfs", "enroll", "respond", "smtpd", "smtpout", "test_rate", "o9backup", "test_auth", "test_queuecrypt", "test_mx", "mailq", "o9passwd"):
+        for name in ("mailfs", "enroll", "respond", "smtpd", "smtpout", "test_rate", "o9backup", "test_auth", "test_queuecrypt", "test_mx", "9pmux", "mailq", "o9passwd"):
             with (work / f"{name}.c").open("w") as output:
                 subprocess.run([str(O9 / "o9c/o9c"), f"{name}.o9"],
                                cwd=PROJECT, stdout=output, check=True)
@@ -470,7 +575,7 @@ def main():
         runtime = ("mkfile", "o9.h", "o9_runtime.c", "o9_filetree.c",
                    "o9_view.c", "o9_tab_discard.c", "o9_crypto.c",
                    "monocypher.c", "monocypher.h", "o9_dispatch_amd64.s")
-        for name in ("mailfs.c", "enroll.c", "respond.c", "smtpd.c", "smtpout.c", "test_rate.c", "o9backup.c", "test_auth.c", "test_queuecrypt.c", "test_mx.c", "mailq.c", "o9passwd.c"):
+        for name in ("mailfs.c", "enroll.c", "respond.c", "smtpd.c", "smtpout.c", "test_rate.c", "o9backup.c", "test_auth.c", "test_queuecrypt.c", "test_mx.c", "9pmux.c", "mailq.c", "o9passwd.c"):
             subprocess.run(["mcopy", "-i", fat, str(work / name),
                             f"::o9mail/{name}"], check=True)
         for name in runtime:
@@ -564,6 +669,7 @@ def main():
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/o9backup.6 /tmp/o9mail/o9backup.c",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/test_auth.6 /tmp/o9mail/test_auth.c",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/test_mx.6 /tmp/o9mail/test_mx.c",
+                    "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/9pmux.6 /tmp/o9mail/9pmux.c",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/test_queuecrypt.6 /tmp/o9mail/test_queuecrypt.c",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/mailq.6 /tmp/o9mail/mailq.c",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/o9passwd.6 /tmp/o9mail/o9passwd.c",
@@ -576,6 +682,7 @@ def main():
                     "6l -o /tmp/o9backup-bin /tmp/o9mail/o9backup.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/auth-test /tmp/o9mail/test_auth.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/mx-test /tmp/o9mail/test_mx.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
+                    "6l -o /tmp/9pmux /tmp/o9mail/9pmux.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/queue-test /tmp/o9mail/test_queuecrypt.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/mailq /tmp/o9mail/mailq.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/o9passwd-bin /tmp/o9mail/o9passwd.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
@@ -970,6 +1077,7 @@ def main():
                           "/tmp/cap-queue.eml")
                 mx_stage(guest, "/tmp/cap-queue.eml")
                 relay_auth_stage(guest, cert_a, key_a, "/tmp/cap-queue.eml")
+                p9tls_stage(guest)
                 guest("echo cap-authfail-ghosts "
                       "`{ls /tmp/capstore/.authfail/ghost* >[2]/dev/null | wc -l}")
                 guest("/tmp/o9passwd-bin o9passwd >/tmp/cap-usage.txt >[2=1]")
@@ -1201,6 +1309,32 @@ def main():
                          "an authenticated submission was not delivered")):
                     if not has_line(line):
                         failures.append(why)
+                if re.search(r"(?m)^cap-p9-clone-a (\d+)\r?$",
+                             transcript) is None:
+                    failures.append("the first TLS client got no 9P session")
+                if re.search(r"(?m)^cap-p9-clone-b (\d+)\r?$",
+                             transcript) is None:
+                    failures.append(
+                        "a second concurrent TLS client got no 9P session")
+                for line, why in (
+                        ("cap-p9-msg-a 1",
+                         "the first TLS client could not read a message"),
+                        ("cap-p9-msg-b 1",
+                         "the second TLS client could not read a message"),
+                        ("cap-p9-principal-a alice",
+                         "the first TLS client was not authenticated"),
+                        ("cap-p9-principal-b alice",
+                         "the second TLS client was not authenticated")):
+                    if not has_line(line):
+                        failures.append(why)
+                if re.search(r"(?m)^cap-p9-badclone \d+\r?$",
+                             transcript) is not None:
+                    failures.append(
+                        "a proxy pinned to another certificate still served")
+                if re.search(r"(?m)^cap-p9-plainclone \d+\r?$",
+                             transcript) is not None:
+                    failures.append(
+                        "a plaintext client still got a 9P session")
                 if not has_line("MX PASS"):
                     failures.append("outbound target resolution checks failed")
                 for line, why in (
@@ -1289,6 +1423,8 @@ def main():
                 print("O9MAIL MAILBOX CAP PASS: 300 messages, paged listing, dedup, restart recovery")
             except Exception:
                 log.flush()
+                Path("/tmp/opencode/serial-last.log").write_text(
+                    logpath.read_text(errors="replace"))
                 print(logpath.read_text(errors="replace")[-26000:])
                 raise
             finally:
