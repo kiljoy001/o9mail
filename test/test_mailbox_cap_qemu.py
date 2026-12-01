@@ -21,7 +21,10 @@ import tempfile
 import time
 from pathlib import Path
 
+import smtp_stub
+
 PROJECT = Path(__file__).resolve().parents[1]
+KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 O9 = Path(os.environ.get("O9_ROOT", PROJECT.parent / "o9c-build-latest")).resolve()
 HALATHA = Path(os.environ.get("HALATHA_ROOT", PROJECT.parent / "halatha")).resolve()
 BUILDER = HALATHA / "extras/9front/kernel/build-kernel.py"
@@ -170,6 +173,81 @@ def auth_wire(port, user, password):
     print("AUTH WIRE PASS")
 
 
+def tls_stage(guest, cert_a, key_a, cert_b, key_b, eml):
+    """P0.1: a queued message must only reach a peer over a TLS it can trust.
+
+    Four cases against a host-side SMTP stub (the guest dials 10.0.2.2):
+      a  STARTTLS with the pinned certificate        -> delivered over TLS
+      b  STARTTLS with another certificate           -> refused, kept queued
+      c  no STARTTLS with O9MAIL_TLS_POLICY=require  -> refused, kept queued
+      d  no STARTTLS, opportunistic (the default)    -> delivered in clear
+    """
+
+    def fail(message):
+        print("TLS STAGE FAIL", message)
+        raise AssertionError("outbound TLS policy checks failed: " + message)
+
+    def queue(name):
+        guest("rm -rf /tmp/o9tls-%s; mkdir /tmp/o9tls-%s" % (name, name))
+        guest("O9MAIL_QUEUE_KEY=%s /tmp/mail-smtpout smtpout -q "
+              "/tmp/o9tls-%s -s 10.0.2.15 -p 9999 -d cirno sender@cirno "
+              "alice@cirno %s" % (KEY, name, eml))
+
+    def deliver(name, port, pin="", policy=""):
+        prefix = ""
+        if policy:
+            prefix = "O9MAIL_TLS_POLICY=%s " % policy
+        pinarg = ""
+        if pin:
+            pinarg = "-pin %s " % pin
+        guest("O9MAIL_QUEUE_KEY=%s %s/tmp/mailq mailq -o /tmp/o9tls-%s "
+              "-s 10.0.2.2 -p %d -d cirno %s-1 >>/tmp/o9tls-%s.log >[2=1]"
+              % (KEY, prefix, name, port, pinarg, name))
+        guest("echo cap-tls-%s-left `{ls /tmp/o9tls-%s/*.eml "
+              ">[2]/dev/null | wc -l}" % (name, name))
+
+    # a: pinned certificate, delivered over TLS
+    stub = smtp_stub.SmtpStub(0, cert_a, key_a, offer_starttls=True).start()
+    queue("a")
+    deliver("a", stub.port, pin="/tmp/o9mail/trust-a.pin")
+    stub.stop()
+    if len(stub.messages) != 1:
+        fail("a: stub received %d messages, want 1" % len(stub.messages))
+    if not stub.messages[0]["tls"]:
+        fail("a: message arrived without TLS")
+    guest("echo cap-tls-a-verified `{grep -c 'tls verified' /tmp/o9tls-a.log}")
+
+    # b: another certificate than the pinned one, refused and queued
+    stub = smtp_stub.SmtpStub(0, cert_b, key_b, offer_starttls=True).start()
+    queue("b")
+    deliver("b", stub.port, pin="/tmp/o9mail/trust-a.pin")
+    stub.stop()
+    if stub.messages:
+        fail("b: a mismatched certificate still delivered the message")
+    guest("echo cap-tls-b-pin `{grep -c 'pinned certificate' /tmp/o9tls-b.log}")
+
+    # c: no STARTTLS under a require policy, refused and queued
+    stub = smtp_stub.SmtpStub(0, offer_starttls=False).start()
+    queue("c")
+    deliver("c", stub.port, policy="require")
+    stub.stop()
+    if stub.messages:
+        fail("c: a peer without STARTTLS delivered under a require policy")
+    guest("echo cap-tls-c-required `{grep -c 'STARTTLS required' /tmp/o9tls-c.log}")
+
+    # d: no STARTTLS under the default policy, delivered in clear
+    stub = smtp_stub.SmtpStub(0, offer_starttls=False).start()
+    queue("d")
+    deliver("d", stub.port)
+    stub.stop()
+    if len(stub.messages) != 1:
+        fail("d: stub received %d messages, want 1" % len(stub.messages))
+    if stub.messages[0]["tls"]:
+        fail("d: opportunistic delivery used TLS unexpectedly")
+
+    print("TLS STAGE PASS")
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: test_mailbox_cap_qemu.py /path/to/9front.img")
@@ -179,6 +257,10 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="o9mail-cap-") as temporary:
         work = Path(temporary)
+        cert_a, key_a, digest_a = smtp_stub.make_cert(work, "/CN=o9mail-stub-a")
+        cert_b, key_b, digest_b = smtp_stub.make_cert(work, "/CN=o9mail-stub-b")
+        smtp_stub.thumbprint_file(work / "trust-a.pin", [digest_a])
+        smtp_stub.thumbprint_file(work / "trust-b.pin", [digest_b])
         for name in ("mailfs", "enroll", "respond", "smtpd", "smtpout", "test_rate", "o9backup", "test_auth", "test_queuecrypt", "mailq", "o9passwd"):
             with (work / f"{name}.c").open("w") as output:
                 subprocess.run([str(O9 / "o9c/o9c"), f"{name}.o9"],
@@ -205,6 +287,9 @@ def main():
                             f"::o9mail/{name}"], check=True)
         for name in runtime:
             subprocess.run(["mcopy", "-i", fat, str(O9 / name),
+                            f"::o9mail/{name}"], check=True)
+        for name in ("trust-a.pin", "trust-b.pin"):
+            subprocess.run(["mcopy", "-i", fat, str(work / name),
                             f"::o9mail/{name}"], check=True)
         for path in (O9 / "libtab").glob("*.[ch]"):
             subprocess.run(["mcopy", "-i", fat, str(path),
@@ -690,6 +775,8 @@ def main():
 
                 log.flush()
                 auth_wire(12561, "alice", "secret")
+                tls_stage(guest, cert_a, key_a, cert_b, key_b,
+                          "/tmp/cap-queue.eml")
                 guest("echo cap-authfail-ghosts "
                       "`{ls /tmp/capstore/.authfail/ghost* >[2]/dev/null | wc -l}")
                 guest("/tmp/o9passwd-bin o9passwd >/tmp/cap-usage.txt >[2=1]")
@@ -873,6 +960,24 @@ def main():
                     failures.append(
                         "reconcile rebuilt Inbox as %s, expected %d"
                         % (after.group(1), int(before.group(1)) + 1))
+                for line, why in (
+                        ("cap-tls-a-left 0",
+                         "a pinned TLS delivery left the entry queued"),
+                        ("cap-tls-a-verified 1",
+                         "a verified TLS delivery was not reported"),
+                        ("cap-tls-b-left 1",
+                         "a mismatched certificate dropped the entry"),
+                        ("cap-tls-b-pin 1",
+                         "a mismatched certificate was not reported"),
+                        ("cap-tls-c-left 1",
+                         "a peer without STARTTLS dropped the entry under a "
+                         "require policy"),
+                        ("cap-tls-c-required 1",
+                         "a require policy did not name STARTTLS as the reason"),
+                        ("cap-tls-d-left 0",
+                         "opportunistic delivery left the entry queued")):
+                    if not has_line(line):
+                        failures.append(why)
                 rts = set(re.findall(r"(?m)^cap-trash-rt (\w+) in\r?$", transcript))
                 outs = set(re.findall(r"(?m)^cap-trash-rt (\w+) out\r?$", transcript))
                 kept = set(re.findall(r"(?m)^cap-trash-rt (\w+) kept\r?$", transcript))

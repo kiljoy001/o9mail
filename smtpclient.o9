@@ -129,6 +129,8 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
     string out;
     c {
         char *c_smart, *c_from, *c_to, *c_body, *c_path, *c_dom, *c_pin;
+        char *c_policy;
+        int tls_require;
         char target_host[256];
         char addr[320];
         char reply[1024];
@@ -146,6 +148,13 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
         c_path = o9_string_cstr(bodyPath);
         c_dom = o9_string_cstr(localDomain);
         c_pin = o9_string_cstr(pinFile);
+        /* Outbound policy: "require" refuses a peer that offers no STARTTLS.
+         * A pin file already implies that, so the two are independent. */
+        tls_require = 0;
+        c_policy = getenv("O9MAIL_TLS_POLICY");
+        if(c_policy != nil &&
+           (strcmp(c_policy, "require") == 0 || strcmp(c_policy, "REQUIRE") == 0))
+            tls_require = 1;
         target_port = (int)port;
         if(target_port <= 0) target_port = 25;
 
@@ -441,6 +450,10 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
                                 goto deliver_finish;
                             }
                         }
+                        if(c_pin != nil && c_pin[0] != 0)
+                            print("smtpout: tls verified %s\n", target_host);
+                        else
+                            print("smtpout: tls unverified %s\n", target_host);
                         if(conn.cert != nil){
                             free(conn.cert);
                             conn.cert = nil;
@@ -472,9 +485,13 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
                             err_msg = smprint("%d EHLO after TLS rejected by %s", code >= 400 ? code : 451, target_host);
                             goto deliver_finish;
                         }
-                    } else if(c_pin != nil && c_pin[0] != 0){
-                        /* A pin file means TLS is required, not optional. */
-                        err_msg = smprint("451 4.7.0 %s did not offer STARTTLS required by the pin file", target_host);
+                    } else if((c_pin != nil && c_pin[0] != 0) || tls_require){
+                        /* A pin file and O9MAIL_TLS_POLICY=require both make
+                         * TLS mandatory; opportunistic remains the default. */
+                        if(c_pin != nil && c_pin[0] != 0)
+                            err_msg = smprint("451 4.7.0 %s did not offer STARTTLS required by the pin file", target_host);
+                        else
+                            err_msg = smprint("451 4.7.0 %s did not offer STARTTLS required by policy", target_host);
                         goto deliver_finish;
                     }
 
