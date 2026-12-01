@@ -380,7 +380,7 @@ client unlocks again. Without it (the default) the view stays unlocked until
 
 ## Security Boundary and Threat Model
 
-* **Transport Layer**: AppUser authenticates the client principal to the server; it does not encrypt the 9P wire transport. Only mount `/srv/mailfs` locally or over a secured network channel (such as TLS or a trusted grid network).
+* **Transport Layer**: AppUser authenticates the client principal to the server; it does not encrypt the 9P wire transport. For a remote mount, run `9pmux proxy <srvName> <listenAddr> <certPath>` next to `mailfs` and `9pmux forward <proxyAddr> <pinnedCertPath> <listenAddr>` on the client: the proxy offers the session over TLS and the forward pins the proxy certificate and republishes the tunnel as a plain listener for `srv(1)`/`mount(1)`. A bare `mount` of `/srv/mailfs` is local-only, or must ride a secured network channel.
 * **Zero-Knowledge Ingress**: `smtpd` uses public-key hybrid encryption (`O9SEAL3`, 1 MiB binary chunks). When an inbound email arrives, it is sealed using the recipient's RSA public key. The daemon has no access to recipient private keys and **cannot read** stored messages after writing them to disk.
 * **At-Rest Vault Encryption**: Mailboxes and account records on disk are encrypted using Monocypher XChaCha20-Poly1305 and Argon2id key derivation. Each user directory (`0700`) contains random opaque `.enc` files (`0600`).
 * **Daemon Restart State**: After a daemon restart, all mailboxes remain locked. Unsealing uses the factotum in `mailfs`'s namespace; in the per-user deployment that is the user's own factotum, so `mailfs` stores no private key. A shared multi-user process would require the users' keys in its factotum (escrow).

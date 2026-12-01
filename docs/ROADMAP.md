@@ -196,9 +196,10 @@ and the assertion that proves the slice.
 
 **P0.4 9P transport confidentiality for remote mounts**
 - Why: README states the 9P wire is unencrypted (section 2.2).
-- Work: either document a supported TLS tunnel for 9P mounts (e.g. `tlsclient` on a `net` dial) with a tested recipe, or implement a wrapping service. Decide with Scott: the cheapest correct answer may be a documented, tested `tlsclient`-over-TCP mount path for remote clients.
-- Test: a QEMU harness that mounts the exported view over a TLS-wrapped connection and reads one message; assert the plaintext never appears on a sniffed socket (host-side tap on the loopback of the tunnel).
-- Done when: the remote mount reads mail and the host tap sees only TLS records.
+- Decision 2026-12-01 (Scott): a 9P proxy over TLS inside o9mail; no o9c change and no separate `tlsclient` recipe.
+- Work: `9pmux.o9`. `9pmux proxy <srvName> <listenAddr> <certPath>` takes the one 9P session behind `/srv/<srvName>` and offers it over TLS. Because every open of a srv file shares that one connection, clients take turns: a one-byte pipe is the turnstile, a client holds it from its request until its reply, and each connection gets a slot that offsets its fids. With one request in flight no tag rewriting is needed, and the fid offset needs no shared table. Each connection is served in its own process (`rfork` with a copied fd group), because `spawn` is a libthread thread and a blocking read in one task would freeze the whole server. `9pmux forward <dialAddr> <pinnedCertPath> <listenAddr>` dials the proxy, refuses a certificate other than the pinned one, and republishes the tunnel as a plain listener for `srv(1)`/`mount(1)`.
+- Test: `test/test_p9tls_qemu.py` (one boot, targeted) seeds one message, mounts the view twice at once through proxy and forward, authenticates and reads the message on both mounts, and asserts that a forward pinned to a second certificate and a plaintext 9P client straight to the proxy port both get no session. `p9tls_stage` in `test/test_mailbox_cap_qemu.py` carries the same checks in the full battery.
+- Done when: the remote mount reads mail and the tunnel refuses an unpinned certificate and a plaintext client. Met 2026-12-01 by `test/test_p9tls_qemu.py`. Still open: the test asserts that no plaintext 9P peer gets a session rather than tapping the socket, and the client half is `9pmux forward` on the client machine (a stock `mount` has no TLS transport of its own).
 
 **P0.5 Backups: tested restore and a verify command**
 - Why: restore is untested (section 2.7).
@@ -277,5 +278,5 @@ Settled by Scott on 2026-11-30:
 
 Still open, and not to be started without Scott raising them:
 
-- **P0.4 9P remote access**: documented TLS tunnel versus a new authenticated transport. Do not start P0.4.
+- **P0.4 9P remote access**: the TLS proxy is in (2026-12-01); a packet-tap test and a packaged client half are still open.
 - **P1.5 1M acceptance**: enlarge the test image versus reduce per-message storage first.
