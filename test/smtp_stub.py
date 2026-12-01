@@ -67,11 +67,12 @@ class SmtpStub:
     """Serve one connection (or a few) and record what arrived."""
 
     def __init__(self, port, cert=None, key=None, offer_starttls=True,
-                 host="127.0.0.1"):
+                 host="127.0.0.1", greeting="220 stub ESMTP"):
         self.port = port
         self.cert = cert
         self.key = key
         self.offer_starttls = offer_starttls
+        self.greeting = greeting
         self.host = host
         self.messages = []
         self.log = []
@@ -119,7 +120,10 @@ class SmtpStub:
         conn.settimeout(30)
         tls = None
         self.log.append("connect")
-        conn.sendall(b"220 stub ESMTP\r\n")
+        conn.sendall(self.greeting.encode() + b"\r\n")
+        if not self.greeting.startswith("220"):
+            self.log.append("refused at greeting")
+            return
         f = conn.makefile("rb")
         while True:
             raw = f.readline()

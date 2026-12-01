@@ -124,11 +124,258 @@ function SmtpEnsureHeadersRaw(string rfc822, string domain) string {
     return out;
 }
 
-function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string sender, string to, string rfc822, string bodyPath, int64 bodyOffset, string pinFile) string {
+// A relay list ("a", "a:2526", "a,b:2526") becomes "host<TAB>port" lines, in
+// the order the operator wrote them.  Invalid entries are skipped.
+function SmtpRelaysRaw(string relays, int64 port) string {
+    string out;
+    c {
+        char *r = o9_string_cstr(relays);
+        char *p, *comma, *host, *colon, *end, *q;
+        char list[4096], buf[600];
+        vlong len = 0;
+        int pv, ok, hlen;
+
+        out = o9_string_from_c("");
+        list[0] = 0;
+        if(r != nil && r[0] != 0){
+            snprint(list, sizeof list, "%s", r);
+            p = list;
+            while(p != nil && *p != 0){
+                comma = strchr(p, ',');
+                if(comma != nil) *comma = 0;
+                host = p;
+                while(*host == ' ' || *host == '\t') host++;
+                end = host + strlen(host);
+                while(end > host && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+                pv = (int)port;
+                colon = strrchr(host, ':');
+                if(colon != nil && colon != host){
+                    ok = colon[1] != 0;
+                    for(q = colon + 1; *q != 0 && ok; q++)
+                        if(*q < '0' || *q > '9') ok = 0;
+                    if(ok){
+                        int v = atoi(colon + 1);
+                        if(v > 0 && v < 65536)
+                            pv = v;
+                        /* The host ends at the colon even when the port is
+                         * out of range, so the default port still applies. */
+                        *colon = 0;
+                    }
+                }
+                hlen = strlen(host);
+                /* A leftover colon means a malformed entry or an IPv6
+                 * literal, which this parser does not accept yet. */
+                if(strchr(host, ':') != nil)
+                    hlen = -1;
+                if(hlen > 0 && hlen < 256){
+                    snprint(buf, sizeof buf, "%s\t%d\n", host, pv);
+                    if(len + (vlong)strlen(buf) < (vlong)sizeof list){
+                        memmove(list + len, buf, strlen(buf));
+                        len += strlen(buf);
+                    }
+                }
+                if(comma == nil) break;
+                p = comma + 1;
+            }
+        }
+        if(len > 0){
+            list[len] = 0;
+            o9_string_release(out);
+            out = o9_string_from_c(list);
+        }
+        if(r != nil) free(r);
+    }
+    return out;
+}
+
+// Parse a /net/dns MX answer into "host<TAB>port" lines, lowest preference
+// first, then by name.  A null MX ("0 .") yields NULLMX; a domain with no
+// record falls back to the domain itself, which is an implicit MX.
+function SmtpMxParseRaw(string answer, string domain, int64 port) string {
+    string out;
+    c {
+        char *a = o9_string_cstr(answer);
+        char *d = o9_string_cstr(domain);
+        char *p, *eol, *tab, *sp, *end;
+        char hosts[16][256], sh[256], list[4096], buf[600];
+        int prefs[16];
+        int n, i, j, nullmx, len;
+
+        out = o9_string_from_c("");
+        list[0] = 0;
+        n = 0;
+        nullmx = 0;
+        len = 0;
+        if(a != nil){
+            p = a;
+            while(p != nil && *p != 0){
+                eol = strchr(p, '\n');
+                if(eol != nil) *eol = 0;
+                tab = strchr(p, '\t');
+                if(tab != nil){
+                    int pref = atoi(tab + 1);
+                    sp = strchr(tab + 1, ' ');
+                    while(sp != nil && (*sp == ' ' || *sp == '\t')) sp++;
+                    if(sp != nil && *sp != 0){
+                        end = sp + strlen(sp);
+                        while(end > sp && (end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t'))
+                            *--end = 0;
+                        while(end > sp && end[-1] == '.') *--end = 0;
+                        if(sp[0] == 0)
+                            nullmx = 1;
+                        else if(n < 16){
+                            prefs[n] = pref;
+                            snprint(hosts[n], sizeof hosts[n], "%s", sp);
+                            n++;
+                        }
+                    }
+                }
+                if(eol == nil) break;
+                p = eol + 1;
+            }
+        }
+        if(nullmx){
+            o9_string_release(out);
+            out = o9_string_from_c("NULLMX");
+        } else if(n == 0){
+            if(d != nil && d[0] != 0){
+                snprint(buf, sizeof buf, "%s\t%d\n", d, (int)port);
+                o9_string_release(out);
+                out = o9_string_from_c(buf);
+            }
+        } else {
+            for(i = 1; i < n; i++){
+                int spref = prefs[i];
+                snprint(sh, sizeof sh, "%s", hosts[i]);
+                j = i - 1;
+                while(j >= 0 && (prefs[j] > spref ||
+                      (prefs[j] == spref && strcmp(hosts[j], sh) > 0))){
+                    prefs[j+1] = prefs[j];
+                    snprint(hosts[j+1], sizeof hosts[j+1], "%s", hosts[j]);
+                    j--;
+                }
+                prefs[j+1] = spref;
+                snprint(hosts[j+1], sizeof hosts[j+1], "%s", sh);
+            }
+            for(i = 0; i < n; i++){
+                snprint(buf, sizeof buf, "%s\t%d\n", hosts[i], (int)port);
+                if(len + strlen(buf) < (int)sizeof list){
+                    memmove(list + len, buf, strlen(buf));
+                    len += strlen(buf);
+                }
+            }
+            list[len] = 0;
+            o9_string_release(out);
+            out = o9_string_from_c(list);
+        }
+        if(a != nil) free(a);
+        if(d != nil) free(d);
+    }
+    return out;
+}
+
+// The domain of the first envelope recipient.
+function SmtpRcptDomainRaw(string to) string {
+    string out;
+    c {
+        char *t = o9_string_cstr(to);
+        char dom[256];
+        char *comma, *p, *at, *end;
+
+        out = o9_string_from_c("");
+        if(t != nil){
+            comma = strchr(t, ',');
+            if(comma != nil) *comma = 0;
+            p = t;
+            while(*p == ' ' || *p == '\t') p++;
+            at = strrchr(p, '@');
+            if(at != nil && at[1] != 0){
+                snprint(dom, sizeof dom, "%s", at + 1);
+                end = dom + strlen(dom);
+                while(end > dom && (end[-1] == ' ' || end[-1] == '\t' ||
+                                    end[-1] == '\r' || end[-1] == '\n'))
+                    *--end = 0;
+                o9_string_release(out);
+                out = o9_string_from_c(dom);
+            }
+            free(t);
+        }
+    }
+    return out;
+}
+
+// Ask /net/dns for the MX records of a domain; the raw answer, or "".
+function SmtpMxQueryRaw(string domain) string {
+    string out;
+    c {
+        char *d = o9_string_cstr(domain);
+        char qbuf[300], rbuf[4096];
+        int dfd, n;
+
+        out = o9_string_from_c("");
+        if(d != nil && d[0] != 0){
+            dfd = open("/net/dns", ORDWR);
+            if(dfd >= 0){
+                snprint(qbuf, sizeof qbuf, "%s mx", d);
+                seek(dfd, 0, 0);
+                if(write(dfd, qbuf, strlen(qbuf)) == strlen(qbuf)){
+                    seek(dfd, 0, 0);
+                    n = read(dfd, rbuf, sizeof rbuf - 1);
+                    if(n > 0){
+                        rbuf[n] = 0;
+                        o9_string_release(out);
+                        out = o9_string_from_c(rbuf);
+                    }
+                }
+                close(dfd);
+            }
+            free(d);
+        }
+    }
+    return out;
+}
+
+function SmtpTargetPortRaw(string s) int64 {
+    int64 v;
+    c {
+        char *p;
+
+        v = 0;
+        p = o9_string_cstr(s);
+        if(p != nil){
+            v = atoi(p);
+            free(p);
+        }
+    }
+    return v;
+}
+
+// Targets for one delivery: the relay list when a smarthost is configured,
+// otherwise the MX hosts of the first recipient, or the domain itself when it
+// published no MX record.
+function SmtpTargetsRaw(string to, string localDomain, int64 port) string {
+    Task<string> dt = spawn SmtpRcptDomainRaw(to);
+    string dom = dt.take();
+    if(dom == nil || len(dom) == 0) {
+        dom = localDomain;
+    }
+    if(dom == nil || len(dom) == 0) {
+        return "";
+    }
+    Task<string> qt = spawn SmtpMxQueryRaw(dom);
+    string answer = qt.take();
+    Task<string> pt = spawn SmtpMxParseRaw(answer, dom, port);
+    return pt.take();
+}
+
+// One attempt against one host.  A failure that happened before any SMTP
+// command was accepted is returned with a leading "R" so the caller can try
+// the next target; everything else is the delivery result itself.
+function SmtpDeliverHostRaw(string host, int64 port, string localDomain, string sender, string to, string rfc822, string bodyPath, int64 bodyOffset, string pinFile) string {
     use { sec mp }
     string out;
     c {
-        char *c_smart, *c_from, *c_to, *c_body, *c_path, *c_dom, *c_pin;
+        char *c_host, *c_from, *c_to, *c_body, *c_path, *c_dom, *c_pin;
         char *c_policy;
         int tls_require;
         char target_host[256];
@@ -141,7 +388,8 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
         char *err_msg = nil;
 
         out = nil;
-        c_smart = o9_string_cstr(smarthost);
+        fd = -1;
+        c_host = o9_string_cstr(host);
         c_from = o9_string_cstr(sender);
         c_to = o9_string_cstr(to);
         c_body = o9_string_cstr(rfc822);
@@ -253,60 +501,15 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
             strcpy(myhost, "localhost");
         }
 
-        /* Determine target host */
-        if(c_smart != nil && c_smart[0] != 0){
-            strncpy(target_host, c_smart, sizeof(target_host)-1);
+        /* The caller resolved the target; this attempt is for one host. */
+        target_host[0] = 0;
+        if(c_host != nil){
+            strncpy(target_host, c_host, sizeof(target_host)-1);
             target_host[sizeof(target_host)-1] = 0;
-        } else {
-            /* Extract the domain from the first envelope recipient. */
-            char *at = strrchr(rcpts[0], '@');
-            char *dom = (at != nil) ? (at + 1) : rcpts[0];
-            if(dom == nil || dom[0] == 0) dom = "localhost";
-
-            /* Query MX via /net/dns */
-            target_host[0] = 0;
-            int dfd = open("/net/dns", ORDWR);
-            if(dfd >= 0){
-                char qbuf[256], rbuf[4096];
-                int best_pref = 999999;
-                snprint(qbuf, sizeof qbuf, "%s mx", dom);
-                seek(dfd, 0, 0);
-                if(write(dfd, qbuf, strlen(qbuf)) == strlen(qbuf)){
-                    seek(dfd, 0, 0);
-                    n = read(dfd, rbuf, sizeof(rbuf)-1);
-                    if(n > 0){
-                        rbuf[n] = 0;
-                        char *p = rbuf;
-                        while(p != nil && *p != 0){
-                            char *eol = strchr(p, '\n');
-                            if(eol != nil) *eol = 0;
-                            char *tab = strchr(p, '\t');
-                            if(tab != nil){
-                                int pref = atoi(tab + 1);
-                                char *sp = strchr(tab + 1, ' ');
-                                while(sp != nil && (*sp == ' ' || *sp == '\t')) sp++;
-                                if(sp != nil && *sp != 0){
-                                    if(pref < best_pref){
-                                        best_pref = pref;
-                                        strncpy(target_host, sp, sizeof(target_host)-1);
-                                        target_host[sizeof(target_host)-1] = 0;
-                                        char *end = target_host + strlen(target_host) - 1;
-                                        while(end >= target_host && (*end == ' ' || *end == '\r' || *end == '\n'))
-                                            *end-- = 0;
-                                    }
-                                }
-                            }
-                            if(eol == nil) break;
-                            p = eol + 1;
-                        }
-                    }
-                }
-                close(dfd);
-            }
-            if(target_host[0] == 0){
-                strncpy(target_host, dom, sizeof(target_host)-1);
-                target_host[sizeof(target_host)-1] = 0;
-            }
+        }
+        if(target_host[0] == 0){
+            err_msg = smprint("451 4.3.0 no target host for the delivery");
+            goto deliver_finish;
         }
 
         /* Dial destination MTA */
@@ -326,7 +529,7 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
             close(cfd);
         }
         if(fd < 0){
-            err_msg = smprint("451 4.4.1 dial %s failed: %r", addr);
+            err_msg = smprint("R451 4.4.1 dial %s failed: %r", addr);
         } else {
             /* 1. Read greeting */
             int total = 0, lpos = 0;
@@ -349,8 +552,12 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
                 }
             }
 
-            if(code != 220){
-                err_msg = smprint("%d bad banner from %s", code >= 400 ? code : 451, target_host);
+            if(code == 0){
+                err_msg = smprint("R451 4.4.2 %s closed the connection before the banner", target_host);
+            } else if(code >= 400 && code < 500){
+                err_msg = smprint("R%d 4.4.1 %s deferred the connection", code, target_host);
+            } else if(code != 220){
+                err_msg = smprint("%d bad banner from %s", code, target_host);
             } else {
                 /* 2. Send EHLO */
                 snprint(cmd, sizeof cmd, "EHLO %s\r\n", myhost);
@@ -675,15 +882,20 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
                 }
             }
             close(fd);
+            fd = -1;
         }
 
     deliver_finish:
+        /* A retryable failure returns after the greeting was read; close the
+         * connection so the next target starts clean and no descriptor leaks. */
+        if(fd >= 0)
+            close(fd);
         if(err_msg != nil){
             out = o9_string_from_c(err_msg);
             free(err_msg);
         }
 
-        if(c_smart != nil) free(c_smart);
+        if(c_host != nil) free(c_host);
         if(c_from != nil) free(c_from);
         if(c_to != nil) free(c_to);
         if(c_body != nil) free(c_body);
@@ -692,6 +904,66 @@ function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string
         if(c_pin != nil) free(c_pin);
     }
     return out;
+}
+
+// Deliver to the first target that accepts the connection; a null MX or a
+// permanent answer stops the list, and a failure after the greeting is never
+// retried elsewhere because the message may already be in flight.
+function SmtpDeliverRaw(string smarthost, int64 port, string localDomain, string sender, string to, string rfc822, string bodyPath, int64 bodyOffset, string pinFile) string {
+    int64 p = port;
+    if(p <= 0) {
+        p = 25;
+    }
+    string targets;
+    if(smarthost != nil && len(smarthost) > 0) {
+        Task<string> rt = spawn SmtpRelaysRaw(smarthost, p);
+        targets = rt.take();
+    } else {
+        Task<string> tt = spawn SmtpTargetsRaw(to, localDomain, p);
+        targets = tt.take();
+    }
+    if(cmp(targets, "NULLMX") == 0) {
+        return "550 5.1.2 recipient domain does not accept mail (null MX)";
+    }
+    if(targets == nil || len(targets) == 0) {
+        return "551 5.1.1 no route to the recipient domain";
+    }
+    String lines = new String(targets);
+    int64 n = lines.count("\n") + 1;
+    int64 i = 0;
+    string last = "";
+    while(i < n) {
+        string row = lines.line(i);
+        i = i + 1;
+        if(len(row) > 0) {
+            String cells = new String(row);
+            string host = cells.field("\t", 0);
+            string ps = cells.field("\t", 1);
+            int64 hp = p;
+            if(len(ps) > 0) {
+                Task<int64> hv = spawn SmtpTargetPortRaw(ps);
+                int64 v = hv.take();
+                if(v > 0 && v < 65536) {
+                    hp = v;
+                }
+            }
+            if(len(host) > 0) {
+                Task<string> dt = spawn SmtpDeliverHostRaw(host, hp, localDomain,
+                    sender, to, rfc822, bodyPath, bodyOffset, pinFile);
+                string err = dt.take();
+                if(err == nil || len(err) == 0) {
+                    return err;
+                }
+                String es = new String(err);
+                if(es.startsWith("R")) {
+                    last = es.slice(1, len(err) - 1);
+                } else {
+                    return err;
+                }
+            }
+        }
+    }
+    return last;
 }
 
 // Write a message into the outbound retry queue.  The file keeps the same

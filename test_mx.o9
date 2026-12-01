@@ -1,0 +1,101 @@
+// Offline checks for outbound target resolution: MX ordering, a null MX, the
+// implicit MX fallback, and the relay list syntax.
+import "smtpclient.o9";
+
+main {
+    int64 bad = 0;
+    string got;
+    string want;
+    Task<string> t;
+
+    t = spawn SmtpMxParseRaw(
+        "example.com.\t20 b.example.\nexample.com.\t10 a.example.\n",
+        "example.com", 25);
+    got = t.take();
+    want = cat("a.example\t25\n", "b.example\t25\n");
+    if(cmp(got, want) != 0) {
+        print("MX FAIL order: got [", got, "] want [", want, "]\n");
+        bad = bad + 1;
+    }
+
+    t = spawn SmtpMxParseRaw("d.\t10 z.d.\nd.\t10 a.d.\n", "d", 2525);
+    got = t.take();
+    want = cat("a.d\t2525\n", "z.d\t2525\n");
+    if(cmp(got, want) != 0) {
+        print("MX FAIL name-order: got [", got, "] want [", want, "]\n");
+        bad = bad + 1;
+    }
+
+    t = spawn SmtpMxParseRaw("d.\t0 .\n", "d", 25);
+    got = t.take();
+    if(cmp(got, "NULLMX") != 0) {
+        print("MX FAIL null-mx: got [", got, "]\n");
+        bad = bad + 1;
+    }
+
+    t = spawn SmtpMxParseRaw("", "implicit.example", 25);
+    got = t.take();
+    if(cmp(got, "implicit.example\t25\n") != 0) {
+        print("MX FAIL implicit: got [", got, "]\n");
+        bad = bad + 1;
+    }
+
+    t = spawn SmtpMxParseRaw("not a record at all\n", "g.example", 25);
+    got = t.take();
+    if(cmp(got, "g.example\t25\n") != 0) {
+        print("MX FAIL garbage: got [", got, "]\n");
+        bad = bad + 1;
+    }
+
+    t = spawn SmtpRelaysRaw("relay.example", 25);
+    got = t.take();
+    if(cmp(got, "relay.example\t25\n") != 0) {
+        print("MX FAIL relay-plain: got [", got, "]\n");
+        bad = bad + 1;
+    }
+
+    t = spawn SmtpRelaysRaw("relay.example:2526", 25);
+    got = t.take();
+    if(cmp(got, "relay.example\t2526\n") != 0) {
+        print("MX FAIL relay-port: got [", got, "]\n");
+        bad = bad + 1;
+    }
+
+    t = spawn SmtpRelaysRaw(" a.example:1 , b.example ", 25);
+    got = t.take();
+    want = cat("a.example\t1\n", "b.example\t25\n");
+    if(cmp(got, want) != 0) {
+        print("MX FAIL relay-list: got [", got, "] want [", want, "]\n");
+        bad = bad + 1;
+    }
+
+    t = spawn SmtpRelaysRaw("a.example:0", 25);
+    got = t.take();
+    if(cmp(got, "a.example\t25\n") != 0) {
+        print("MX FAIL relay-bad-port: got [", got, "]\n");
+        bad = bad + 1;
+    }
+
+    t = spawn SmtpRelaysRaw(":25", 25);
+    got = t.take();
+    if(len(got) != 0) {
+        print("MX FAIL relay-empty-host: got [", got, "]\n");
+        bad = bad + 1;
+    }
+
+    t = spawn SmtpRcptDomainRaw("alice@example.com");
+    got = t.take();
+    if(cmp(got, "example.com") != 0) {
+        print("MX FAIL rcpt-domain: got [", got, "]\n");
+        bad = bad + 1;
+    }
+
+    t = spawn SmtpRcptDomainRaw("a@b.example, c@d.example");
+    got = t.take();
+    if(cmp(got, "b.example") != 0) {
+        print("MX FAIL rcpt-domain-list: got [", got, "]\n");
+        bad = bad + 1;
+    }
+
+    if(bad == 0) { print("MX PASS\n"); } else { print("MX FAIL\n"); }
+}

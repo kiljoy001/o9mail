@@ -248,6 +248,72 @@ def tls_stage(guest, cert_a, key_a, cert_b, key_b, eml):
     print("TLS STAGE PASS")
 
 
+def free_port():
+    """A port nothing is listening on, for the "first host is down" case."""
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+def mx_stage(guest, eml):
+    """P0.2: a relay list is tried in order; a permanent answer stops it."""
+
+    def fail(message):
+        print("MX STAGE FAIL", message)
+        raise AssertionError("relay failover checks failed: " + message)
+
+    def queue(name):
+        guest("rm -rf /tmp/o9mx-%s; mkdir /tmp/o9mx-%s" % (name, name))
+        guest("O9MAIL_QUEUE_KEY=%s /tmp/mail-smtpout smtpout -q "
+              "/tmp/o9mx-%s -s 10.0.2.15 -p 9999 -d cirno sender@cirno "
+              "alice@cirno %s" % (KEY, name, eml))
+
+    def deliver(name, relays):
+        guest("O9MAIL_QUEUE_KEY=%s /tmp/mailq mailq -o /tmp/o9mx-%s "
+              "-s '%s' -p 25 -d cirno -1 >>/tmp/o9mx-%s.log >[2=1]"
+              % (KEY, name, relays, name))
+        guest("echo cap-mx-%s-left `{ls /tmp/o9mx-%s/*.eml >[2]/dev/null "
+              "| wc -l}" % (name, name))
+
+    # 1. the first host is down: the message moves to the second
+    down = free_port()
+    ok = smtp_stub.SmtpStub(0, offer_starttls=False).start()
+    queue("a")
+    deliver("a", "10.0.2.2:%d,10.0.2.2:%d" % (down, ok.port))
+    ok.stop()
+    if len(ok.messages) != 1:
+        fail("a: the second relay received %d messages, want 1"
+             % len(ok.messages))
+
+    # 2. the first host defers at the greeting: try the second
+    defer = smtp_stub.SmtpStub(0, offer_starttls=False,
+                               greeting="450 4.3.0 try later").start()
+    ok2 = smtp_stub.SmtpStub(0, offer_starttls=False).start()
+    queue("b")
+    deliver("b", "10.0.2.2:%d,10.0.2.2:%d" % (defer.port, ok2.port))
+    defer.stop()
+    ok2.stop()
+    if len(ok2.messages) != 1:
+        fail("b: a 4xx greeting did not move to the second relay")
+
+    # 3. the first host refuses permanently: do not try the second
+    gone = smtp_stub.SmtpStub(0, offer_starttls=False,
+                              greeting="550 5.7.1 go away").start()
+    ok3 = smtp_stub.SmtpStub(0, offer_starttls=False).start()
+    queue("c")
+    deliver("c", "10.0.2.2:%d,10.0.2.2:%d" % (gone.port, ok3.port))
+    gone.stop()
+    ok3.stop()
+    if ok3.messages:
+        fail("c: a 5xx greeting still delivered to the second relay")
+    guest("echo cap-mx-c-failed `{ls /tmp/o9mx-c/*.failed >[2]/dev/null "
+          "| wc -l}")
+
+    print("MX STAGE PASS")
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: test_mailbox_cap_qemu.py /path/to/9front.img")
@@ -261,7 +327,7 @@ def main():
         cert_b, key_b, digest_b = smtp_stub.make_cert(work, "/CN=o9mail-stub-b")
         smtp_stub.thumbprint_file(work / "trust-a.pin", [digest_a])
         smtp_stub.thumbprint_file(work / "trust-b.pin", [digest_b])
-        for name in ("mailfs", "enroll", "respond", "smtpd", "smtpout", "test_rate", "o9backup", "test_auth", "test_queuecrypt", "mailq", "o9passwd"):
+        for name in ("mailfs", "enroll", "respond", "smtpd", "smtpout", "test_rate", "o9backup", "test_auth", "test_queuecrypt", "test_mx", "mailq", "o9passwd"):
             with (work / f"{name}.c").open("w") as output:
                 subprocess.run([str(O9 / "o9c/o9c"), f"{name}.o9"],
                                cwd=PROJECT, stdout=output, check=True)
@@ -282,7 +348,7 @@ def main():
         runtime = ("mkfile", "o9.h", "o9_runtime.c", "o9_filetree.c",
                    "o9_view.c", "o9_tab_discard.c", "o9_crypto.c",
                    "monocypher.c", "monocypher.h", "o9_dispatch_amd64.s")
-        for name in ("mailfs.c", "enroll.c", "respond.c", "smtpd.c", "smtpout.c", "test_rate.c", "o9backup.c", "test_auth.c", "test_queuecrypt.c", "mailq.c", "o9passwd.c"):
+        for name in ("mailfs.c", "enroll.c", "respond.c", "smtpd.c", "smtpout.c", "test_rate.c", "o9backup.c", "test_auth.c", "test_queuecrypt.c", "test_mx.c", "mailq.c", "o9passwd.c"):
             subprocess.run(["mcopy", "-i", fat, str(work / name),
                             f"::o9mail/{name}"], check=True)
         for name in runtime:
@@ -375,6 +441,7 @@ def main():
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/test_rate.6 /tmp/o9mail/test_rate.c",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/o9backup.6 /tmp/o9mail/o9backup.c",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/test_auth.6 /tmp/o9mail/test_auth.c",
+                    "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/test_mx.6 /tmp/o9mail/test_mx.c",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/test_queuecrypt.6 /tmp/o9mail/test_queuecrypt.c",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/mailq.6 /tmp/o9mail/mailq.c",
                     "6c -FV -DO9_HAVE_SRVRELEASE -I/tmp/o9mail -o /tmp/o9mail/o9passwd.6 /tmp/o9mail/o9passwd.c",
@@ -386,11 +453,13 @@ def main():
                     "6l -o /tmp/rate-test /tmp/o9mail/test_rate.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/o9backup-bin /tmp/o9mail/o9backup.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/auth-test /tmp/o9mail/test_auth.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
+                    "6l -o /tmp/mx-test /tmp/o9mail/test_mx.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/queue-test /tmp/o9mail/test_queuecrypt.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/mailq /tmp/o9mail/mailq.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "6l -o /tmp/o9passwd-bin /tmp/o9mail/o9passwd.6 /tmp/o9mail/libo9.a /amd64/lib/libndb.a /amd64/lib/libauth.a /amd64/lib/libmp.a /amd64/lib/libsec.a",
                     "/tmp/rate-test rate-test",
                     "/tmp/auth-test auth-test",
+                    "/tmp/mx-test mx-test",
                     "mkdir /tmp/capstore", "chmod 700 /tmp/capstore",
                     "auth/rsagen -b 2048 -t 'service=appuser app=o9mail appuser=alice hash=sha256' >/tmp/cap-alice.key",
                     "cat /tmp/cap-alice.key >/mnt/factotum/ctl",
@@ -777,6 +846,7 @@ def main():
                 auth_wire(12561, "alice", "secret")
                 tls_stage(guest, cert_a, key_a, cert_b, key_b,
                           "/tmp/cap-queue.eml")
+                mx_stage(guest, "/tmp/cap-queue.eml")
                 guest("echo cap-authfail-ghosts "
                       "`{ls /tmp/capstore/.authfail/ghost* >[2]/dev/null | wc -l}")
                 guest("/tmp/o9passwd-bin o9passwd >/tmp/cap-usage.txt >[2=1]")
@@ -978,6 +1048,18 @@ def main():
                          "opportunistic delivery left the entry queued")):
                     if not has_line(line):
                         failures.append(why)
+                if not has_line("MX PASS"):
+                    failures.append("outbound target resolution checks failed")
+                for line, why in (
+                        ("cap-mx-a-left 0",
+                         "relay failover left the delivered entry queued"),
+                        ("cap-mx-b-left 0",
+                         "a 4xx greeting left the entry queued instead of "
+                         "trying the next relay"),
+                        ("cap-mx-c-failed 1",
+                         "a 5xx greeting did not retire the entry")):
+                    if not has_line(line):
+                        failures.append(why)
                 rts = set(re.findall(r"(?m)^cap-trash-rt (\w+) in\r?$", transcript))
                 outs = set(re.findall(r"(?m)^cap-trash-rt (\w+) out\r?$", transcript))
                 kept = set(re.findall(r"(?m)^cap-trash-rt (\w+) kept\r?$", transcript))
@@ -1040,6 +1122,7 @@ def main():
                     if line.startswith("term% "):
                         continue
                     if (line.startswith("CAP-") or line.startswith("cap-") or
+                            line.startswith("MX ") or
                             line.startswith("RECOVERED") or
                             line.startswith("SIMULATED-") or
                             line.startswith("FLAT-") or
