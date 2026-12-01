@@ -748,10 +748,22 @@ cat /tmp/9pmux.key >/mnt/factotum/ctl
 key, so the key is generated with that role even though the proxy is the
 server side.
 
-On the client, copy `/lib/tls/9pmux.pem` over an authenticated channel and
-open the tunnel. `forward` checks the peer certificate against that file and
-refuses anything else, so a wrong file fails the mount instead of quietly
-downgrading:
+On the client, copy `/lib/tls/9pmux.pem` over an authenticated channel, post
+the pinned tunnel as a local service, and mount it. `srv` checks the peer
+certificate against that file and refuses anything else, so a wrong file fails
+the mount instead of quietly downgrading:
+
+```rc
+9pmux srv tcp!mail.mydomain.org!564 /lib/tls/9pmux.pem mailtls
+mount /srv/mailtls /mail
+```
+
+`9pmux srv` cannot mount for its caller: every o9 binary runs in its own
+namespace, so the mount would vanish with the process. `/srv` is shared, which
+is why the connection is posted there and mounted by the caller.
+
+For several local clients, `9pmux forward` does the same job and keeps a
+listener instead; every mount through it shares the one session:
 
 ```rc
 9pmux forward tcp!mail.mydomain.org!564 /lib/tls/9pmux.pem tcp!127.0.0.1!5649 &
