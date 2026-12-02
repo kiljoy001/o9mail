@@ -3784,10 +3784,10 @@ function MailCountsReconcileRaw(string userDir, string keyHex) int64 {
             const uchar*, const uchar*, ulong, const uchar*, ulong);
         uchar key[32], dk[32];
         uchar *plain, *dec;
-        char *u, *k, *p, *q, *e;
+        char *u, *k, *p, *e;
         char p1[1400], p2[1500], p3[1600], fp[1500], out[512];
         Dir *top = nil, *mid = nil, *leaf = nil;
-        vlong t[5], n[5], plen, clen, z;
+        vlong t[5], n[5], plen, clen, z, left, fl;
         int tfd, mfd, lfd, tn, mn, ln, i, j, l, fd, idx, haveKey;
         int hi, lo, nf;
 
@@ -3897,12 +3897,18 @@ function MailCountsReconcileRaw(string userDir, string keyHex) int64 {
                                                     if(nf == 5)
                                                         break;
                                                 }
-                                            /* folder is the sixth field */
+                                            /* The split above wrote a NUL
+                                             * over each of the five tabs, so
+                                             * step over the fields by their
+                                             * lengths; the folder is sixth. */
                                             p = (char*)dec;
                                             for(z = 0; z < 5 && p != nil; z++){
-                                                q = strchr(p, '\t');
-                                                if(q == nil) break;
-                                                p = q + 1;
+                                                left = (char*)dec + clen - p;
+                                                fl = strlen(p);
+                                                if(left <= 0 || fl >= left)
+                                                    p = nil;
+                                                else
+                                                    p = p + fl + 1;
                                             }
                                             if(p != nil){
                                                 e = strchr(p, '\n');
