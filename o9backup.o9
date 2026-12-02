@@ -4,6 +4,7 @@
 
 import "stdlib/process.o9";
 import "stdlib/string.o9";
+import "stdlib/file.o9";
 
 // Returns "<files> <verified>" so the caller can see whether every copy was
 // read back and matched the digest of the file it came from.
@@ -324,28 +325,730 @@ function BackupVerifyRaw(string dstRoot) string {
     return out;
 }
 
+// ---- restore over a newer store ------------------------------------------
+//
+// A backup is a ciphertext tree plus MANIFEST.  Copying it over a store that
+// has seen newer mail is not enough: the copy never deletes the newer
+// messages, and the counts cache and the dedup index in the tree being
+// overwritten describe mail the restore does not produce.  A restore needs
+// these steps, in this order, with the store stopped:
+//
+//   1. clear the reconcile state (counts.tab, dedup/ready, dedup/clean and the
+//      bucket tables) *before* anything else, so a restore that stops at any
+//      later point cannot leave ready certifying an index that no longer
+//      matches the messages;
+//   2. drop every file the MANIFEST does not list, so the newer messages,
+//      their flags and sidecars, and a stale MANIFEST are gone;
+//   3. copy each MANIFEST entry except that reconcile state, hashing every
+//      copy against the manifest digest.
+//
+// mailfs rebuilds counts and the dedup index from disk at the next unlock.
+// The vault material (salt, check.enc) comes from the backup, so the
+// passphrase that was in force when the backup was taken is the one that opens
+// the restored store; RestoreVaultDiffRaw names the users where that differs
+// from the live store, so the restore says so instead of leaving unreadable
+// mail behind quietly.
+
+// Remove counts.tab and the dedup state under every user dir.  Returns
+// "<ready> <counts> <buckets>" so the caller can show that the live state was
+// found and removed, not merely never copied.
+function RestoreClearRaw(string root) string {
+    string out;
+    c {
+        char *r = o9_string_cstr(root);
+        char path[2100], art[2200], rel[2100];
+        char **dirs, **grown;
+        char *d, *rest, *b, *s;
+        Dir *rootdir, *ents;
+        int n, cap, i, fd, ne, bl, isidx, existed;
+        vlong ready, counts, buckets;
+
+        ready = 0;
+        counts = 0;
+        buckets = 0;
+        out = o9_string_from_c("0 0 0");
+        dirs = nil;
+        rootdir = nil;
+        if(r != nil)
+            rootdir = dirstat(r);
+        if(rootdir != nil){
+            cap = 64;
+            n = 0;
+            dirs = malloc(cap * sizeof(char*));
+            if(dirs != nil){
+                s = smprint("%s", r);
+                if(s != nil)
+                    dirs[n++] = s;
+                while(n > 0){
+                    d = dirs[--n];
+                    fd = open(d, OREAD);
+                    if(fd >= 0){
+                        ne = dirreadall(fd, &ents);
+                        close(fd);
+                        for(i = 0; i < ne; i++){
+                            if(ents[i].mode & DMDIR){
+                                if(n == cap){
+                                    grown = realloc(dirs, 2 * cap * sizeof(char*));
+                                    if(grown == nil)
+                                        continue;
+                                    dirs = grown;
+                                    cap *= 2;
+                                }
+                                s = smprint("%s/%s", d, ents[i].name);
+                                if(s != nil)
+                                    dirs[n++] = s;
+                                continue;
+                            }
+                            snprint(path, sizeof path, "%s/%s", d, ents[i].name);
+                            if(strlen(path) <= strlen(r) + 1)
+                                continue;
+                            snprint(rel, sizeof rel, "%s", path + strlen(r) + 1);
+                            rest = strchr(rel, '/');
+                            if(rest == nil)
+                                continue;      /* a file at the store root */
+                            rest++;
+                            if(strcmp(rest, "counts.tab") == 0){
+                                existed = access(path, 0) == 0;
+                                remove(path);
+                                if(existed)
+                                    counts++;
+                                continue;
+                            }
+                            if(strncmp(rest, "dedup/", 6) != 0)
+                                continue;
+                            b = rest + 6;
+                            s = strrchr(b, '/');
+                            if(s != nil)
+                                b = s + 1;
+                            bl = strlen(b);
+                            isidx = 0;
+                            if(bl > 4 && strcmp(b + bl - 4, ".idx") == 0)
+                                isidx = 1;
+                            else if(bl > 8 &&
+                                    (strcmp(b + bl - 8, ".idx.tmp") == 0 ||
+                                     strcmp(b + bl - 8, ".idx.old") == 0))
+                                isidx = 1;
+                            else if(bl > 9 && strcmp(b + bl - 9, ".idx.done") == 0)
+                                isidx = 1;
+                            if(strcmp(b, "ready") != 0 &&
+                               strcmp(b, "clean") != 0 && !isidx)
+                                continue;
+                            existed = access(path, 0) == 0;
+                            remove(path);
+                            snprint(art, sizeof art, "%s.tmp", path);
+                            remove(art);
+                            snprint(art, sizeof art, "%s.done", path);
+                            remove(art);
+                            snprint(art, sizeof art, "%s.old", path);
+                            remove(art);
+                            if(existed){
+                                if(strcmp(b, "ready") == 0)
+                                    ready++;
+                                else if(isidx)
+                                    buckets++;
+                            }
+                        }
+                        if(ents != nil)
+                            free(ents);
+                    }
+                    free(d);
+                }
+                free(dirs);
+            }
+            free(rootdir);
+            snprint(path, sizeof path, "%lld %lld %lld",
+                ready, counts, buckets);
+            o9_string_release(out);
+            out = o9_string_from_c(path);
+        }
+        free(r);
+    }
+    return out;
+}
+
+// Delete every file under <dest> that <backup>'s MANIFEST does not list, then
+// remove the directories that are left empty (the copy makes the ones it needs
+// again).  Returns "<dropped> <dirs>", or "-1 -1" when the MANIFEST cannot be
+// read.
+function RestoreDropRaw(string backupRoot, string destRoot) string {
+    string out;
+    c {
+        char *bk = o9_string_cstr(backupRoot);
+        char *dst = o9_string_cstr(destRoot);
+        char manifest[2100], path[4400], rel[4200];
+        char *mbuf, *rbuf, *p, *q, *cp, *s;
+        char **set, **grown, **keep;
+        int *tab;
+        int hsize, mfd, fd, ne, i, k, n, nset, kcap;
+        vlong mlen, mcap, lines, dropped, ddirs;
+        Dir *rootdir, *ents;
+        ulong h;
+
+        dropped = 0;
+        ddirs = 0;
+        out = o9_string_from_c("-1 -1");
+        set = nil;
+        tab = nil;
+        keep = nil;
+        mbuf = nil;
+        rbuf = nil;
+        rootdir = nil;
+        if(bk == nil || dst == nil)
+            goto dropdone;
+        snprint(manifest, sizeof manifest, "%s/MANIFEST", bk);
+        mfd = open(manifest, OREAD);
+        if(mfd < 0){
+            print("o9backup: cannot read %s\n", manifest);
+            goto dropdone;
+        }
+        rbuf = malloc(65536);
+        mcap = 65536;
+        mbuf = malloc(mcap + 2);
+        if(rbuf == nil || mbuf == nil){
+            close(mfd);
+            goto dropdone;
+        }
+        mlen = 0;
+        while((n = read(mfd, rbuf, 65536)) > 0){
+            if(mlen + n > mcap){
+                while(mlen + n > mcap)
+                    mcap *= 2;
+                p = realloc(mbuf, mcap + 2);
+                if(p == nil){
+                    close(mfd);
+                    goto dropdone;
+                }
+                mbuf = p;
+            }
+            memcpy(mbuf + mlen, rbuf, n);
+            mlen += n;
+        }
+        close(mfd);
+        if(mlen > 0 && mbuf[mlen - 1] != '\n')
+            mbuf[mlen++] = '\n';
+        mbuf[mlen] = 0;
+
+        /* The manifest is the only list of truth, so a path lookup decides
+         * what the store keeps.  A power-of-two table of relative paths. */
+        lines = 0;
+        for(k = 0; k < mlen; k++)
+            if(mbuf[k] == '\n')
+                lines++;
+        hsize = 1024;
+        while(hsize < lines * 4)
+            hsize *= 2;
+        set = malloc((lines + 1) * sizeof(char*));
+        tab = malloc(hsize * sizeof(int));
+        if(set == nil || tab == nil)
+            goto dropdone;
+        memset(tab, 0, hsize * sizeof(int));
+        nset = 0;
+        p = mbuf;
+        while(p < mbuf + mlen){
+            q = strchr(p, '\n');
+            if(q == nil)
+                break;
+            *q = 0;
+            if(*p != 0){
+                cp = strchr(p, ' ');
+                if(cp != nil){
+                    cp = strchr(cp + 1, ' ');
+                    if(cp != nil && cp[1] != 0){
+                        h = 5381;
+                        for(s = cp + 1; *s != 0; s++)
+                            h = (h * 33) ^ (unsigned char)*s;
+                        k = h & (hsize - 1);
+                        while(tab[k] != 0){
+                            if(strcmp(set[tab[k] - 1], cp + 1) == 0)
+                                break;
+                            k = (k + 1) & (hsize - 1);
+                        }
+                        if(tab[k] == 0){
+                            set[nset] = strdup(cp + 1);
+                            tab[k] = nset + 1;
+                            nset++;
+                        }
+                    }
+                }
+            }
+            p = q + 1;
+        }
+
+        rootdir = dirstat(dst);
+        if(rootdir == nil){
+            /* A restore can start from an empty root; dircp made the same
+             * assumption for a same-generation copy. */
+            create(dst, OREAD, DMDIR|0700);
+            rootdir = dirstat(dst);
+        }
+        if(rootdir == nil)
+            goto dropdone;
+        free(rootdir);
+        rootdir = nil;
+        kcap = 64;
+        n = 0;
+        keep = malloc(kcap * sizeof(char*));
+
+        if(keep == nil)
+            goto dropdone;
+        s = smprint("%s", dst);
+        if(s != nil)
+            keep[n++] = s;
+        /* Drop every unlisted file, walking down from the root. */
+        while(n > 0){
+            char *d;
+
+            d = keep[--n];
+            fd = open(d, OREAD);
+            if(fd < 0){
+                free(d);
+                continue;
+            }
+            ne = dirreadall(fd, &ents);
+            close(fd);
+            for(i = 0; i < ne; i++){
+                snprint(path, sizeof path, "%s/%s", d, ents[i].name);
+                if(ents[i].mode & DMDIR){
+                    if(n == kcap){
+                        grown = realloc(keep, 2 * kcap * sizeof(char*));
+                        if(grown == nil)
+                            continue;
+                        keep = grown;
+                        kcap *= 2;
+                    }
+                    s = smprint("%s", path);
+                    if(s != nil)
+                        keep[n++] = s;
+                    continue;
+                }
+                if(strlen(path) <= strlen(dst) + 1)
+                    continue;
+                snprint(rel, sizeof rel, "%s", path + strlen(dst) + 1);
+                h = 5381;
+                for(cp = rel; *cp != 0; cp++)
+                    h = (h * 33) ^ (unsigned char)*cp;
+                k = h & (hsize - 1);
+                while(tab[k] != 0){
+                    if(strcmp(set[tab[k] - 1], rel) == 0)
+                        break;
+                    k = (k + 1) & (hsize - 1);
+                }
+                if(tab[k] == 0){
+                    remove(path);
+                    dropped++;
+                }
+            }
+            if(ents != nil)
+                free(ents);
+            free(d);
+        }
+        /* The stack above is consumed; walk the same tree again, deepest
+         * first, and remove what is now empty. */
+        {
+            char **stack, **order;
+            int sn, on, scap, ocap;
+            char *d;
+
+            scap = 64;
+            sn = 0;
+            on = 0;
+            ocap = 64;
+            stack = malloc(scap * sizeof(char*));
+            order = malloc(ocap * sizeof(char*));
+            if(stack == nil || order == nil){
+                free(stack);
+                free(order);
+                goto dropdone;
+            }
+            s = smprint("%s", dst);
+            if(s != nil)
+                stack[sn++] = s;
+            while(sn > 0){
+                d = stack[--sn];
+                if(on == ocap){
+                    ocap *= 2;
+                    grown = realloc(order, ocap * sizeof(char*));
+                    if(grown == nil){
+                        free(d);
+                        break;
+                    }
+                    order = grown;
+                }
+                order[on++] = d;
+                fd = open(d, OREAD);
+                if(fd < 0)
+                    continue;
+                ne = dirreadall(fd, &ents);
+                close(fd);
+                for(i = 0; i < ne; i++){
+                    snprint(path, sizeof path, "%s/%s", d, ents[i].name);
+                    if(!(ents[i].mode & DMDIR))
+                        continue;
+                    if(sn == scap){
+                        grown = realloc(stack, 2 * scap * sizeof(char*));
+                        if(grown == nil)
+                            continue;
+                        stack = grown;
+                        scap *= 2;
+                    }
+                    s = smprint("%s", path);
+                    if(s != nil)
+                        stack[sn++] = s;
+                }
+                if(ents != nil)
+                    free(ents);
+            }
+            for(i = on - 1; i > 0; i--){
+                if(remove(order[i]) == 0)
+                    ddirs++;
+            }
+            for(i = 0; i < on; i++)
+                free(order[i]);
+            free(order);
+            free(stack);
+        }
+        snprint(path, sizeof path, "%lld %lld", dropped, ddirs);
+        o9_string_release(out);
+        out = o9_string_from_c(path);
+    dropdone:;
+        if(set != nil){
+            for(i = 0; i < nset; i++)
+                free(set[i]);
+            free(set);
+        }
+        if(tab != nil)
+            free(tab);
+        if(keep != nil)
+            free(keep);
+        if(mbuf != nil)
+            free(mbuf);
+        if(rbuf != nil)
+            free(rbuf);
+        if(rootdir != nil)
+            free(rootdir);
+        free(bk);
+        free(dst);
+    }
+    return out;
+}
+
+// Copy every MANIFEST entry except the reconcile state (counts.tab, the dedup
+// index and its ready/clean markers) and MANIFEST itself.  Each copy is
+// hashed against the manifest digest.  Returns "<copied> <bad>".
+function RestoreCopyRaw(string backupRoot, string destRoot) string {
+    string out;
+    c {
+        char *bk = o9_string_cstr(backupRoot);
+        char *dst = o9_string_cstr(destRoot);
+        char manifest[2100], spath[4400], dpath[4400], want[65], got[65];
+        char *mbuf, *rbuf, *buf, *p, *q, *next, *rel, *cp, *base, *b;
+        uchar dig[32];
+        DigestState *st;
+        int mfd, in, ofd, vfd, n, k, bl, ok;
+        vlong mlen, mcap, lines, r, copied, bad, dl;
+        long mode;
+
+        copied = 0;
+        bad = 0;
+        out = o9_string_from_c("-1 -1");
+        mbuf = nil;
+        rbuf = nil;
+        buf = nil;
+        if(bk == nil || dst == nil)
+            goto copydone;
+        snprint(manifest, sizeof manifest, "%s/MANIFEST", bk);
+        mfd = open(manifest, OREAD);
+        if(mfd < 0){
+            print("o9backup: cannot read %s\n", manifest);
+            goto copydone;
+        }
+        rbuf = malloc(65536);
+        buf = malloc(65536);
+        mcap = 65536;
+        mbuf = malloc(mcap + 2);
+        if(rbuf == nil || buf == nil || mbuf == nil){
+            close(mfd);
+            goto copydone;
+        }
+        mlen = 0;
+        while((n = read(mfd, rbuf, 65536)) > 0){
+            if(mlen + n > mcap){
+                while(mlen + n > mcap)
+                    mcap *= 2;
+                p = realloc(mbuf, mcap + 2);
+                if(p == nil){
+                    close(mfd);
+                    goto copydone;
+                }
+                mbuf = p;
+            }
+            memcpy(mbuf + mlen, rbuf, n);
+            mlen += n;
+        }
+        close(mfd);
+        if(mlen > 0 && mbuf[mlen - 1] != '\n')
+            mbuf[mlen++] = '\n';
+        mbuf[mlen] = 0;
+
+        dl = strlen(dst);
+        p = mbuf;
+        next = p;
+        while(p < mbuf + mlen){
+            next = strchr(p, '\n');
+            if(next == nil)
+                break;
+            *next = 0;
+            next++;
+            if(*p == 0)
+                goto copynot;
+            cp = strchr(p, ' ');
+            if(cp == nil)
+                goto copynot;
+            *cp = 0;
+            snprint(want, sizeof want, "%s", p);
+            cp++;
+            q = strchr(cp, ' ');
+            if(q == nil)
+                goto copynot;
+            *q = 0;
+            mode = strtol(cp, nil, 8);
+            rel = q + 1;
+            if(rel[0] == 0)
+                goto copynot;
+            if(strcmp(rel, "MANIFEST") == 0)
+                goto copynot;
+            /* The reconcile state is deliberately not restored: mailfs
+             * rebuilds it at the next unlock.  A backup taken before the
+             * store's counts and index diverged would otherwise certify
+             * them. */
+            base = strrchr(rel, '/');
+            if(base != nil)
+                base++;
+            else
+                base = rel;
+            if(strcmp(base, "counts.tab") == 0)
+                goto copynot;
+            cp = strchr(rel, '/');
+            if(cp != nil && strncmp(cp + 1, "dedup/", 6) == 0){
+                b = base;
+                bl = strlen(b);
+                if(strcmp(b, "ready") == 0 || strcmp(b, "clean") == 0)
+                    goto copynot;
+                if(bl > 4 && strcmp(b + bl - 4, ".idx") == 0)
+                    goto copynot;
+                if(bl > 8 && (strcmp(b + bl - 8, ".idx.tmp") == 0 ||
+                              strcmp(b + bl - 8, ".idx.old") == 0))
+                    goto copynot;
+                if(bl > 9 && strcmp(b + bl - 9, ".idx.done") == 0)
+                    goto copynot;
+            }
+            snprint(spath, sizeof spath, "%s/%s", bk, rel);
+            snprint(dpath, sizeof dpath, "%s/%s", dst, rel);
+            /* Create the parent directories the entry needs. */
+            cp = dpath + dl + 1;
+            while((cp = strchr(cp, '/')) != nil){
+                *cp = 0;
+                create(dpath, OREAD, DMDIR|0700);
+                *cp = '/';
+                cp++;
+            }
+            in = open(spath, OREAD);
+            if(in < 0){
+                print("o9backup: restore failed %s (missing)\n", rel);
+                bad++;
+                goto copynot;
+            }
+            ofd = create(dpath, OWRITE|OTRUNC, (int)(mode & 0777));
+            if(ofd < 0){
+                close(in);
+                print("o9backup: restore failed %s (no file)\n", rel);
+                bad++;
+                goto copynot;
+            }
+            ok = 1;
+            while((r = read(in, buf, 65536)) > 0){
+                if(write(ofd, buf, r) != r){
+                    ok = 0;
+                    break;
+                }
+            }
+            close(in);
+            close(ofd);
+            if(!ok){
+                print("o9backup: restore failed %s (short write)\n", rel);
+                bad++;
+                goto copynot;
+            }
+            st = sha2_256((uchar*)"", 0, nil, nil);
+            vfd = open(dpath, OREAD);
+            if(st == nil || vfd < 0){
+                if(vfd >= 0)
+                    close(vfd);
+                print("o9backup: restore failed %s (unreadable)\n", rel);
+                bad++;
+                goto copynot;
+            }
+            while((r = read(vfd, buf, 65536)) > 0)
+                sha2_256((uchar*)buf, r, nil, st);
+            close(vfd);
+            sha2_256(nil, 0, dig, st);
+            for(k = 0; k < 32; k++)
+                snprint(got + 2*k, 3, "%.2x", dig[k]);
+            got[64] = 0;
+            if(strcmp(got, want) != 0){
+                print("o9backup: restore failed %s (changed)\n", rel);
+                bad++;
+                goto copynot;
+            }
+            copied++;
+        copynot:;
+            p = next;
+        }
+        snprint(manifest, sizeof manifest, "%lld %lld", copied, bad);
+        o9_string_release(out);
+        out = o9_string_from_c(manifest);
+    copydone:;
+        if(mbuf != nil)
+            free(mbuf);
+        if(rbuf != nil)
+            free(rbuf);
+        if(buf != nil)
+            free(buf);
+        free(bk);
+        free(dst);
+    }
+    return out;
+}
+
+// Users whose vault material (salt, check.enc) under <dest> differs from the
+// backup's.  One name per line, empty when the store is fresh or the salt and
+// check value are the same generation.
+function RestoreVaultDiffRaw(string backupRoot, string destRoot) string {
+    string out;
+    c {
+        char *bk = o9_string_cstr(backupRoot);
+        char *dst = o9_string_cstr(destRoot);
+        char p1[2100], p2[2100], acc[4096];
+        char a[1024], b[1024];
+        Dir *ents, *rootdir;
+        int fd, ne, i, fa, fb, la, lb, diff, alen;
+
+        alen = 0;
+        acc[0] = 0;
+        rootdir = nil;
+        if(bk != nil && dst != nil)
+            rootdir = dirstat(dst);
+        if(rootdir != nil){
+            free(rootdir);
+            rootdir = nil;
+            fd = open(dst, OREAD);
+            if(fd >= 0){
+                ne = dirreadall(fd, &ents);
+                close(fd);
+                for(i = 0; i < ne; i++){
+                    if(!(ents[i].mode & DMDIR))
+                        continue;
+                    diff = 0;
+                    snprint(p1, sizeof p1, "%s/%s/salt", bk, ents[i].name);
+                    snprint(p2, sizeof p2, "%s/%s/salt", dst, ents[i].name);
+                    fa = open(p1, OREAD);
+                    fb = open(p2, OREAD);
+                    if(fa >= 0 && fb >= 0){
+                        la = read(fa, a, sizeof a);
+                        lb = read(fb, b, sizeof b);
+                        if(la >= 0 && lb >= 0 &&
+                           (la != lb || memcmp(a, b, la) != 0))
+                            diff = 1;
+                    }
+                    if(fa >= 0)
+                        close(fa);
+                    if(fb >= 0)
+                        close(fb);
+                    if(!diff){
+                        snprint(p1, sizeof p1, "%s/%s/check.enc", bk, ents[i].name);
+                        snprint(p2, sizeof p2, "%s/%s/check.enc", dst, ents[i].name);
+                        fa = open(p1, OREAD);
+                        fb = open(p2, OREAD);
+                        if(fa >= 0 && fb >= 0){
+                            la = read(fa, a, sizeof a);
+                            lb = read(fb, b, sizeof b);
+                            if(la >= 0 && lb >= 0 &&
+                               (la != lb || memcmp(a, b, la) != 0))
+                                diff = 1;
+                        }
+                        if(fa >= 0)
+                            close(fa);
+                        if(fb >= 0)
+                            close(fb);
+                    }
+                    if(diff && alen + strlen(ents[i].name) + 2 < sizeof acc){
+                        snprint(acc + alen, sizeof acc - alen, "%s\n",
+                            ents[i].name);
+                        alen = strlen(acc);
+                    }
+                }
+                if(ents != nil)
+                    free(ents);
+            }
+        }
+        out = o9_string_from_c(acc);
+        free(bk);
+        free(dst);
+    }
+    return out;
+}
+
+// Write the record left at the restored root.  Returns the byte count, or -1.
+function RestoreNoteRaw(string destRoot, string text) int64 {
+    int64 out;
+    c {
+        char *dst = o9_string_cstr(destRoot);
+        char path[2100];
+        int fd;
+        vlong n;
+
+        out = -1;
+        if(dst != nil){
+            snprint(path, sizeof path, "%s/RESTORE", dst);
+            fd = create(path, OWRITE|OTRUNC, 0600);
+            if(fd >= 0){
+                n = o9_string_len(text);
+                if(write(fd, o9_string_data(text), n) == n)
+                    out = n;
+                close(fd);
+            }
+            free(dst);
+        }
+    }
+    return out;
+}
+
 // ---- main ----------------------------------------------------------------
 
 main {
     Task<string> a1 = spawn ProcessArgRaw(1);
-    string first = a1.await();
+    string arg1 = a1.await();
     Task<string> a2 = spawn ProcessArgRaw(2);
-    string second = a2.await();
+    string arg2 = a2.await();
     Task<string> a3 = spawn ProcessArgRaw(3);
-    string third = a3.await();
-    string src = first;
-    string dst = second;
-    if(cmp(first, "o9backup") == 0) {
-        src = second;
-        dst = third;
-        first = second;
-        second = third;
+    string arg3 = a3.await();
+    Task<string> a4 = spawn ProcessArgRaw(4);
+    string arg4 = a4.await();
+    // The script form passes the program name as the first argument
+    // (`o9backup o9backup <args>`); dropping it makes both forms parse the
+    // same way.
+    if(cmp(arg1, "o9backup") == 0) {
+        arg1 = arg2;
+        arg2 = arg3;
+        arg3 = arg4;
     }
-    if(cmp(first, "-verify") == 0) {
-        if(dst == nil || len(dst) == 0) {
+    string src = arg1;
+    string dst = arg2;
+    if(cmp(arg1, "-verify") == 0) {
+        if(arg2 == nil || len(arg2) == 0) {
             print("usage: o9backup -verify <destRoot>\n");
         } else {
-            Task<string> vt = spawn BackupVerifyRaw(dst);
+            Task<string> vt = spawn BackupVerifyRaw(arg2);
             String vr = new String(vt.take());
             string checked = vr.field(" ", 0);
             string badn = vr.field(" ", 1);
@@ -354,9 +1057,119 @@ main {
                 print("o9backup: backup does not verify\n");
             }
         }
-    } else if(src == nil || len(src) == 0 || dst == nil || len(dst) == 0) {
+    } else if(cmp(arg1, "-restore-clear") == 0) {
+        if(arg2 == nil || len(arg2) == 0) {
+            print("usage: o9backup -restore-clear <destRoot>\n");
+        } else {
+            Task<string> ct = spawn RestoreClearRaw(arg2);
+            String cr = new String(ct.take());
+            print("o9backup: restore-clear ready=", cr.field(" ", 0),
+                " counts=", cr.field(" ", 1),
+                " buckets=", cr.field(" ", 2), "\n");
+        }
+    } else if(cmp(arg1, "-restore") == 0) {
+        src = arg2;
+        dst = arg3;
+        if(src == nil || len(src) == 0 || dst == nil || len(dst) == 0) {
+            print("usage: o9backup -restore <backupRoot> <destRoot>\n");
+        } else {
+            Task<int64> fe = spawn FileExistsRaw(cat(cat(src, "/"), "MANIFEST"));
+            int64 haveManifest = fe.await();
+            String ssrc = new String(src);
+            String sdst = new String(dst);
+            bool overlap = false;
+            if(cmp(src, dst) == 0) {
+                overlap = true;
+            }
+            if(ssrc.startsWith(cat(dst, "/")) ||
+               sdst.startsWith(cat(src, "/"))) {
+                overlap = true;
+            }
+            if(haveManifest == 0) {
+                print("o9backup: restore refused: ", src,
+                    "/MANIFEST is missing\n");
+            } else if(overlap) {
+                print("o9backup: restore refused: the backup and the ",
+                    "destination overlap\n");
+            } else {
+                Task<string> vt = spawn BackupVerifyRaw(src);
+                String vr = new String(vt.take());
+                string checked = vr.field(" ", 0);
+                string badn = vr.field(" ", 1);
+                if(cmp(badn, "0") != 0) {
+                    print("o9backup: restore refused: backup does not verify",
+                        " (bad=", badn, ")\n");
+                } else {
+                    print("o9backup: restore verify checked=", checked,
+                        " bad=", badn, "\n");
+                    Task<string> dt = spawn RestoreVaultDiffRaw(src, dst);
+                    string vdiff = dt.take();
+                    // Clear the reconcile state before any file moves, so a
+                    // restore that stops here or later leaves no ready marker
+                    // for an index the restored messages do not match.
+                    Task<string> ct = spawn RestoreClearRaw(dst);
+                    String cr = new String(ct.take());
+                    print("o9backup: restore-clear ready=", cr.field(" ", 0),
+                        " counts=", cr.field(" ", 1),
+                        " buckets=", cr.field(" ", 2), "\n");
+                    Task<string> drop = spawn RestoreDropRaw(src, dst);
+                    String dr = new String(drop.take());
+                    Task<string> copy = spawn RestoreCopyRaw(src, dst);
+                    String cp = new String(copy.take());
+                    string copied = cp.field(" ", 0);
+                    string badc = cp.field(" ", 1);
+                    // Nothing state-like can have been copied, but clearing
+                    // again keeps the invariant independent of the copy.
+                    Task<string> ct2 = spawn RestoreClearRaw(dst);
+                    ct2.take();
+                    String vd = new String(vdiff);
+                    int64 vi = 0;
+                    string vu = vd.line(0);
+                    while(len(vu) > 0) {
+                        print("o9backup: restore vault ", vu,
+                            " differs from the live store; the restored store",
+                            " needs the passphrase that was in force when this",
+                            " backup was taken\n");
+                        vi = vi + 1;
+                        vu = vd.line(vi);
+                    }
+                    string note = cat("o9backup restore\nbackup ", src);
+                    note = cat(note, cat("\nfiles ", copied));
+                    note = cat(note, cat("\ndropped ", dr.field(" ", 0)));
+                    note = cat(note, cat("\ndirs ", dr.field(" ", 1)));
+                    note = cat(note, cat("\ncleared-counts ",
+                        cr.field(" ", 1)));
+                    note = cat(note, cat("\ncleared-ready ",
+                        cr.field(" ", 0)));
+                    note = cat(note, cat("\ncleared-buckets ",
+                        cr.field(" ", 2)));
+                    vi = 0;
+                    vu = vd.line(0);
+                    while(len(vu) > 0) {
+                        note = cat(note, cat("\nvault ", vu));
+                        vi = vi + 1;
+                        vu = vd.line(vi);
+                    }
+                    note = cat(note, "\n");
+                    Task<int64> nt = spawn RestoreNoteRaw(dst, note);
+                    nt.take();
+                    print("o9backup: restore files=", copied,
+                        " dropped=", dr.field(" ", 0),
+                        " dirs=", dr.field(" ", 1),
+                        " bad=", badc, "\n");
+                    if(cmp(badc, "0") != 0) {
+                        print("o9backup: restore incomplete; dedup/ready and",
+                            " counts.tab are gone, so the next unlock rebuilds",
+                            " them from what is on disk\n");
+                    }
+                }
+            }
+        }
+    } else if(arg1 == nil || len(arg1) == 0 || arg2 == nil || len(arg2) == 0) {
         print("usage: o9backup [o9backup] <mailRoot> <destRoot>\n");
         print("       o9backup -verify <destRoot>\n");
+        print("       o9backup -restore <backupRoot> <destRoot>\n");
+        print("       o9backup -restore-clear <destRoot>\n");
     } else {
         Task<string> t = spawn BackupTreeRaw(src, dst);
         string r = t.take();
