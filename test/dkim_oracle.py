@@ -144,16 +144,19 @@ def arc_ams(msg, key, instance):
     return (prefix + sig + "\r\n").encode()
 
 
-def arc_seal_header(chain, key, instance, cv):
+SEAL_T = 1700000000   # injected so the vectors do not change with the clock
+
+
+def arc_seal_header(chain, key, instance, cv, t=SEAL_T):
     prefix = (f"ARC-Seal: i={instance}; a=rsa-sha256; d={DOMAIN}; "
-              f"s={SELECTOR}; t=1; cv={cv}; b=")
+              f"s={SELECTOR}; t={t}; cv={cv}; b=")
     block = b"".join(canon_header_relaxed(f) for f in chain)
     block += canon_header_relaxed(prefix.encode())
     return (prefix + arc_sign(key, block) + "\r\n").encode()
 
 
 def arc_seal(msg, key, authserv=ARC_AUTH, results="dkim=pass",
-             force_cv=None):
+             force_cv=None, t=SEAL_T):
     inst = arc_fields(msg)
     instance = len(inst) + 1
     cv = force_cv or ("none" if instance == 1 else "pass")
@@ -162,7 +165,7 @@ def arc_seal(msg, key, authserv=ARC_AUTH, results="dkim=pass",
     ams = arc_ams(msg, key, instance)
     chain = [f for one in inst for f in (one["aar"], one["ams"], one["as"])]
     chain += [aar, ams]
-    seal = arc_seal_header(chain, key, instance, cv)
+    seal = arc_seal_header(chain, key, instance, cv, t)
     return seal + ams + aar + msg
 
 

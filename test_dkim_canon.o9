@@ -57,6 +57,23 @@ main {
     print("arc_badcv=", a3.await(), "\n");
     Task<string> a4 = spawn arcVerdict(cat(kd, "/arc_tampered.eml"), kd);
     print("arc_tampered=", a4.await(), "\n");
+    /* Our own seal: the t= tag must come from the clock, not a constant. */
+    Task<string> pt = spawn readFile(cat(kd, "/plain.eml"));
+    string plainMsg = pt.await();
+    if(plainMsg != nil) {
+        Task<string> sit = spawn ArcSeal("test.local", "sel1",
+            cat(kd, "/dkim_test.local.key"), plainMsg, "mx.example",
+            "dkim=pass");
+        string sealedMsg = sit.await();
+        if(sealedMsg != nil && len(sealedMsg) > 0) {
+            Task<string> tt = spawn ArcTagRaw(sealedMsg, "t");
+            print("arc_t=", tt.await(), "\n");
+            Task<string> sv = spawn ArcVerify(sealedMsg, kd);
+            print("arc_sealed=", sv.await(), "\n");
+        } else {
+            print("arc_sealed=SEALFAIL\n");
+        }
+    }
 
     Task<string> v1 = spawn verdictFile(cat(kd, "/simple_simple.eml"), kd);
     print("oracle simple_simple=", v1.await(), "\n");

@@ -19,6 +19,14 @@
 import "stdlib/process.o9";
 import "stdlib/string.o9";
 
+function ArcNowRaw() int64 {
+    int64 out;
+    c {
+        out = time(nil);
+    }
+    return out;
+}
+
 function ArcIsSpaceRaw(int64 ch) int64 {
     if(ch == 32 || ch == 9 || ch == 13 || ch == 10) {
         return 1;
@@ -800,7 +808,10 @@ function ArcSeal(string domain, string selector, string keyPath, string rfc822, 
     asPre = cat(asPre, domain);
     asPre = cat(asPre, "; s=");
     asPre = cat(asPre, selector);
-    asPre = cat(asPre, "; t=1; cv=");
+    Task<int64> nt = spawn ArcNowRaw();
+    asPre = cat(asPre, "; t=");
+    asPre = cat(asPre, intstr(nt.take()));
+    asPre = cat(asPre, "; cv=");
     asPre = cat(asPre, cv);
     asPre = cat(asPre, "; b=");
     Task<string> rp = spawn ArcRelaxRaw(asPre);
