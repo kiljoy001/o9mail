@@ -807,8 +807,8 @@ o9backup o9backup -verify /backup/o9mail-2026-12-01
 ```
 
 `-verify` re-hashes every file the manifest lists and names each one that is
-missing or changed, then reports `verify checked=<n> bad=<m>`. The copied tree
-is a store, so a restore is a copy back:
+missing or changed, then reports `verify checked=<n> bad=<m>`. A copy of the
+same generation is a store, so restoring it is a copy back:
 
 ```rc
 mkdir /var/mail/o9mail-restored; chmod 700 /var/mail/o9mail-restored
@@ -817,11 +817,46 @@ mailfs mailfs /var/mail/o9mail-restored /mail/o9mail/trusted_keys.tab &
 ```
 
 The restored root must be mode 0700 and owned by the mailbox user, or
-`mailfs` refuses it as a private root. A copy of the same generation needs no
-reconcile; restoring an older backup over a newer store does, and that is not
-solved here. `test/test_backup_qemu.py` takes a backup, verifies it, changes
-one byte and requires verify to name that file, then restores a clean copy and
-compares the index, the folder counts and a message body with the source.
+`mailfs` refuses it as a private root.
+
+Restoring an *older* backup over a store that has seen newer mail takes more
+than a copy, because `dircp` adds and never deletes, and the counts cache and
+the dedup index in the destination describe mail the backup does not contain.
+Stop `mailfs` and use `-restore`, which does the three steps in the order that
+matters:
+
+```rc
+o9backup o9backup -restore /backup/o9mail-2026-12-01 /var/mail/o9mail
+```
+
+1. It clears `counts.tab`, `dedup/ready`, `dedup/clean` and the dedup bucket
+   tables **before** it copies anything, so a restore that stops part way
+   leaves no `ready` marker certifying an index the messages do not match.
+2. It removes every file under the destination that the backup's MANIFEST does
+   not list: the newer messages, their flags and sidecars, a stale MANIFEST.
+3. It copies each MANIFEST entry except that reconcile state, re-hashing every
+   copy against the manifest digest, then writes `RESTORE` into the root as a
+   record of what it did.
+
+The next unlock rebuilds the folder counts and the dedup index from disk
+(`mailfs: dedup rebuild messages=<n> ... ready=1`). The vault material is
+restored from the backup, so the passphrase that was in force **when the
+backup was taken** is the one that opens the store again; if the live store
+had been re-keyed, `-restore` names each affected user on stdout and in
+`RESTORE` instead of leaving unreadable mail behind quietly. A passphrase from
+after the rotation is refused as a bad check value, not accepted. `-restore`
+refuses a backup that does not verify and touches nothing.
+
+`-restore-clear <dest>` runs only step 1. It is the recovery step for a
+restore that was interrupted after the copy started (for example a `dircp`
+that died): with `ready` and the counts cache gone, the next unlock reconciles
+instead of trusting them.
+
+`test/test_backup_qemu.py` covers the same-generation copy and `-verify`;
+`test/test_backup_restore_qemu.py` restores an older backup over a newer store
+with a vault rotation in between and checks the dropped messages, the rebuilt
+counts and dedup index, the readable message and the refused passphrase, with
+the plain `dircp` restore as the negative control.
 
 ### 7. Launch the Native Graphical Email Client
 Run the dedicated desktop mail client with three-pane browsing and direct DKIM composing:

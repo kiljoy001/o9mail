@@ -376,8 +376,18 @@ password against that file, and binds `MAIL FROM` to
 **Backup.** `o9backup` copies a mailbox tree without opening a message,
 skips live `.tmp`/`.done`/`.old` artifacts and lock files, preserves modes,
 and writes `MANIFEST` with a SHA-256 and mode for every file. The result is
-the same ciphertext a running `mailfs` uses, so a restore is a copy back
-into place while `mailfs` is stopped.
+the same ciphertext a running `mailfs` uses, so a same-generation restore is
+a copy back into place while `mailfs` is stopped. An older backup restored
+over a store that has seen newer mail goes through `o9backup -restore`,
+because a copy adds and never deletes: it clears `counts.tab`, `dedup/ready`
+and the dedup bucket tables before it moves anything, drops every file the
+`MANIFEST` does not list, copies the rest re-hashing each file against the
+manifest, and records the run in `<root>/RESTORE`. The next unlock rebuilds
+the counts and the vault-keyed dedup index from the restored files. The
+backup's `salt` and `check.enc` are restored as well, so the passphrase in
+force when the backup was taken is what opens the store again; a rotation
+after the backup makes the tool name the affected user instead of leaving
+unreadable mail behind quietly.
 
 **Trash retention.** Moving a message to Trash writes
 `<userDir>/trash/<ab>/<cd>/<mid>` with the entry epoch; moving it out or
